@@ -9,6 +9,7 @@ import {
   shouldUseTlsTransport,
   TlsFingerprintTransport,
 } from "./tls-transport.mjs";
+import { createAttemptIdentity } from "./environment-identity.mjs";
 
 const DEFAULT_CHATGPT_BASE = "https://chatgpt.com";
 const DEFAULT_AUTH_BASE = "https://auth.openai.com";
@@ -51,26 +52,47 @@ const HAR_ADD_PHONE_COOKIE_NAMES = new Set([
   "oai-sc",
   "_dd_s",
 ]);
-function userAgentForTransport(transport) {
-  return browserIdentityForTransport(transport).userAgent;
-}
-
 function browserIdentityForTransport(transport) {
-  return browserIdentityForTlsProfile(transport?.identityProfile || transport?.profile || "chrome146");
+  if (transport?.browserIdentity) return transport.browserIdentity;
+  const profile = String(transport?.identityProfile || transport?.profile || "").trim();
+  if (!profile) {
+    if (transport?.enabled) {
+      const error = new Error("TLS profile must be explicitly selected from the supported profile catalog");
+      error.code = "TLS_PROFILE_REQUIRED";
+      throw error;
+    }
+    return null;
+  }
+  return browserIdentityForTlsProfile(profile);
 }
 
 function browserHeadersForTransport(transport) {
   const identity = browserIdentityForTransport(transport);
+  if (!identity) return {};
   const headers = {
     "user-agent": identity.userAgent,
     "accept-language": identity.acceptLanguage,
+    "sec-ch-ua": identity.secChUa,
+    "sec-ch-ua-mobile": identity.secChUaMobile,
+    "sec-ch-ua-platform": identity.secChUaPlatform,
   };
-  if (!transport?.enabled) {
-    headers["sec-ch-ua"] = identity.secChUa;
-    headers["sec-ch-ua-mobile"] = identity.secChUaMobile;
-    headers["sec-ch-ua-platform"] = identity.secChUaPlatform;
-  }
   return headers;
+}
+
+function resolveClientDeviceId(client, chatgptBase) {
+  const deviceId = String(
+    client?.jar?.value("oai-did", `${chatgptBase}/`)
+    || client?.deviceId
+    || client?.browserIdentity?.deviceId
+    || "",
+  ).trim();
+  if (!deviceId) {
+    const error = new Error("ENVIRONMENT_DEVICE_ID_REQUIRED: authorization attempt has no device ID");
+    error.code = "ENVIRONMENT_DEVICE_ID_REQUIRED";
+    throw error;
+  }
+  client.setDeviceId(deviceId);
+  return deviceId;
 }
 
 class CookieJar {
@@ -157,6 +179,28 @@ class ProtocolClient {
     this.verbose = Boolean(options.verbose);
     this.debugAuth = Boolean(options.debugAuth);
     this.transport = options.transport || null;
+    this.browserIdentity = options.browserIdentity || this.transport?.browserIdentity || null;
+    const cookieDeviceId = this.jar.value("oai-did");
+    this.deviceId = cookieDeviceId
+      || String(options.deviceId || "").trim()
+      || String(this.browserIdentity?.deviceId || "").trim()
+      || null;
+    if (!cookieDeviceId && this.deviceId) this.setDeviceId(this.deviceId);
+  }
+
+  setDeviceId(deviceId) {
+    const normalized = String(deviceId || "").trim();
+    if (!normalized) return null;
+    this.deviceId = normalized;
+    this.jar.merge(["chatgpt.com", "openai.com"].map((domain) => ({
+      name: "oai-did",
+      value: normalized,
+      domain,
+      path: "/",
+      secure: true,
+      expires: null,
+    })));
+    return normalized;
   }
 
   async rawFetch(url, options = {}) {
@@ -292,12 +336,53 @@ async function run() {
   const outPath = path.resolve(args.out || DEFAULT_OUT);
   const sub2apiOutPath = path.resolve(args.sub2apiOut || DEFAULT_SUB2API_OUT);
   const proxyTemplate = normalizeProxyUrl(args.proxy || process.env.CHATGPT_PROXY_URL);
+  const tlsEnabled = shouldUseTlsTransport({
+    chatgptBase: args.refreshSub2api ? "" : chatgptBase,
+    authBase,
+    nativeHttp: args.nativeHttp,
+  });
+  const tlsProfile = String(
+    args.tlsProfile || process.env.TOSUB2_TLS_PROFILE || "",
+  ).trim();
+  if (tlsEnabled && !tlsProfile) {
+    const error = new Error(
+      "TLS_PROFILE_REQUIRED: TLS transport requires an explicit --tls-profile or TOSUB2_TLS_PROFILE",
+    );
+    error.code = "TLS_PROFILE_REQUIRED";
+    throw error;
+  }
+  const environmentAttemptId = String(
+    process.env.SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID || "",
+  ).trim();
+  const environmentProfileId = String(
+    process.env.SUB_CONVERT_ENVIRONMENT_PROFILE_ID || tlsProfile || "",
+  ).trim();
+  const hasConsoleEnvironment = Object.hasOwn(process.env, "SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID")
+    || Object.hasOwn(process.env, "SUB_CONVERT_ENVIRONMENT_PROFILE_ID");
+  if (hasConsoleEnvironment && (!environmentAttemptId || !environmentProfileId)) {
+    const error = new Error(
+      "ENVIRONMENT_ATTEMPT_INVALID: console authorization requires an attempt ID and profile",
+    );
+    error.code = "ENVIRONMENT_ATTEMPT_INVALID";
+    throw error;
+  }
+  if (tlsProfile && environmentProfileId && tlsProfile !== environmentProfileId) {
+    const error = new Error("TLS_PROFILE_MISMATCH: selected profile does not match the environment profile");
+    error.code = "TLS_PROFILE_MISMATCH";
+    throw error;
+  }
+  const attemptId = environmentAttemptId || `standalone-${crypto.randomUUID()}`;
+  const environmentIdentity = environmentProfileId
+    ? createAttemptIdentity({ attemptId, profile: environmentProfileId })
+    : null;
+  const attemptDeviceId = environmentIdentity?.deviceId || crypto.randomUUID();
   const transport = new TlsFingerprintTransport({
-    enabled: shouldUseTlsTransport({ chatgptBase, authBase, nativeHttp: args.nativeHttp }),
-    profile:
-      args.tlsProfile
-      || process.env.TOSUB2_TLS_PROFILE
-      || "chrome146",
+    enabled: tlsEnabled,
+    ...(environmentProfileId ? { profile: environmentProfileId } : {}),
+    ...(environmentIdentity ? {
+      attemptId,
+      browserIdentity: environmentIdentity,
+    } : {}),
     verbose: Boolean(args.verbose),
     maxProxySessionAttempts: process.env.CHATGPT_PROXY_MAX_ATTEMPTS || 10,
     sameProxyRiskRetryDelayMs: process.env.CHATGPT_SAME_PROXY_RISK_RETRY_DELAY_MS,
@@ -341,6 +426,7 @@ async function run() {
               verbose: args.verbose,
               jar: CookieJar.fromJSON(checkpoint.cookies),
               transport,
+              deviceId: checkpoint.web?.deviceId,
             });
             web = checkpoint.web || null;
             console.log(`[password-add] Reusing verified login checkpoint from ${checkpoint.stage}.`);
@@ -362,7 +448,7 @@ async function run() {
               authBase,
               email,
               rl,
-              deviceId: web?.deviceId || client.jar.value("oai-did", `${chatgptBase}/`) || crypto.randomUUID(),
+              deviceId: resolveClientDeviceId(client, chatgptBase),
               password: newPassword,
               resultPath,
             });
@@ -374,7 +460,11 @@ async function run() {
           }
         }
         if (!client) {
-          client = new ProtocolClient({ verbose: args.verbose, transport });
+          client = new ProtocolClient({
+            verbose: args.verbose,
+            transport,
+            deviceId: attemptDeviceId,
+          });
           console.log("[1/4] Sign in to the existing account before adding a password");
           web = await loginChatgptWeb(client, {
             chatgptBase,
@@ -383,6 +473,7 @@ async function run() {
             rl,
             password: process.env.CHATGPT_LOGIN_PASSWORD || "",
             totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+            deviceId: resolveClientDeviceId(client, chatgptBase),
           });
           console.log("[2/4] Start post-login add-password flow");
           await addChatgptPassword(client, {
@@ -430,6 +521,7 @@ async function run() {
               verbose: args.verbose,
               jar: CookieJar.fromJSON(checkpoint.cookies),
               transport,
+              deviceId: checkpoint.web?.deviceId,
             });
             web = checkpoint.web || null;
             console.log(`[2fa] Reusing verified login checkpoint from ${checkpoint.stage}.`);
@@ -448,7 +540,7 @@ async function run() {
               chatgptBase,
               email,
               rl,
-              deviceId: web?.deviceId || client.jar.value("oai-did", `${chatgptBase}/`) || crypto.randomUUID(),
+              deviceId: resolveClientDeviceId(client, chatgptBase),
               resultPath,
             });
           } catch (error) {
@@ -458,7 +550,11 @@ async function run() {
           }
         }
         if (!client) {
-          client = new ProtocolClient({ verbose: args.verbose, transport });
+          client = new ProtocolClient({
+            verbose: args.verbose,
+            transport,
+            deviceId: attemptDeviceId,
+          });
           console.log("[1/3] Sign in to verify the account before setting 2FA");
           web = await loginChatgptWeb(client, {
             chatgptBase,
@@ -467,6 +563,7 @@ async function run() {
             rl,
             password: process.env.CHATGPT_LOGIN_PASSWORD || "",
             totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+            deviceId: resolveClientDeviceId(client, chatgptBase),
           });
           await setupChatgptTotp(client, {
             chatgptBase,
@@ -528,7 +625,12 @@ async function run() {
 
     if (checkpoint && !args.webOnly) {
       email = checkpoint.email || email;
-      client = new ProtocolClient({ verbose: args.verbose, jar: CookieJar.fromJSON(checkpoint.cookies), transport });
+      client = new ProtocolClient({
+        verbose: args.verbose,
+        jar: CookieJar.fromJSON(checkpoint.cookies),
+        transport,
+        deviceId: checkpoint.web?.deviceId,
+      });
       const saveCheckpoint = createCheckpointWriter(checkpointPath, {
         client,
         email,
@@ -553,7 +655,11 @@ async function run() {
 
     let freshLoginRestartCount = 0;
     while (!checkpoint && !codex) {
-      client = new ProtocolClient({ verbose: args.verbose, transport });
+      client = new ProtocolClient({
+        verbose: args.verbose,
+        transport,
+        deviceId: attemptDeviceId,
+      });
       email = email || (await ask(rl, "Email: "));
       if (!email) throw new Error("Email is required");
 
@@ -565,6 +671,7 @@ async function run() {
         rl,
         password: process.env.CHATGPT_LOGIN_PASSWORD || "",
         totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+        deviceId: resolveClientDeviceId(client, chatgptBase),
       });
       console.log(
         client.jar.has("__Secure-next-auth.session-token")
@@ -986,7 +1093,16 @@ async function askSetupTotpOtp(rl) {
   }
 }
 
-async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, password, totpSecret }) {
+async function loginChatgptWeb(client, {
+  chatgptBase,
+  authBase,
+  email,
+  rl,
+  password,
+  totpSecret,
+  deviceId: attemptDeviceId,
+}) {
+  if (!client.deviceId && attemptDeviceId) client.setDeviceId(attemptDeviceId);
   await client.follow(`${chatgptBase}/`, { referer: `${chatgptBase}/` });
   await client.getJson("GET", `${chatgptBase}/api/auth/providers`, {
     referer: `${chatgptBase}/`,
@@ -1000,7 +1116,7 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     throw new Error("Missing __Host-next-auth.csrf-token cookie; open the ChatGPT home page first or retry.");
   }
 
-  const deviceId = client.jar.value("oai-did", `${chatgptBase}/`) || crypto.randomUUID();
+  const deviceId = resolveClientDeviceId(client, chatgptBase);
   const authSessionLoggingId = crypto.randomUUID();
   const signinUrl =
     `${chatgptBase}/api/auth/signin/openai?` +
@@ -2122,6 +2238,7 @@ function isStoredCookie(cookie) {
 
 function createCheckpointWriter(checkpointPath, context) {
   return async (stage, payload = {}) => {
+    const environment = checkpointEnvironmentIdentity();
     const data = {
       version: 1,
       stage,
@@ -2129,6 +2246,8 @@ function createCheckpointWriter(checkpointPath, context) {
       email: context.email,
       chatgpt_base: context.chatgptBase,
       auth_base: context.authBase,
+      environment_attempt_id: environment.attemptId,
+      environment_profile_id: environment.profileId,
       warning: "This file contains login cookies and OAuth state. Do not share it.",
       cookies: context.client.jar.toJSON(),
       web: context.web || null,
@@ -2148,7 +2267,43 @@ async function readProtocolCheckpoint(checkpointPath) {
   ) {
     throw new Error("CHECKPOINT_INVALID: malformed login checkpoint");
   }
+  validateCheckpointEnvironment(data);
   return data;
+}
+
+function checkpointEnvironmentIdentity() {
+  const attemptId = String(process.env.SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID || "").trim();
+  const profileId = String(process.env.SUB_CONVERT_ENVIRONMENT_PROFILE_ID || "").trim();
+  const hasAttemptVariable = Object.hasOwn(process.env, "SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID");
+  const hasProfileVariable = Object.hasOwn(process.env, "SUB_CONVERT_ENVIRONMENT_PROFILE_ID");
+  const inConsoleEnvironment = hasAttemptVariable || hasProfileVariable;
+  if (inConsoleEnvironment && (!attemptId || !profileId)) {
+    const error = new Error(
+      "CHECKPOINT_INVALID: Console environment requires both SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID and SUB_CONVERT_ENVIRONMENT_PROFILE_ID",
+    );
+    error.code = "CHECKPOINT_ENVIRONMENT_INVALID";
+    throw error;
+  }
+  return {
+    attemptId,
+    profileId,
+    inConsoleEnvironment,
+  };
+}
+
+function validateCheckpointEnvironment(data) {
+  const environment = checkpointEnvironmentIdentity();
+  if (!environment.inConsoleEnvironment) return;
+  if (
+    data.environment_attempt_id !== environment.attemptId
+    || data.environment_profile_id !== environment.profileId
+  ) {
+    const error = new Error(
+      "CHECKPOINT_INVALID: checkpoint environment identity does not match current Console attempt/profile",
+    );
+    error.code = "CHECKPOINT_ENVIRONMENT_MISMATCH";
+    throw error;
+  }
 }
 
 async function writePrivateJson(filePath, data) {
@@ -2390,7 +2545,7 @@ Options:
   --priority <number>             sub2api priority. Default: 1
   --rate-multiplier <number>      sub2api rate_multiplier. Default: 1
   --proxy <url>                   Account proxy; supports http, socks5 and socks5h.
-  --tls-profile <name>            curl_cffi browser profile. Default: chrome146; use auto to enable probing
+  --tls-profile <name>            Explicit curl_cffi browser profile (required for ChatGPT/Auth TLS transport)
   --native-http                   Disable the Python TLS fingerprint transport.
   --chatgpt-base <url>            Default: ${DEFAULT_CHATGPT_BASE}
   --auth-base <url>               Default: ${DEFAULT_AUTH_BASE}

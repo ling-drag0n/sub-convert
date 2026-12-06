@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import json
-import uuid
 from typing import Any
 
 from curl_cffi import requests
 
 from sentinel_dynamic import (
-    PROXY,
-    TLS_PROFILE,
     fetch_assets,
     run_call,
     start_runtime,
+    validate_browser_identity,
 )
 
 
@@ -22,37 +20,40 @@ class SentinelClient:
 
     def __init__(
         self,
-        page_url: str = "https://auth.openai.com/create-account/password",
-        client: requests.Session | None = None,
-        screen_width: int = 1920,
-        screen_height: int = 1080,
-        user_agent: str | None = None,
-        browser_identity: dict[str, Any] | None = None,
+        *,
+        page_url: str,
+        client: requests.Session,
+        user_agent: str,
+        browser_identity: dict[str, Any],
+        device_id: str,
         node_command: str = "node",
-        device_id: str | None = None,
     ) -> None:
+        if client is None:
+            error = RuntimeError(
+                "SENTINEL_CLIENT_REQUIRED: SentinelClient requires the active TLS session"
+            )
+            error.code = "SENTINEL_CLIENT_REQUIRED"
+            raise error
         self.page_url = page_url
-        self.user_agent = user_agent or (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
-        )
-        self.browser_identity = browser_identity or {}
-        self.client = client or requests.Session(
-            impersonate=TLS_PROFILE,
-            proxies={"http": PROXY, "https": PROXY},
-            verify=False,
-        )
-        self._owns_client = client is None
-        resolved_device_id = device_id or self.client.cookies.get("oai-did") or str(uuid.uuid4())
+        self.user_agent = str(user_agent or "").strip()
+        self.browser_identity = validate_browser_identity(browser_identity, self.user_agent)
+        resolved_device_id = str(device_id or "").strip()
+        if not resolved_device_id:
+            error = RuntimeError(
+                "SENTINEL_DEVICE_ID_REQUIRED: SentinelClient requires an explicit device_id"
+            )
+            error.code = "SENTINEL_DEVICE_ID_REQUIRED"
+            raise error
+        self.client = client
         self.client.cookies.set("oai-did", resolved_device_id, domain=".openai.com", path="/")
         self.cookies = {"oai-did": resolved_device_id}
         self.assets = fetch_assets(self.client, page_url, self.user_agent)
         self.process, self.input_file = start_runtime(
-            self.assets, page_url, self.cookies,
-            screen_width=screen_width,
-            screen_height=screen_height,
+            self.assets,
+            page_url,
             user_agent=self.user_agent,
             browser_identity=self.browser_identity,
+            cookies=self.cookies,
             node_command=node_command,
         )
 
@@ -112,8 +113,6 @@ class SentinelClient:
                 self.process.kill()
                 self.process.wait()
         self.input_file.close()
-        if self._owns_client:
-            self.client.close()
 
     def __enter__(self) -> "SentinelClient":
         return self

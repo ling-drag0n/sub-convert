@@ -1,6 +1,7 @@
 const fs = require("fs");
 const readline = require("readline");
 const { JSDOM, VirtualConsole } = require("jsdom");
+const { installRuntimeEnvironment } = require("./runtime-environment.cjs");
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const outer = new JSDOM("<!doctype html><iframe></iframe>", {
@@ -32,12 +33,7 @@ function defineValue(target, name, value) {
   } catch (_) {}
 }
 
-defineValue(window.navigator, "userAgent", input.userAgent);
-defineValue(window.navigator, "appVersion", input.userAgent.replace(/^Mozilla\//, ""));
-const browserIdentity = input.browserIdentity || {};
-defineValue(window.navigator, "platform", browserIdentity.platform || "MacIntel");
-defineValue(window.navigator, "language", browserIdentity.locale || "zh-CN");
-defineValue(window.navigator, "languages", browserIdentity.languages || [browserIdentity.locale || "zh-CN", "zh"]);
+installRuntimeEnvironment(window, input);
 window.addEventListener("message", (event) => {
   if (!event.isTrusted) return;
   if (event.source !== outer.window) defineValue(event, "source", outer.window);

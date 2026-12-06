@@ -51,7 +51,7 @@ export function createAuxiliaryJobs({
     await applyProxyUpdate(job, options);
     mail.stop(job);
     sms.release(job, "idle");
-    await resetRun(job);
+    await resetRun(job, { preserveEnvironment: resumeAuthorization });
     await removePrivateFile(job.totpResultPath);
 
     job.currentPhone = null;
@@ -81,7 +81,7 @@ export function createAuxiliaryJobs({
     await applyProxyUpdate(job, options);
     mail.stop(job);
     sms.release(job, "idle");
-    await resetRun(job);
+    await resetRun(job, { preserveEnvironment: resumeAuthorization });
     await removePrivateFile(job.passwordAddResultPath);
 
     job.currentPhone = null;
@@ -181,6 +181,7 @@ export function createAuxiliaryJobs({
     job.runId = null;
     job.pendingNewPassword = null;
     job.passwordAddResumesAuthorization = false;
+    releaseEnvironment(job);
     touchJob(job, now());
     try {
       await persistence.saveMetadata(job);
@@ -204,6 +205,7 @@ export function createAuxiliaryJobs({
     job.runId = null;
     job.pendingNewPassword = null;
     job.passwordAddResumesAuthorization = false;
+    releaseEnvironment(job);
     job.child?.kill("SIGTERM");
     job.child = null;
     touchJob(job, now());
@@ -267,6 +269,7 @@ export function createAuxiliaryJobs({
     job.totpSetupSecret = null;
     job.totpSetupUri = null;
     job.totpSetupResumesAuthorization = false;
+    releaseEnvironment(job);
     touchJob(job, now());
     try {
       await persistence.saveMetadata(job);
@@ -293,6 +296,7 @@ export function createAuxiliaryJobs({
     job.runMode = null;
     job.child?.kill("SIGTERM");
     job.child = null;
+    releaseEnvironment(job);
     void removePrivateFile(job.totpResultPath).catch(() => {});
     touchJob(job, now());
     void persistence.saveMetadata(job).catch(() => {});
@@ -317,7 +321,6 @@ export function createAuxiliaryJobs({
   function resetProxyState(job) {
     job.proxyRiskRetryCount = 0;
     job.proxyConnectionFailureCount = 0;
-    job.directTlsFallbackAttempted = false;
     job.proxyRiskRestarting = false;
     job.proxySessionAttemptIds?.clear?.();
     job.proxyAttemptParserTail = "";
@@ -337,4 +340,10 @@ function assertCurrentResult(job, runId, operationId) {
     // 留下已生效的结果文件，由取消收尾或重启恢复保存，避免丢失账号凭据。
     throw new DOMException("账号设置收尾已被替换", "AbortError");
   }
+}
+
+function releaseEnvironment(job) {
+  if (job.status === "resume_available") return;
+  job.environmentAttemptId = null;
+  job.environmentProfileId = null;
 }

@@ -8,6 +8,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createConsoleApplication } from "../src/console/application.mjs";
+import { createDatabase } from "../src/console/infrastructure/database.mjs";
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
 import { createDatabaseFixture, seedPublicAccess } from "./helpers/database-fixture.mjs";
 
@@ -15,8 +16,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 async function fixture(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-runtime-"));
-  const databaseFixture = await createDatabaseFixture(t, { startDatabase: false });
+  const databaseFixture = await createDatabaseFixture(t, {
+    driver: process.env.SUB_CONVERT_TEST_DATABASE_URL ? "postgres" : "sqlite",
+    startDatabase: false,
+  });
   await seedPublicAccess(databaseFixture.pool);
+  await databaseFixture.releaseSetup();
   const webRoot = path.join(directory, "web");
   await fs.mkdir(path.join(webRoot, "dist"), { recursive: true });
   await fs.writeFile(path.join(webRoot, "index.html"), "<html><body>runtime development fixture</body></html>");
@@ -187,10 +192,17 @@ test("关机等待正在保存的创建命令，并阻止保存完成后的任�
   await closing;
   assert.equal(app.getState().lifecycle, "closed");
   assert.equal(app.getState().jobCount, 0);
-  const stored = await databaseFixture.base.query(
-    `SELECT 1 FROM "${databaseFixture.schema}".app_credentials WHERE email = $1`,
+  const observer = databaseFixture.driver === "sqlite"
+    ? createDatabase({ driver: "sqlite", filename: databaseFixture.filename })
+    : databaseFixture.base;
+  if (databaseFixture.driver === "sqlite") await observer.start({ acquireLock: false });
+  const stored = await observer.query(
+    databaseFixture.driver === "sqlite"
+      ? "SELECT 1 FROM app_credentials WHERE email = $1"
+      : `SELECT 1 FROM "${databaseFixture.schema}".app_credentials WHERE email = $1`,
     ["closing@example.test"],
   );
+  if (databaseFixture.driver === "sqlite") await observer.close();
   assert.equal(stored.rowCount, 0);
 });
 

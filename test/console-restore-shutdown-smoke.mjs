@@ -175,6 +175,7 @@ await seedJob({
   loginCheckpointAvailable: true,
   totpResultPath: path.join(interruptedTotpDir, "totp-setup-result.json"),
 });
+await databaseFixture.releaseSetup();
 
 const child = spawn(process.execPath, [
   process.platform === "win32"
@@ -186,7 +187,7 @@ const child = spawn(process.execPath, [
   cwd: projectRoot,
   env: {
     ...process.env,
-    DATABASE_URL: databaseFixture.connectionString,
+    ...databaseFixture.env,
     SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
     ONBOARDING_OUTPUT_ROOT: outputRoot,
     ONBOARDING_PROTOCOL_SCRIPT: path.join(projectRoot, "test", "mock-protocol-login.mjs"),
@@ -269,13 +270,22 @@ try {
   assert.ok(exit, "console did not exit after SIGTERM");
   assert.equal(exit.code, 0, logs);
   assert.ok(Date.now() - shutdownStartedAt < 5_000, "shutdown should abort the pending Sub2API monitor request");
-  const persisted = await databaseFixture.pool.query(
+  const assertionDatabase = databaseFixture.driver === "sqlite"
+    ? databaseFixture.database
+    : databaseFixture.pool;
+  if (databaseFixture.driver === "sqlite") {
+    await assertionDatabase.start({ acquireLock: false });
+  }
+  const persisted = await assertionDatabase.query(
     "SELECT status, view FROM app_jobs WHERE id = $1",
     [created.job.id],
   );
   assert.equal(persisted.rowCount, 1);
   assert.equal(persisted.rows[0].status, "canceled");
-  assert.equal(persisted.rows[0].view.prompt, "流程已取消");
+  const persistedView = typeof persisted.rows[0].view === "string"
+    ? JSON.parse(persisted.rows[0].view)
+    : persisted.rows[0].view;
+  assert.equal(persistedView.prompt, "流程已取消");
   console.log("console restore and graceful shutdown tests passed");
 } finally {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -353,10 +363,11 @@ async function seedJob({
     canRetry: true,
   };
   const sealed = secretBox.seal(payload, `job:${scope}:${id}`);
+  const jsonType = databaseFixture.driver === "sqlite" ? "" : "::jsonb";
   await databaseFixture.pool.query(
     `INSERT INTO app_jobs
       (id, scope, email, status, created_at, updated_at, payload, view, selection)
-     VALUES ($1,$2,$3,$4,$5,$5,$6::jsonb,$7::jsonb,$8::jsonb)`,
+     VALUES ($1,$2,$3,$4,$5,$5,$6${jsonType},$7${jsonType},$8${jsonType})`,
     [id, scope, email, status, createdAt, JSON.stringify(sealed), JSON.stringify(view), JSON.stringify({})],
   );
 }

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   browserIdentityForTlsProfile,
-  DirectTlsProfileProbe,
+  DirectTlsProfileCatalog,
   proxySupportsSessionRotation,
   rotateProxySession,
   TlsFingerprintTransport,
@@ -47,29 +47,36 @@ try {
   const expiringCookie = getResponse.headers.transportCookies.find((cookie) => cookie.name === "transport_a");
   assert.ok(expiringCookie.expires > Date.now() + 3_000_000, "cookie expiry should use Unix milliseconds");
 
-  const fallbackTransport = new TlsFingerprintTransport({ enabled: true, profile: "chrome999" });
-  const fallbackResponse = await fallbackTransport.request("GET", `http://127.0.0.1:${address.port}/fallback`);
-  assert.equal(fallbackResponse.status, 200, "unsupported TLS profiles should fall back to a supported profile");
-  await fallbackTransport.close();
-  await testConfigureStageProfileFallback();
+  const unsupportedTransport = new TlsFingerprintTransport({ enabled: true, profile: "chrome999" });
+  await assert.rejects(
+    unsupportedTransport.request("GET", `http://127.0.0.1:${address.port}/unsupported`),
+    (error) => error.code === "TLS_PROFILE_UNSUPPORTED",
+  );
+  await unsupportedTransport.close();
+  await testStrictProfileConfiguration();
   testCloudflareWorkerSessionReuse();
   testCloudflareClearanceScope();
   testSentinelWorkerSessionReuse();
-  testProfileProbeWorker();
   testBrowserIdentity();
-  await testSharedDirectProfileProbe();
+  await testSharedDirectProfileCatalog();
 
   const autoProfileTransport = new TlsFingerprintTransport({ enabled: true, profile: "auto" });
-  autoProfileTransport.send = async (message) => {
-    assert.equal(message.operation, "probe_profiles");
-    assert.equal(message.url, "https://chatgpt.com/");
-    assert.equal(message.concurrency, 4, "the dedicated TLS profile probe must use at most four requests");
-    return { profile: "chrome142", attempts: 3 };
+  await assert.rejects(
+    autoProfileTransport.prepareProxy(null, "https://chatgpt.com/"),
+    (error) => error.code === "TLS_PROFILE_REQUIRED",
+  );
+  await autoProfileTransport.close();
+
+  const profileListTransport = new TlsFingerprintTransport({ enabled: true, profile: "chrome142" });
+  profileListTransport.send = async (message) => {
+    assert.equal(message.operation, "list_profiles");
+    return { profiles: ["chrome146", "chrome142", "chrome146", "firefox135", "chrome"] };
   };
-  await autoProfileTransport.prepareProxy(null, "https://chatgpt.com/");
-  assert.equal(autoProfileTransport.profile, "chrome142");
-  assert.equal(autoProfileTransport.configuredProxy, null);
-  assert.equal(autoProfileTransport.configuredProfile, "chrome142");
+  assert.deepEqual(
+    await profileListTransport.listSupportedProfiles(),
+    ["chrome146", "chrome142"],
+  );
+  await profileListTransport.close();
 
   const identityTransport = new TlsFingerprintTransport({ enabled: true, profile: "chrome142" });
   const identityResponse = await identityTransport.request("GET", `http://127.0.0.1:${address.port}/identity`);
@@ -109,6 +116,7 @@ try {
 
   const sameProxyRetry = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
@@ -120,7 +128,7 @@ try {
   };
   let sameProxyRequests = 0;
   sameProxyRetry.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     sameProxyRequests += 1;
     if (sameProxyRequests <= 3) return riskResult;
     return {
@@ -139,12 +147,13 @@ try {
 
   const exhaustedRetry = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
   let exhaustedRequests = 0;
   exhaustedRetry.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     exhaustedRequests += 1;
     return riskResult;
   };
@@ -159,12 +168,13 @@ try {
 
   const ordinaryBadRequest = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
   let ordinaryBadRequestCount = 0;
   ordinaryBadRequest.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     ordinaryBadRequestCount += 1;
     return {
       status: 400,
@@ -184,6 +194,7 @@ try {
 
   const solvedChallenge = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
@@ -196,7 +207,7 @@ try {
   let solvedChallengeRequests = 0;
   let solveOperations = 0;
   solvedChallenge.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     if (message.operation === "solve_cloudflare") {
       solveOperations += 1;
       assert.equal(message.url, "https://chatgpt.com/");
@@ -227,12 +238,13 @@ try {
 
   const challenge400 = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
   let challenge400Count = 0;
   challenge400.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     challenge400Count += 1;
     return {
       status: 400,
@@ -252,12 +264,13 @@ try {
 
   const invalidState409 = new TlsFingerprintTransport({
     enabled: true,
+    profile: "chrome146",
     sameProxyRiskRetries: 3,
     sameProxyRiskRetryDelayMs: 0,
   });
   let invalidState409Count = 0;
   invalidState409.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     invalidState409Count += 1;
     return {
       status: 409,
@@ -275,10 +288,10 @@ try {
   assert.equal(invalidStateResponse.status, 409);
   assert.equal(invalidState409Count, 1, "JSON invalid_state must remain a phone-specific error");
 
-  const requestTimeout = new TlsFingerprintTransport({ enabled: true });
+  const requestTimeout = new TlsFingerprintTransport({ enabled: true, profile: "chrome146" });
   let timeoutRequests = 0;
   requestTimeout.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     timeoutRequests += 1;
     throw new Error(
       "Timeout: Failed to perform, curl: (28) Operation timed out after 30002 milliseconds with 63538 bytes received",
@@ -291,9 +304,9 @@ try {
   );
   assert.equal(timeoutRequests, 1, "a timed-out login request should rotate the proxy instead of retrying it in place");
 
-  const ordinaryRequestFailure = new TlsFingerprintTransport({ enabled: true });
+  const ordinaryRequestFailure = new TlsFingerprintTransport({ enabled: true, profile: "chrome146" });
   ordinaryRequestFailure.send = async (message) => {
-    if (message.operation === "configure") return {};
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
     throw new Error("application payload parsing failed");
   };
   await ordinaryRequestFailure.configure(fixed);
@@ -307,7 +320,7 @@ try {
   await new Promise((resolve) => server.close(resolve));
 }
 
-async function testConfigureStageProfileFallback() {
+async function testStrictProfileConfiguration() {
   const python = findTestPython();
   assert.ok(python, "a Python interpreter with curl_cffi is required for TLS tests");
   const workerPath = fileURLToPath(new URL("../src/tls_transport.py", import.meta.url));
@@ -335,16 +348,20 @@ class FakeRequests:
 
 module.requests = FakeRequests
 worker = module.Worker()
-worker.configure(None, "chrome146")
-assert worker.impersonate == "chrome145", worker.impersonate
-assert FakeRequests.attempts[:2] == ["chrome146", "chrome145"], FakeRequests.attempts
+try:
+    worker.configure(None, "chrome146")
+except module.TlsProfileUnsupportedError as error:
+    assert error.code == "TLS_PROFILE_UNSUPPORTED"
+else:
+    raise AssertionError("unsupported impersonation must not silently fall back")
+assert FakeRequests.attempts == ["chrome146"], FakeRequests.attempts
 `;
   const result = spawnSync(python.command, [...python.args, "-c", script, workerPath], {
     encoding: "utf8",
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
     windowsHide: true,
   });
-  assert.equal(result.status, 0, `configure-stage TLS fallback failed:\n${result.stderr || result.stdout}`);
+  assert.equal(result.status, 0, `strict TLS profile configuration failed:\n${result.stderr || result.stdout}`);
 
   const transport = new TlsFingerprintTransport({ enabled: true, profile: "chrome146" });
   transport.send = async (message) => {
@@ -353,9 +370,11 @@ assert FakeRequests.attempts[:2] == ["chrome146", "chrome145"], FakeRequests.att
     assert.equal(message.verifyTls, true);
     return { configured: true, profile: "chrome145" };
   };
-  await transport.configure(null);
-  assert.equal(transport.profile, "chrome145");
-  assert.equal(transport.configuredProfile, "chrome145");
+  await assert.rejects(
+    transport.configure(null),
+    (error) => error.code === "TLS_PROFILE_MISMATCH",
+  );
+  await transport.close();
 }
 
 function testCloudflareWorkerSessionReuse() {
@@ -461,15 +480,20 @@ active_session = object()
 captured = {}
 
 class FakeSentinelClient:
+    instances = []
     def __init__(self, **kwargs):
         assert kwargs["client"] is active_session
         captured.update(kwargs)
+        self.closed = False
+        self.flows = []
+        FakeSentinelClient.instances.append(self)
     def token(self, flow):
+        self.flows.append(flow)
         return '{"p":"proof","t":null,"c":"token","id":"device","flow":"' + flow + '"}'
     def session_observer_token(self, flow):
         return '{"so":{"required":true},"c":"collector","id":"device","flow":"' + flow + '"}'
     def close(self):
-        captured["closed"] = True
+        self.closed = True
 
 module.SentinelClient = FakeSentinelClient
 worker = module.Worker()
@@ -479,14 +503,43 @@ result = worker.generate_sentinel_tokens({
     "deviceID": "device",
     "pageUrl": "https://auth.openai.com/log-in/password",
     "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
-    "browserIdentity": {"platform": "MacIntel", "languages": ["zh-CN", "zh"]},
+    "browserIdentity": {
+        "profile": "chrome145",
+        "browserMajorVersion": 145,
+        "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
+        "secChUaPlatform": '"macOS"',
+        "platform": "MacIntel",
+        "locale": "zh-CN",
+        "languages": ["zh-CN", "zh"],
+        "timezoneId": "Asia/Shanghai",
+    },
+    "nodeCommand": "/usr/local/bin/node",
+})
+second = worker.generate_sentinel_tokens({
+    "flow": "email_otp_validate",
+    "deviceID": "device",
+    "pageUrl": "https://auth.openai.com/email-verification",
+    "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
+    "browserIdentity": {
+        "profile": "chrome145",
+        "browserMajorVersion": 145,
+        "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
+        "secChUaPlatform": '"macOS"',
+        "platform": "MacIntel",
+        "locale": "zh-CN",
+        "languages": ["zh-CN", "zh"],
+        "timezoneId": "Asia/Shanghai",
+    },
     "nodeCommand": "/usr/local/bin/node",
 })
 assert '"flow":"password_verify"' in result["token"]
+assert '"flow":"email_otp_validate"' in second["token"]
 assert result["soToken"] is not None
 assert captured["device_id"] == "device"
 assert captured["page_url"].endswith("/log-in/password")
-assert captured["closed"] is True
+assert len(FakeSentinelClient.instances) == 1
+assert FakeSentinelClient.instances[0].flows == ["password_verify", "email_otp_validate"]
+assert FakeSentinelClient.instances[0].closed is False
 `;
   const result = spawnSync(python.command, [...python.args, "-c", script, workerPath], {
     encoding: "utf8",
@@ -496,108 +549,20 @@ assert captured["closed"] is True
   assert.equal(result.status, 0, `Sentinel worker session reuse test failed:\n${result.stderr || result.stdout}`);
 }
 
-function testProfileProbeWorker() {
-  const python = findTestPython();
-  assert.ok(python, "a Python interpreter with curl_cffi is required for TLS tests");
-  const workerPath = fileURLToPath(new URL("../src/tls_transport.py", import.meta.url));
-  const script = String.raw`
-import importlib.util
-import sys
-
-spec = importlib.util.spec_from_file_location("tosub2_tls_transport", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-
-class FakeHeaders(dict):
-    pass
-
-class FakeResponse:
-    def __init__(self, status, headers=None, content=b""):
-        self.status_code = status
-        self.headers = FakeHeaders(headers or {})
-        self.content = content
-
-class FakeSession:
-    def __init__(self, profile):
-        self.profile = profile
-        self.closed = False
-
-    def get(self, url, timeout, allow_redirects):
-        assert url == "https://chatgpt.com/"
-        if self.profile == "chrome146":
-            return FakeResponse(403, {"content-type": "text/html", "cf-mitigated": "challenge"}, b"Just a moment")
-        return FakeResponse(200, {"content-type": "text/html"}, b"ChatGPT")
-
-    def close(self):
-        self.closed = True
-
-class FakeRequests:
-    attempts = []
-
-    @classmethod
-    def Session(cls, impersonate, proxy):
-        assert proxy is None
-        cls.attempts.append(impersonate)
-        return FakeSession(impersonate)
-
-module.requests = FakeRequests
-worker = module.Worker()
-result = worker.probe_profiles("https://chatgpt.com/", ["chrome146", "chrome142"], 1000)
-assert result == {"profile": "chrome142", "attempts": 2}, result
-assert worker.impersonate == "chrome142"
-assert FakeRequests.attempts == ["chrome146", "chrome142"]
-FakeRequests.attempts = []
-bounded = module.Worker().probe_profiles(
-    "https://chatgpt.com/",
-    ["chrome146", "chrome142", "chrome141", "chrome140", "chrome139"],
-    1000,
-    80,
-)
-assert bounded == {"profile": "chrome142", "attempts": 4}, bounded
-assert FakeRequests.attempts == ["chrome146", "chrome142", "chrome141", "chrome140"]
-profiles = worker._supported_chrome_profiles()
-assert profiles[0] == "chrome146", profiles
-assert "chrome142" in profiles
-assert "chrome131_android" not in profiles
-assert "chrome" not in profiles
-assert worker._is_usable_probe_response(
-    FakeResponse(302, {"location": "/cdn-cgi/challenge-platform/test"}),
-    "https://chatgpt.com/",
-) is False
-assert worker._is_usable_probe_response(
-    FakeResponse(302, {"location": "https://example.com/"}),
-    "https://chatgpt.com/",
-) is False
-assert worker._is_usable_probe_response(
-    FakeResponse(302, {"location": "/auth/login"}),
-    "https://chatgpt.com/",
-) is True
-`;
-  const result = spawnSync(python.command, [...python.args, "-c", script, workerPath], {
-    encoding: "utf8",
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
-    windowsHide: true,
-  });
-  assert.equal(result.status, 0, `TLS profile probe test failed:\n${result.stderr || result.stdout}`);
-}
-
-async function testSharedDirectProfileProbe() {
+async function testSharedDirectProfileCatalog() {
   let factoryCalls = 0;
-  let prepareCalls = 0;
+  let listCalls = 0;
   let closeCalls = 0;
-  let releaseProbe;
-  const gate = new Promise((resolve) => { releaseProbe = resolve; });
-  const probe = new DirectTlsProfileProbe({
+  let releaseList;
+  const gate = new Promise((resolve) => { releaseList = resolve; });
+  const catalog = new DirectTlsProfileCatalog({
     transportFactory: () => {
       factoryCalls += 1;
       return {
-        profile: "auto",
-        async prepareProxy(proxy, url) {
-          prepareCalls += 1;
-          assert.equal(proxy, null);
-          assert.equal(url, "https://chatgpt.com/");
+        async listSupportedProfiles() {
+          listCalls += 1;
           await gate;
-          this.profile = "chrome142";
+          return ["chrome142", "chrome146", "chrome142"];
         },
         async close() {
           closeCalls += 1;
@@ -606,34 +571,68 @@ async function testSharedDirectProfileProbe() {
     },
   });
 
-  const pending = Array.from({ length: 20 }, () => probe.resolve());
+  const pending = Array.from({ length: 20 }, () => catalog.list());
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(factoryCalls, 1, "20 concurrent jobs must share one TLS profile probe");
-  assert.equal(prepareCalls, 1, "the shared probe must only start one profile scan");
-  releaseProbe();
-  assert.deepEqual(await Promise.all(pending), Array(20).fill("chrome142"));
+  assert.equal(factoryCalls, 1, "20 concurrent jobs must share one TLS profile catalog load");
+  assert.equal(listCalls, 1, "the shared catalog must only read local capabilities once");
+  releaseList();
+  assert.deepEqual(await Promise.all(pending), Array(20).fill(["chrome146", "chrome142"]));
   assert.equal(closeCalls, 1);
-  assert.equal(await probe.resolve(), "chrome142");
-  assert.equal(factoryCalls, 1, "a successful profile must remain cached");
+  const cached = await catalog.list();
+  assert.deepEqual(cached, ["chrome146", "chrome142"]);
+  cached.push("chrome999");
+  assert.deepEqual(await catalog.list(), ["chrome146", "chrome142"]);
+  assert.equal(factoryCalls, 1, "a successful catalog load must remain cached");
 
   let retryFactoryCalls = 0;
-  const retryProbe = new DirectTlsProfileProbe({
+  const retryCatalog = new DirectTlsProfileCatalog({
     transportFactory: () => {
       retryFactoryCalls += 1;
       const attempt = retryFactoryCalls;
       return {
-        profile: "auto",
-        async prepareProxy() {
+        async listSupportedProfiles() {
           if (attempt === 1) throw new Error("temporary probe failure");
-          this.profile = "chrome141";
+          return ["chrome141"];
         },
         async close() {},
       };
     },
   });
-  await assert.rejects(retryProbe.resolve(), /temporary probe failure/);
-  assert.equal(await retryProbe.resolve(), "chrome141");
-  assert.equal(retryFactoryCalls, 2, "a failed shared probe must be retryable");
+  await assert.rejects(retryCatalog.list(), /temporary probe failure/);
+  assert.deepEqual(await retryCatalog.list(), ["chrome141"]);
+  assert.equal(retryFactoryCalls, 2, "a failed catalog load must be retryable");
+
+  const emptyCatalog = new DirectTlsProfileCatalog({
+    transportFactory: () => ({
+      async listSupportedProfiles() {
+        return [];
+      },
+      async close() {},
+    }),
+  });
+  assert.deepEqual(await emptyCatalog.list(), []);
+  assert.deepEqual(await emptyCatalog.list(), []);
+
+  const originalListSupportedProfiles = TlsFingerprintTransport.prototype.listSupportedProfiles;
+  const originalClose = TlsFingerprintTransport.prototype.close;
+  let processCatalogLoads = 0;
+  TlsFingerprintTransport.prototype.listSupportedProfiles = async () => {
+    processCatalogLoads += 1;
+    return ["chrome140"];
+  };
+  TlsFingerprintTransport.prototype.close = async () => {};
+  try {
+    const firstProcessCatalog = new DirectTlsProfileCatalog();
+    const secondProcessCatalog = new DirectTlsProfileCatalog();
+    assert.deepEqual(await Promise.all([
+      firstProcessCatalog.list(),
+      secondProcessCatalog.list(),
+    ]), [["chrome140"], ["chrome140"]]);
+    assert.equal(processCatalogLoads, 1, "default catalogs must share one process capability load");
+  } finally {
+    TlsFingerprintTransport.prototype.listSupportedProfiles = originalListSupportedProfiles;
+    TlsFingerprintTransport.prototype.close = originalClose;
+  }
 }
 
 function testBrowserIdentity() {

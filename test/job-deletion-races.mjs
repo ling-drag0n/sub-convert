@@ -195,6 +195,7 @@ async function createServiceFixture(t) {
     }),
     require() {},
     requireAdmin() {},
+    assertFingerprintConfiguration: async () => {},
     checkScope: async () => principal,
   };
   const input = {
@@ -222,6 +223,9 @@ async function createServiceFixture(t) {
     sms,
     runner,
     access,
+    fingerprints: {
+      select: async () => "chrome146",
+    },
     isClosing: () => false,
     onSuccess: async () => {},
     onFailure: async () => {},
@@ -269,7 +273,6 @@ function makeJob(id, email) {
     restartRequired: false,
     proxyRiskRetryCount: 0,
     proxyConnectionFailureCount: 0,
-    directTlsFallbackAttempted: false,
     proxyRiskRestarting: false,
     proxyAttemptParserTail: "",
     proxySessionAttemptIds: new Set(),

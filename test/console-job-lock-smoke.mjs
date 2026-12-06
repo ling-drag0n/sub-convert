@@ -21,7 +21,7 @@ await seedPublicAccess(databaseFixture.pool);
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
 await databaseFixture.pool.query(
   "UPDATE app_settings SET secret = $1 WHERE id = 1",
-  [createSecretBox(databaseFixture.masterKey).seal({
+  [JSON.stringify(createSecretBox(databaseFixture.masterKey).seal({
     integrations: {
       mail: {
         method: "POST",
@@ -29,8 +29,9 @@ await databaseFixture.pool.query(
         headers: { Authorization: "Bearer mailbox-test-token", "Content-Type": "application/json" },
       },
     },
-  }, "app-settings")],
+  }, "app-settings"))],
 );
+await databaseFixture.releaseSetup();
 let latestMailboxRequest = null;
 const mailbox = http.createServer(async (req, res) => {
   const chunks = [];
@@ -59,7 +60,7 @@ const child = spawn(process.execPath, [
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),
     ONBOARDING_PROTOCOL_SCRIPT: path.join(projectRoot, "test", "mock-queue-protocol.mjs"),
     TOSUB2_TLS_PROFILE: "chrome142",
-    DATABASE_URL: databaseFixture.connectionString,
+    ...databaseFixture.env,
     SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
   },
   stdio: ["ignore", "pipe", "pipe"],

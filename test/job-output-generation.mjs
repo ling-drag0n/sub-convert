@@ -6,46 +6,22 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { createDatabaseFixture } from "./helpers/database-fixture.mjs";
+import { createDatabaseFixture, seedPublicAccess } from "./helpers/database-fixture.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-job-output-"));
 const behaviorFile = path.join(outputRoot, "behavior.txt");
 const masterKeyFile = path.join(outputRoot, "master-key");
 const protocolWrapper = path.join(outputRoot, "mock-protocol-wrapper.mjs");
-const databaseFixture = await createDatabaseFixture(null, { poolMax: 4 });
+const databaseFixture = await createDatabaseFixture(null, { poolMax: 4, startDatabase: false });
 const masterKey = Buffer.alloc(32, 0x2a);
 await fs.writeFile(masterKeyFile, masterKey.toString("base64url"));
-const databaseUrl = new URL(databaseFixture.pool.options.connectionString);
-databaseUrl.searchParams.set("options", `-c search_path=${databaseFixture.schema}`);
-await databaseFixture.pool.query(
-  `INSERT INTO app_settings(id, data, version)
-   VALUES (1, $1::jsonb, 1)`,
-  [JSON.stringify({
-    policies: {
-      authorization: "public",
-      token_refresh: "public",
-      probe: "off",
-      online_mfa: "off",
-      account_setup: "off",
-      sms: "off",
-      sub2api_upload: "off",
-    },
-    limits: {
-      protocol: 20,
-      network: 20,
-      queue: 1000,
-      keyQueue: 100,
-      guestQueue: 5,
-      guestConcurrency: 1,
-    },
-    version: 1,
-  })],
-);
+await seedPublicAccess(databaseFixture.pool);
+await databaseFixture.releaseSetup();
 await fs.writeFile(behaviorFile, "valid:initial\n");
 await fs.writeFile(
   protocolWrapper,
-  `process.env.MOCK_OUTPUT_BEHAVIOR_FILE = process.env.TOSUB2_TLS_PROFILE;\n`
+  `process.env.MOCK_OUTPUT_BEHAVIOR_FILE = ${JSON.stringify(behaviorFile)};\n`
     + `await import(${JSON.stringify(pathToFileURL(path.join(projectRoot, "test", "mock-output-generation-protocol.mjs")).href)});\n`,
 );
 
@@ -61,11 +37,10 @@ const child = spawn(process.execPath, [
   cwd: projectRoot,
   env: {
     ...process.env,
-    DATABASE_URL: databaseUrl.toString(),
+    ...databaseFixture.env,
     SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
     ONBOARDING_OUTPUT_ROOT: outputRoot,
     ONBOARDING_PROTOCOL_SCRIPT: protocolWrapper,
-    TOSUB2_TLS_PROFILE: behaviorFile,
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "credentials"),
   },
   stdio: ["ignore", "pipe", "pipe"],

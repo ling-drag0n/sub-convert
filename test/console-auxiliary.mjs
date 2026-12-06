@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { createAuxiliaryJobs } from "../src/console/application/auxiliary-jobs.mjs";
+import { createJobLocks } from "../src/console/application/job-locks.mjs";
+import { createJobService } from "../src/console/application/job-service.mjs";
 
 test("辅助任务保留检查点并完成密码添加", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "auxiliary-password-"));
@@ -50,6 +52,169 @@ test("辅助任务保留检查点并完成密码添加", async () => {
   assert.ok(calls.includes("metadata"));
 
   await fs.rm(root, { recursive: true, force: true });
+});
+
+test("恢复授权时辅助任务保留浏览器环境", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "auxiliary-environment-resume-"));
+  const checkpointPath = path.join(root, "login-checkpoint.json");
+  await fs.writeFile(checkpointPath, "{}");
+  const job = createJob({
+    status: "resume_available",
+    resultSaved: false,
+    loginCheckpointAvailable: true,
+    checkpointPath,
+    environmentAttemptId: "environment-attempt-1",
+    environmentProfileId: "browser-profile-1",
+  });
+  const service = createService(job, {
+    saveCredentials: async () => true,
+    saveMetadata: async () => {},
+  });
+
+  await service.startPassword(job);
+
+  assert.equal(job.environmentAttemptId, "environment-attempt-1");
+  assert.equal(job.environmentProfileId, "browser-profile-1");
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test("JobService 组合根向辅助流程转发环境保留选项", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "auxiliary-service-environment-"));
+  const checkpointPath = path.join(root, "login-checkpoint.json");
+  await fs.writeFile(checkpointPath, "{}");
+  const job = createJob({
+    scope: "key:service-environment",
+    status: "resume_available",
+    resultSaved: false,
+    loginCheckpointAvailable: true,
+    checkpointPath,
+    passwordAddResultPath: path.join(root, "password-add-result.json"),
+    outputPath: path.join(root, "account.json"),
+    runOutputPath: null,
+    queueRunId: null,
+    queuedMode: null,
+    runMode: null,
+    runId: null,
+    child: null,
+    environmentAttemptId: "environment-attempt-service",
+    environmentProfileId: "chrome146",
+  });
+  const jobs = new Map([[job.id, job]]);
+  const principal = {
+    kind: "key",
+    id: "service-environment",
+    scope: job.scope,
+    modules: ["account_setup"],
+    maxConcurrency: 1,
+  };
+  const persistence = {
+    async saveMetadata() {},
+    async saveCredentials() {},
+    async insert() {},
+    async remove() { return 0; },
+    async get() { return null; },
+    async find() { return null; },
+    async query() {
+      return {
+        jobs: [],
+        pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+        stats: { active: 0, queued: 0, completed: 0 },
+      };
+    },
+    async selection() { return { selection: [], nextCursor: null }; },
+  };
+  const service = createJobService({
+    jobs,
+    locks: createJobLocks(),
+    config: {
+      outputRoot: root,
+      workspaceRoot: root,
+      protocolScript: path.join(root, "protocol-fixture.mjs"),
+    },
+    repository: {
+      async ensureJobDirectory() {},
+      async removeJobDirectory() {},
+    },
+    persistence,
+    input: {
+      normalizeTotpSecret: (value) => String(value || "").trim(),
+      normalizeLoginCredentials: () => ({
+        password: "",
+        totpSecret: "",
+        mailApiUrl: "",
+        mailRequestBody: "",
+      }),
+    },
+    mail: {
+      stop() {},
+      async baseline() {},
+      async poll() {},
+      getConfig: () => ({}),
+      async close() {},
+    },
+    sms: {
+      release() {},
+      stop() {},
+      async poll() {},
+      complete() {},
+      async acquire() {},
+      async close() {},
+    },
+    runner: {
+      start() {
+        throw new Error("paused service must not start protocol runner");
+      },
+    },
+    access: {
+      require() {},
+      requireAdmin() {},
+      async checkScope() { return principal; },
+      getSettings: () => ({
+        limits: {
+          protocol: 20,
+          network: 20,
+          queue: 100,
+          keyQueue: 100,
+          guestQueue: 5,
+          guestConcurrency: 1,
+        },
+        integrations: { proxyUrl: null },
+      }),
+    },
+    fingerprints: { select: async () => "chrome146" },
+    isClosing: () => false,
+    onSuccess: async () => {},
+    onFailure: async () => {},
+  });
+  t.after(async () => {
+    await service.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  await service.forPrincipal(principal).operate(job, "add-password", {});
+
+  assert.equal(job.status, "queued");
+  assert.equal(job.queuedMode, "password_add");
+  assert.equal(job.environmentAttemptId, "environment-attempt-service");
+  assert.equal(job.environmentProfileId, "chrome146");
+});
+
+test("已完成任务的辅助任务创建新浏览器环境", async () => {
+  const job = createJob({
+    status: "completed",
+    resultSaved: true,
+    environmentAttemptId: "environment-attempt-old",
+    environmentProfileId: "browser-profile-old",
+  });
+  const service = createService(job, {
+    saveCredentials: async () => true,
+    saveMetadata: async () => {},
+  });
+
+  await service.startPassword(job);
+
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
 });
 
 test("TOTP 激活成功但数据库写入失败时保留私有结果文件", async () => {
@@ -206,12 +371,16 @@ function createService(job, persistence) {
       currentJob.queuedMode = mode;
       currentJob.prompt = prompt;
     },
-    resetRun: async (currentJob) => {
+    resetRun: async (currentJob, { preserveEnvironment = false } = {}) => {
       currentJob.runId = null;
       currentJob.runMode = null;
       currentJob.parserTail = "";
       currentJob.lastError = null;
       currentJob.child = null;
+      if (!preserveEnvironment) {
+        currentJob.environmentAttemptId = null;
+        currentJob.environmentProfileId = null;
+      }
     },
   });
 }
@@ -234,6 +403,8 @@ function createJob(overrides) {
     loginCheckpointAvailable: false,
     autoRepairBlocked: false,
     proxySessionAttemptIds: new Set(),
+    environmentAttemptId: null,
+    environmentProfileId: null,
     ...overrides,
   };
 }

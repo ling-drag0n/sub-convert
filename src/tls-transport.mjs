@@ -2,52 +2,43 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAttemptIdentity } from "./environment-identity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.join(__dirname, "tls_transport.py");
-const DEFAULT_PROFILE = "chrome146";
 const DEFAULT_TIMEOUT_MS = 30_000;
-const PROFILE_PROBE_TIMEOUT_MS = 15_000;
-const PROFILE_PROBE_TOTAL_TIMEOUT_MS = 300_000;
-const PROFILE_PROBE_CONCURRENCY = 4;
 const DEFAULT_SAME_PROXY_RISK_RETRIES = 3;
 const DEFAULT_SAME_PROXY_RISK_RETRY_DELAY_MS = 1_000;
 const DEFAULT_CLOUDFLARE_SOLVER_TIMEOUT_MS = 70_000;
 const UNCONFIGURED = Symbol("unconfigured");
+const PROCESS_PROFILE_CATALOG_CACHE = {
+  profiles: null,
+  pending: null,
+};
 
-export function browserIdentityForTlsProfile(profile = DEFAULT_PROFILE) {
-  const normalizedProfile = String(profile || DEFAULT_PROFILE).trim();
-  const majorVersion = Number(/^chrome(\d+)/i.exec(normalizedProfile)?.[1] || 146);
-  const usesMacOs = majorVersion >= 119;
-  const platformToken = usesMacOs
-    ? "Macintosh; Intel Mac OS X 10_15_7"
-    : "Windows NT 10.0; Win64; x64";
-  const platform = usesMacOs ? "macOS" : "Windows";
-  return {
-    profile: normalizedProfile,
-    browser: "chrome",
-    browserMajorVersion: majorVersion,
-    userAgent:
-      `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 ` +
-      `(KHTML, like Gecko) Chrome/${majorVersion}.0.0.0 Safari/537.36`,
-    secChUa:
-      `"Chromium";v="${majorVersion}", "Google Chrome";v="${majorVersion}", "Not.A/Brand";v="99"`,
-    secChUaMobile: "?0",
-    secChUaPlatform: `"${platform}"`,
-    acceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
-    locale: "zh-CN",
-    languages: ["zh-CN", "zh", "en"],
-    timezoneId: "Asia/Shanghai",
-    os: usesMacOs ? "macos" : "windows",
-    osVersion: usesMacOs ? "15.7.0" : "10.0",
-    platform: usesMacOs ? "MacIntel" : "Win32",
-  };
+export function browserIdentityForTlsProfile(profile, {
+  attemptId = "profile-preview",
+  locale,
+  languages,
+  acceptLanguage,
+  timezoneId,
+} = {}) {
+  return createAttemptIdentity({
+    attemptId,
+    profile,
+    locale,
+    languages,
+    acceptLanguage,
+    timezoneId,
+  });
 }
 
 export class TlsFingerprintTransport {
   constructor({
     enabled = true,
-    profile = DEFAULT_PROFILE,
+    profile = null,
+    attemptId = null,
+    browserIdentity = null,
     verbose = false,
     maxProxySessionAttempts = 10,
     sameProxyRiskRetries = DEFAULT_SAME_PROXY_RISK_RETRIES,
@@ -56,8 +47,23 @@ export class TlsFingerprintTransport {
     cloudflareSolverTimeoutMs = DEFAULT_CLOUDFLARE_SOLVER_TIMEOUT_MS,
   } = {}) {
     this.enabled = Boolean(enabled);
-    this.profile = profile || DEFAULT_PROFILE;
+    this.profile = String(profile || "").trim() || null;
     this.identityProfile = this.profile;
+    this.attemptId = String(attemptId || "").trim() || randomUUID();
+    const suppliedIdentity = browserIdentity && typeof browserIdentity === "object"
+      ? browserIdentity
+      : null;
+    if (suppliedIdentity && suppliedIdentity.profile !== this.profile) {
+      const error = new Error("TLS_PROFILE_MISMATCH: browser identity profile does not match transport profile");
+      error.code = "TLS_PROFILE_MISMATCH";
+      throw error;
+    }
+    this.identity = suppliedIdentity || (
+      /^chrome\d+[a-z]?$/i.test(this.profile || "")
+        ? browserIdentityForTlsProfile(this.profile, { attemptId: this.attemptId })
+        : null
+    );
+    this.browserIdentity = this.identity;
     this.verbose = Boolean(verbose);
     this.child = null;
     this.stdoutBuffer = "";
@@ -83,16 +89,40 @@ export class TlsFingerprintTransport {
   async configure(proxy, { force = false } = {}) {
     if (!this.enabled) return;
     if (!force && this.configuredProxy === (proxy || null) && this.configuredProfile === this.profile) return;
+    const requestedProfile = this.profile;
+    if (!/^chrome\d+[a-z]?$/i.test(String(requestedProfile || ""))) {
+      const error = new Error("TLS profile must be explicitly selected from the supported profile catalog");
+      error.code = "TLS_PROFILE_REQUIRED";
+      throw error;
+    }
     const result = await this.send({
       operation: "configure",
       proxy: proxy || null,
-      impersonate: this.profile,
+      impersonate: requestedProfile,
       verifyTls: shouldVerifyTlsForProxy(proxy),
     });
     const actualProfile = String(result?.profile || "").trim();
-    if (/^chrome\d+[a-z]?$/i.test(actualProfile)) this.profile = actualProfile;
+    if (actualProfile !== requestedProfile) {
+      const error = new Error(
+        `TLS worker selected ${actualProfile || "<empty>"} instead of requested ${requestedProfile}`,
+      );
+      error.code = "TLS_PROFILE_MISMATCH";
+      throw error;
+    }
+    this.profile = actualProfile;
     const identityProfile = String(result?.identityProfile || actualProfile || this.profile).trim();
-    this.identityProfile = /^chrome\d+[a-z]?$/i.test(identityProfile) ? identityProfile : this.profile;
+    if (identityProfile !== requestedProfile) {
+      const error = new Error(
+        `TLS worker identity profile ${identityProfile || "<empty>"} does not match requested ${requestedProfile}`,
+      );
+      error.code = "TLS_PROFILE_MISMATCH";
+      throw error;
+    }
+    this.identityProfile = identityProfile;
+    if (!this.identity || this.identity.profile !== identityProfile) {
+      this.identity = browserIdentityForTlsProfile(identityProfile, { attemptId: this.attemptId });
+      this.browserIdentity = this.identity;
+    }
     this.configuredProxy = proxy || null;
     this.configuredProfile = this.profile;
   }
@@ -102,27 +132,17 @@ export class TlsFingerprintTransport {
     await this.configure(this.configuredProxy === UNCONFIGURED ? null : this.configuredProxy, { force: true });
   }
 
+  async listSupportedProfiles() {
+    const result = await this.send({ operation: "list_profiles" });
+    const profiles = Array.isArray(result?.profiles) ? result.profiles : [];
+    return [...new Set(profiles.map((value) => String(value || "").trim()))]
+      .filter((value) => /^chrome\d+[a-z]?$/i.test(value));
+  }
+
   async prepareProxy(proxyTemplate, validationUrl) {
     if (!this.enabled) return null;
     const template = String(proxyTemplate || "").trim();
     if (!template) {
-      if (this.profile === "auto") {
-        const result = await this.send({
-          operation: "probe_profiles",
-          url: validationUrl,
-          probeTimeoutMs: PROFILE_PROBE_TIMEOUT_MS,
-          concurrency: PROFILE_PROBE_CONCURRENCY,
-          timeoutMs: PROFILE_PROBE_TOTAL_TIMEOUT_MS,
-        });
-        this.profile = String(result.profile);
-        this.identityProfile = this.profile;
-        this.configuredProxy = null;
-        this.configuredProfile = this.profile;
-        console.log(
-          `[tls] 本机直连指纹探测通过：${this.profile}（共探测 ${Number(result.attempts) || 1} 个候选）。`,
-        );
-        return null;
-      }
       await this.configure(null, { force: true });
       return null;
     }
@@ -143,12 +163,16 @@ export class TlsFingerprintTransport {
       }
       try {
         await this.configure(proxy, { force: true });
-        const identity = browserIdentityForTlsProfile(this.identityProfile);
+        const identity = this.requireIdentity();
         const response = await this.request("GET", validationUrl, {
           timeoutMs: DEFAULT_TIMEOUT_MS,
           discardBody: false,
           headers: {
             "user-agent": identity.userAgent,
+            "accept-language": identity.acceptLanguage,
+            "sec-ch-ua": identity.secChUa,
+            "sec-ch-ua-mobile": identity.secChUaMobile,
+            "sec-ch-ua-platform": identity.secChUaPlatform,
             accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
           },
         });
@@ -191,6 +215,19 @@ export class TlsFingerprintTransport {
     const headers = options.headers instanceof Headers
       ? [...options.headers.entries()]
       : Object.entries(options.headers || {});
+    if (this.enabled) {
+      const identity = this.requireIdentity();
+      const supplied = new Map(headers.map(([name, value]) => [String(name).toLowerCase(), [name, value]]));
+      for (const [name, value] of [
+        ["user-agent", identity.userAgent],
+        ["accept-language", identity.acceptLanguage],
+        ["sec-ch-ua", identity.secChUa],
+        ["sec-ch-ua-mobile", identity.secChUaMobile],
+        ["sec-ch-ua-platform", identity.secChUaPlatform],
+      ]) {
+        if (!supplied.has(name)) headers.push([name, value]);
+      }
+    }
     const body = encodeBody(options.body);
     const request = {
       operation: "request",
@@ -277,14 +314,15 @@ export class TlsFingerprintTransport {
   }
 
   async solveCloudflareChallenge(url, result, headers) {
+    const identity = this.requireIdentity();
     const userAgent = headers.find(([name]) => String(name).toLowerCase() === "user-agent")?.[1]
-      || browserIdentityForTlsProfile(this.identityProfile || this.profile).userAgent;
+      || identity.userAgent;
     return this.send({
       operation: "solve_cloudflare",
       url,
       challengeBody: result.body || "",
       userAgent: String(userAgent),
-      browserIdentity: browserIdentityForTlsProfile(this.identityProfile || this.profile),
+      browserIdentity: identity,
       nodeCommand: process.execPath,
       solverTimeoutMs: this.cloudflareSolverTimeoutMs,
       timeoutMs: this.cloudflareSolverTimeoutMs,
@@ -295,15 +333,21 @@ export class TlsFingerprintTransport {
     if (!this.enabled) {
       throw new Error("动态 Sentinel 令牌需要启用 Python TLS 传输层");
     }
-    const identity = browserIdentityForTlsProfile(this.identityProfile || this.profile);
+    const identity = this.requireIdentity();
+    const resolvedDeviceId = String(deviceID || "").trim();
+    if (!resolvedDeviceId) {
+      const error = new Error("SENTINEL_DEVICE_ID_REQUIRED: deviceID is required");
+      error.code = "SENTINEL_DEVICE_ID_REQUIRED";
+      throw error;
+    }
     return this.send({
       operation: "generate_sentinel_tokens",
       flow: String(flow || "default"),
-      deviceID: String(deviceID || ""),
+      deviceID: resolvedDeviceId,
       pageUrl: String(pageUrl || "https://auth.openai.com/create-account/password"),
       includeSessionObserver: Boolean(includeSessionObserver),
       userAgent: identity.userAgent,
-      browserIdentity: identity,
+      browserIdentity: Object.freeze({ ...identity, deviceId: resolvedDeviceId }),
       nodeCommand: process.execPath,
       timeoutMs: 120_000,
     });
@@ -311,6 +355,20 @@ export class TlsFingerprintTransport {
 
   hasConfiguredProxy() {
     return this.enabled && this.configuredProxy !== UNCONFIGURED && Boolean(this.configuredProxy);
+  }
+
+  requireIdentity() {
+    const profile = String(this.identityProfile || this.profile || "").trim();
+    if (!profile) {
+      const error = new Error("TLS profile must be explicitly selected from the supported profile catalog");
+      error.code = "TLS_PROFILE_REQUIRED";
+      throw error;
+    }
+    if (!this.identity || this.identity.profile !== profile) {
+      this.identity = browserIdentityForTlsProfile(profile, { attemptId: this.attemptId });
+      this.browserIdentity = this.identity;
+    }
+    return this.identity;
   }
 
   async send(message) {
@@ -374,7 +432,11 @@ export class TlsFingerprintTransport {
       this.pending.delete(String(message.id));
       clearTimeout(pending.timer);
       if (message.ok) pending.resolve(message.result);
-      else pending.reject(new Error(String(message.error || "TLS worker request failed")));
+      else {
+        const error = new Error(String(message.error || "TLS worker request failed"));
+        if (message.code) error.code = String(message.code);
+        pending.reject(error);
+      }
     }
   }
 
@@ -388,53 +450,71 @@ export class TlsFingerprintTransport {
 
   async close() {
     if (this.closed) return;
+    if (!this.child) {
+      this.closed = true;
+      return;
+    }
+    const child = this.child;
+    await this.send({ operation: "close", timeoutMs: 2_000 }).catch(() => {});
     this.closed = true;
-    if (!this.child) return;
-    this.child.kill();
+    if (this.child === child) child.kill();
     this.child = null;
     this.failPending(new Error("TLS transport closed"));
   }
 }
 
-export class DirectTlsProfileProbe {
+export class DirectTlsProfileCatalog {
   constructor({
-    explicitProfile = "",
-    validationUrl = "https://chatgpt.com/",
-    transportFactory = () => new TlsFingerprintTransport({ enabled: true, profile: "auto" }),
+    transportFactory = null,
   } = {}) {
-    this.profile = String(explicitProfile || "").trim() || null;
-    this.validationUrl = validationUrl;
-    this.transportFactory = transportFactory;
-    this.pending = null;
+    const customFactory = typeof transportFactory === "function";
+    this.transportFactory = customFactory
+      ? transportFactory
+      : () => new TlsFingerprintTransport({ enabled: true });
+    this.cache = customFactory
+      ? { profiles: null, pending: null }
+      : PROCESS_PROFILE_CATALOG_CACHE;
   }
 
-  async resolve() {
-    if (this.profile) return this.profile;
-    if (this.pending) return this.pending;
+  async list() {
+    if (this.cache.profiles) return [...this.cache.profiles];
+    if (this.cache.pending) return this.cache.pending;
 
-    const operation = this.probe();
-    this.pending = operation;
+    const operation = this.load();
+    this.cache.pending = operation;
     try {
-      return await operation;
+      const profiles = await operation;
+      this.cache.profiles = [...profiles];
+      return [...this.cache.profiles];
     } finally {
-      if (this.pending === operation) this.pending = null;
+      if (this.cache.pending === operation) this.cache.pending = null;
     }
   }
 
-  async probe() {
+  async load() {
     const transport = this.transportFactory();
     try {
-      await transport.prepareProxy(null, this.validationUrl);
-      const profile = String(transport.profile || "").trim();
-      if (!/^chrome\d+[a-z]?$/i.test(profile)) {
-        throw new Error(`自动探测返回了无效的 TLS 指纹：${profile || "<empty>"}`);
+      if (typeof transport.listSupportedProfiles !== "function") {
+        throw new TypeError("TLS profile catalog transport must implement listSupportedProfiles()");
       }
-      this.profile = profile;
-      return profile;
+      const profiles = await transport.listSupportedProfiles();
+      const filtered = Array.isArray(profiles)
+        ? [...new Set(profiles.map((value) => String(value || "").trim()))]
+          .filter((value) => /^chrome\d+[a-z]?$/i.test(value))
+          .sort(compareChromeProfiles)
+        : [];
+      return filtered;
     } finally {
       await transport.close();
     }
   }
+}
+
+function compareChromeProfiles(left, right) {
+  const leftMatch = /^chrome(\d+)([a-z]?)$/i.exec(left);
+  const rightMatch = /^chrome(\d+)([a-z]?)$/i.exec(right);
+  return Number(rightMatch?.[1] || 0) - Number(leftMatch?.[1] || 0)
+    || String(rightMatch?.[2] || "").localeCompare(String(leftMatch?.[2] || ""));
 }
 
 export function shouldUseTlsTransport({ chatgptBase, authBase, nativeHttp = false } = {}) {

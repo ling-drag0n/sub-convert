@@ -97,7 +97,7 @@ function makeDatabase() {
         return { rows: [row] };
       }
       if (text.startsWith("INSERT INTO app_settings")) {
-        settings.set(1, { data: JSON.parse(values[0]), secret: values[1], version: values[2] });
+        settings.set(1, { data: JSON.parse(values[1]), secret: values[2], version: values[3] });
         return { rows: [] };
       }
       if (text.startsWith("INSERT INTO app_audit")) {
@@ -118,13 +118,28 @@ function makeDatabase() {
 }
 
 function makeService(database, overrides = {}) {
+  const baseStore = createAccessStore({ database, now: overrides.now || (() => Date.now()) });
   return createAccessService({
-    store: createAccessStore({ database, now: overrides.now || (() => Date.now()) }),
-    secrets: createSecretBox(crypto.randomBytes(32)),
+    store: baseStore,
+    secrets: overrides.secrets || createSecretBox(crypto.randomBytes(32)),
     features: { retry: true, regenerate: true, sub2apiMonitor: true },
     env: { NODE_ENV: "test", ...(overrides.env || {}) },
+    fingerprintProfiles: overrides.fingerprintProfiles || (() => ["chrome146", "chrome145"]),
     ...(overrides.now ? { now: overrides.now } : {}),
   });
+}
+
+function makeJsonResponse() {
+  const headers = new Map();
+  let body = "";
+  return {
+    headers,
+    statusCode: 0,
+    setHeader(name, value) { headers.set(String(name).toLowerCase(), value); },
+    writeHead(status) { this.statusCode = status; },
+    end(value = "") { body = String(value); },
+    json() { return body ? JSON.parse(body) : null; },
+  };
 }
 
 test("Key 会话按模块授权，撤销后 checkScope 立即失效", async () => {
@@ -205,6 +220,171 @@ test("guest 会话只在管理员将模块公开后可用", async () => {
   assert.equal((await access.checkScope(session.principal.scope, "authorization")).kind, "guest");
   assert.equal(access.bootstrap(session.principal).modules.authorization, true);
   assert.equal(access.bootstrap(session.principal).features.retry, true);
+});
+
+test("默认设置包含固定浏览器指纹", async () => {
+  const database = makeDatabase();
+  const access = makeService(database);
+  await access.initialize();
+  assert.deepEqual(access.getSettings().fingerprint, {
+    mode: "fixed",
+    fixedProfile: "chrome146",
+    disabledProfiles: [],
+  });
+  const view = await access.getFingerprintProfiles();
+  assert.equal(view.mode, "fixed");
+  assert.equal(view.fixedProfile, "chrome146");
+  assert.deepEqual(view.profiles.map((row) => row.profile), ["chrome146", "chrome145"]);
+});
+
+test("管理接口标记已配置但当前运行时不支持的固定指纹", async () => {
+  const database = makeDatabase();
+  const access = makeService(database, {
+    fingerprintProfiles: () => ["chrome145"],
+  });
+  await access.initialize();
+
+  const view = await access.getFingerprintProfiles();
+  assert.equal(view.fixedProfile, "chrome146");
+  assert.deepEqual(view.profiles.map((row) => ({
+    profile: row.profile,
+    supported: row.supported,
+    enabled: row.enabled,
+  })), [
+    { profile: "chrome146", supported: false, enabled: false },
+    { profile: "chrome145", supported: true, enabled: true },
+  ]);
+  await assert.rejects(
+    () => access.assertFingerprintConfiguration(),
+    (error) => error.code === "FINGERPRINT_CONFIG_INVALID",
+  );
+});
+
+test("指纹设置会持久化并在重启后恢复", async () => {
+  const database = makeDatabase();
+  const secrets = createSecretBox(crypto.randomBytes(32));
+  const access = makeService(database, {
+    secrets,
+    fingerprintProfiles: () => ["chrome146", "chrome145"],
+  });
+  await access.initialize();
+  await access.saveSettings({
+    fingerprint: {
+      mode: "random",
+      fixedProfile: "chrome145",
+      disabledProfiles: ["chrome146"],
+    },
+  });
+  assert.deepEqual(database.settings.get(1).data.fingerprint, {
+    mode: "random",
+    fixedProfile: "chrome145",
+    disabledProfiles: ["chrome146"],
+  });
+  assert.deepEqual(access.getSettings().fingerprint, database.settings.get(1).data.fingerprint);
+
+  const restarted = makeService(database, {
+    secrets,
+    fingerprintProfiles: () => ["chrome146", "chrome145"],
+  });
+  await restarted.initialize();
+  assert.deepEqual(restarted.getSettings().fingerprint, {
+    mode: "random",
+    fixedProfile: "chrome145",
+    disabledProfiles: ["chrome146"],
+  });
+});
+
+test("不支持或全部禁用的指纹设置拒绝保存且不落库", async () => {
+  const database = makeDatabase();
+  const access = makeService(database, {
+    fingerprintProfiles: () => ["chrome146", "chrome145"],
+  });
+  await access.initialize();
+  await access.saveSettings({ fingerprint: { mode: "fixed", fixedProfile: "chrome145" } });
+  const persistedBefore = JSON.stringify(database.settings.get(1).data.fingerprint);
+
+  await assert.rejects(
+    () => access.saveSettings({ fingerprint: { mode: "fixed", fixedProfile: "chrome999" } }),
+    (error) => error.status === 400 && error.code === "FINGERPRINT_CONFIG_INVALID",
+  );
+  await assert.rejects(
+    () => access.saveSettings({
+      fingerprint: { mode: "fixed", fixedProfile: "chrome145", disabledProfiles: ["chrome145"] },
+    }),
+    (error) => error.status === 400 && error.code === "FINGERPRINT_CONFIG_INVALID",
+  );
+  await assert.rejects(
+    () => access.saveSettings({
+      fingerprint: { mode: "random", fixedProfile: "chrome145", disabledProfiles: ["chrome145"] },
+    }),
+    (error) => error.status === 400 && error.code === "FINGERPRINT_CONFIG_INVALID",
+  );
+  await assert.rejects(
+    () => access.saveSettings({
+      fingerprint: { mode: "random", disabledProfiles: ["chrome146", "chrome145"] },
+    }),
+    (error) => error.status === 400 && error.code === "FINGERPRINT_CONFIG_INVALID",
+  );
+  for (const fingerprint of [
+    null,
+    [],
+    { mode: "" },
+    { disabledProfiles: "chrome146" },
+    { fixedProfile: null },
+    { unknownOption: true },
+  ]) {
+    await assert.rejects(
+      () => access.saveSettings({ fingerprint }),
+      (error) => error.status === 400 && error.code === "FINGERPRINT_CONFIG_INVALID",
+    );
+  }
+  assert.equal(JSON.stringify(database.settings.get(1).data.fingerprint), persistedBefore);
+});
+
+test("管理员指纹 Profile 接口返回目录，访客不能读取", async () => {
+  const database = makeDatabase();
+  const raw = "admin-fingerprint-session";
+  const tokenHash = crypto.createHash("sha256").update(raw).digest("hex");
+  database.admins.set("admin-1", { id: "admin-1", username: "admin" });
+  database.sessions.set(tokenHash, {
+    token_hash: tokenHash,
+    kind: "admin",
+    subject_id: "admin-1",
+    scope: "admin:admin-1",
+    csrf: "fixture-csrf",
+    expires_at: new Date(Date.now() + 60_000).toISOString(),
+    key_revision: null,
+  });
+  const access = makeService(database);
+  await access.initialize();
+
+  const visitor = makeJsonResponse();
+  await access.handle(
+    { method: "GET", headers: {} },
+    visitor,
+    new URL("http://localhost/api/admin/fingerprint-profiles"),
+  );
+  assert.equal(visitor.statusCode, 403);
+
+  const admin = makeJsonResponse();
+  await access.handle(
+    {
+      method: "GET",
+      headers: { cookie: `sub_convert_session=${raw}` },
+    },
+    admin,
+    new URL("http://localhost/api/admin/fingerprint-profiles"),
+  );
+  assert.equal(admin.statusCode, 200);
+  const payload = admin.json();
+  assert.deepEqual(payload.profiles.map((row) => ({
+    profile: row.profile,
+    supported: row.supported,
+    enabled: row.enabled,
+  })), [
+    { profile: "chrome146", supported: true, enabled: true },
+    { profile: "chrome145", supported: true, enabled: true },
+  ]);
 });
 
 test("Key 可以显式设置为长期有效", async () => {

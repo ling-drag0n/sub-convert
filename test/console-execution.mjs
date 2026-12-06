@@ -33,6 +33,11 @@ test("执行器启动完整授权，合并 stdout/stderr 并原子发布新结�
   assert.equal(runner.calls[0].options.cwd, fixture.config.workspaceRoot);
   assert.equal(runner.calls[0].options.env.CHATGPT_LOGIN_PASSWORD, "");
   assert.equal(runner.calls[0].options.env.TOSUB2_TLS_PROFILE, "chrome146");
+  assert.equal(runner.calls[0].options.env.SUB_CONVERT_ENVIRONMENT_PROFILE_ID, "chrome146");
+  assert.equal(
+    runner.calls[0].options.env.SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID,
+    job.environmentAttemptId,
+  );
 
   child.stdout.emit("data", Buffer.from("[3/5] Email OTP page reached.\n"));
   child.stderr.emit("data", Buffer.from("[5/5] Select workspace\n"));
@@ -53,8 +58,26 @@ test("执行器启动完整授权，合并 stdout/stderr 并原子发布新结�
   await assert.rejects(fs.stat(job.runOutputPath), { code: "ENOENT" });
   assert.equal(calls.success.length, 1);
   assert.equal(calls.failure.length, 0);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
   assert.ok(calls.persistenceSaves >= 1);
 
+});
+
+test("刷新令牌成功生成新结果时释放环境", { timeout: 5_000 }, async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job, calls } = fixture;
+  job.resultSaved = true;
+
+  await execution.prepare(job, "refresh", "queue-1");
+  await writeOutput(job.runOutputPath, job.email);
+  child.emit("close", 0, null);
+  await fixture.succeeded;
+
+  assert.equal(job.status, "completed");
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
 });
 
 test("完成元数据保存期间取消，不触发成功通知且 stop 不等待已退出进程", { timeout: 5_000 }, async (t) => {
@@ -404,6 +427,159 @@ test("代理重试终止时旧 close 不会恢复检查点或重复失败通知"
   await fixture.cleanup();
 });
 
+test("安全校验重建结算旧 Attempt 并在下一轮选择新 Profile", async () => {
+  const profiles = ["chrome146", "chrome145"];
+  const fixture = await createFixture({
+    selectProfileImpl: async () => profiles.shift(),
+  });
+  const { execution, child, job, calls } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  const firstAttempt = job.environmentAttemptId;
+  job.loginCheckpointAvailable = true;
+  await fs.writeFile(job.checkpointPath, JSON.stringify({ stage: "email_verified" }));
+  child.stdout.emit("data", Buffer.from("[proxy-risk-retry] PROXY_RISK_CONTROL\n"));
+  await fixture.flush();
+
+  assert.equal(calls.enqueues.length, 1);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  assert.equal(job.loginCheckpointAvailable, false);
+  await assert.rejects(fs.access(job.checkpointPath));
+
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+  await execution.prepare(job, "full", "queue-2");
+
+  assert.notEqual(job.environmentAttemptId, firstAttempt);
+  assert.equal(job.environmentProfileId, "chrome145");
+  assert.equal(calls.fingerprintSelections, 2);
+  await fixture.cleanup();
+});
+
+test("代理连接失败复用原 Attempt", async () => {
+  const fixture = await createFixture({
+    config: { proxyRetryBaseMs: 1, proxyRetryMaxMs: 1 },
+  });
+  const { execution, child, job, calls } = fixture;
+  job.proxyUrl = "http://user-sid-session01:password@proxy.example:8080";
+
+  await execution.prepare(job, "full", "queue-1");
+  const attempt = job.environmentAttemptId;
+  const profile = job.environmentProfileId;
+  await fs.writeFile(job.checkpointPath, JSON.stringify({ stage: "email_verified" }));
+  child.stdout.emit("data", Buffer.from("[proxy-risk-retry] PROXY_CONNECTION_RETRY\n"));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await fixture.flush();
+
+  assert.equal(job.environmentAttemptId, attempt);
+  assert.equal(job.environmentProfileId, profile);
+  assert.equal(calls.fingerprintSelections, 1);
+  assert.equal(await fs.stat(job.checkpointPath).then(() => true, () => false), true);
+  await fixture.cleanup();
+});
+
+test("TLS_PROFILE_UNSUPPORTED 明确失败并销毁旧环境", async () => {
+  const fixture = await createFixture();
+  const { execution, child, job, calls } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  await fs.writeFile(job.checkpointPath, JSON.stringify({ stage: "email_verified" }));
+  child.stderr.emit("data", Buffer.from(
+    "[error] TLS_PROFILE_UNSUPPORTED: TLS profile chrome999 is not supported\n",
+  ));
+  child.stderr.emit("data", Buffer.from(
+    "[error] TLS_PROFILE_UNSUPPORTED: TLS profile chrome999 is not supported\n",
+  ));
+  child.emit("close", 1, null);
+  await fixture.failed;
+  await fixture.flush();
+
+  assert.equal(job.status, "failed");
+  assert.equal(job.loginCheckpointAvailable, false);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  assert.equal(await fs.stat(job.checkpointPath).then(() => true, () => false), false);
+  await fixture.cleanup();
+});
+
+test("TLS_PROFILE_MISMATCH 明确失败", async () => {
+  const fixture = await createFixture();
+  const { execution, child, job, calls } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from(
+    "[error] TLS_PROFILE_MISMATCH: TLS worker selected chrome145 instead of requested chrome146\n",
+  ));
+  child.emit("close", 1, null);
+  await fixture.failed;
+  await fixture.flush();
+
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  await fixture.cleanup();
+});
+
+test("Sentinel 环境构造失败销毁环境", async () => {
+  const fixture = await createFixture();
+  const { execution, child, job, calls } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from(
+    "[profile-security-check-required] Could not generate the Sentinel security token: loader failed\n",
+  ));
+  await fixture.flush();
+  child.emit("close", 1, null);
+  await fixture.failed;
+  await fixture.flush();
+
+  assert.equal(calls.enqueues.length, 0);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  await fixture.cleanup();
+});
+
+test("普通认证错误销毁临时环境", async () => {
+  const fixture = await createFixture();
+  const { execution, child, job, calls } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from("[error] Password verification failed\n"));
+  child.emit("close", 1, null);
+  await fixture.failed;
+  await fixture.flush();
+
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  await fixture.cleanup();
+});
+
+test("辅助任务 Sentinel 环境构造失败销毁环境", async () => {
+  const fixture = await createFixture({
+    auxiliaryImpl: {
+      async finishPassword(job) {
+        job.status = "completed";
+        job.runMode = null;
+        job.runId = null;
+      },
+    },
+  });
+  const { execution, child, job, calls } = fixture;
+  job.resultSaved = true;
+  job.queuedMode = "password_add";
+
+  await execution.prepare(job, "password_add", "queue-1");
+  child.stderr.emit("data", Buffer.from(
+    "[profile-security-check-required] Could not generate the Sentinel security token: loader failed\n",
+  ));
+  child.emit("close", 1, null);
+  await fixture.flush();
+
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  await fixture.cleanup();
+});
+
 test("代理重试遇到不能确认退出的进程时显示失败并停止调度", async () => {
   const fixture = await createFixture({
     config: { closeGraceMs: 1 },
@@ -721,6 +897,7 @@ async function createFixture({
   scheduleImpl = null,
   childOptions = {},
   saveMetadataImpl = async () => {},
+  selectProfileImpl = async () => "chrome146",
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sub2api-execution-"));
   const child = createChild(childOptions);
@@ -736,6 +913,7 @@ async function createFixture({
     schedules: 0,
     persistenceSaves: 0,
     locks: [],
+    fingerprintSelections: 0,
   };
   const runner = {
     children: [child],
@@ -811,7 +989,6 @@ async function createFixture({
     config: {
       protocolScript: path.join(root, "protocol-script.mjs"),
       workspaceRoot: root,
-      defaultTlsProfile: "chrome146",
       chatgptBase: "https://chatgpt.test",
       ...config,
     },
@@ -821,6 +998,10 @@ async function createFixture({
     auxiliary,
     runner,
     commands,
+    selectFingerprintProfile: async () => {
+      calls.fingerprintSelections += 1;
+      return selectProfileImpl();
+    },
     withLock,
     enqueue: (...args) => calls.enqueues.push(args),
     schedule: () => { calls.schedules += 1; scheduleImpl?.(); },
@@ -908,7 +1089,8 @@ function createJob(root) {
     proxyRiskRetryCount: 0,
     proxyConnectionFailureCount: 0,
     proxyRiskRestarting: false,
-    directTlsFallbackAttempted: false,
+    environmentAttemptId: null,
+    environmentProfileId: null,
     currentPhone: null,
     phoneError: null,
     smsStatus: "idle",

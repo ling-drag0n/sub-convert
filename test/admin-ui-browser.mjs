@@ -39,17 +39,22 @@ try {
   await expect(page.getByRole("heading", { name: "简单、明确地分发后台能力" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "模块开放范围" })).toBeVisible();
   const settingsForm = page.locator(".admin-settings-form");
-  const policyRows = page.locator(".admin-policy-row");
+  const policyRows = page.locator(".admin-policy-card .admin-policy-row");
   assert.equal(await policyRows.count(), 7);
   const saveSettings = async () => {
+    const request = page.waitForRequest((item) =>
+      item.url() === `${fixture.baseUrl}/api/admin/settings`
+      && item.method() === "PATCH");
     const response = page.waitForResponse((item) =>
       item.url() === `${fixture.baseUrl}/api/admin/settings`
       && item.request().method() === "PATCH");
     const button = settingsForm.getByRole("button", { name: "保存系统设置" });
     await button.click();
+    const patch = await request;
     assert.equal((await response).status(), 200);
     await expect(button).toBeEnabled();
     await expect(page.getByRole("status")).toContainText("系统设置已保存");
+    return patch.postDataJSON();
   };
   const savePolicySet = async (value) => {
     for (let index = 0; index < 7; index += 1) {
@@ -81,6 +86,35 @@ try {
     await page.unroute("**/api/admin/settings", delayPolicySave);
   }
   await savePolicySet("public");
+  const fingerprintProfiles = await page.evaluate(async () => (await fetch("/api/admin/fingerprint-profiles")).json());
+  assert.ok(Array.isArray(fingerprintProfiles.profiles));
+  assert.ok(fingerprintProfiles.profiles.length >= 2);
+  const fingerprintMode = settingsForm.getByLabel("浏览器指纹模式", { exact: true });
+  const fixedFingerprint = settingsForm.getByLabel("固定浏览器指纹", { exact: true });
+  const fingerprintRows = page.locator(".admin-fingerprint-row").filter({ has: page.locator("input[type=checkbox]") });
+  assert.equal(await fingerprintRows.count(), fingerprintProfiles.profiles.length);
+  const supportedProfiles = fingerprintProfiles.profiles.filter((profile) => profile.supported);
+  assert.ok(supportedProfiles.length >= 2);
+  const disabledProfile = supportedProfiles.find((profile) =>
+    profile.enabled && profile.profile !== fingerprintProfiles.fixedProfile);
+  assert.ok(disabledProfile);
+  await fingerprintMode.selectOption("random");
+  await expect(fixedFingerprint).toHaveCount(1);
+  await settingsForm.getByLabel(`启用 ${disabledProfile.profile}`, { exact: true }).uncheck();
+  await expect(settingsForm.getByLabel(`启用 ${disabledProfile.profile}`, { exact: true })).not.toBeChecked();
+  const randomPayload = await saveSettings();
+  assert.equal(randomPayload.fingerprint.mode, "random");
+  assert.ok(randomPayload.fingerprint.disabledProfiles.includes(disabledProfile.profile));
+  const refreshedFingerprintProfiles = await page.evaluate(async () => (await fetch("/api/admin/fingerprint-profiles")).json());
+  assert.equal(refreshedFingerprintProfiles.profiles.find((profile) => profile.profile === disabledProfile.profile).enabled, false);
+  await fingerprintMode.selectOption("fixed");
+  const fixedProfile = supportedProfiles.find((profile) =>
+    profile.profile !== disabledProfile.profile && profile.enabled);
+  assert.ok(fixedProfile);
+  await fixedFingerprint.selectOption(fixedProfile.profile);
+  const fixedPayload = await saveSettings();
+  assert.equal(fixedPayload.fingerprint.mode, "fixed");
+  assert.equal(fixedPayload.fingerprint.fixedProfile, await fixedFingerprint.inputValue());
   await page.screenshot({ path: path.join(screenshotRoot, "admin-dashboard.png"), fullPage: true });
 
   const textareas = settingsForm.locator("textarea");

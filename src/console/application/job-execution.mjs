@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { DirectTlsProfileProbe, proxySupportsSessionRotation } from "../../tls-transport.mjs";
+import { proxySupportsSessionRotation } from "../../tls-transport.mjs";
 import {
   createRunOutputPath,
   publishRunOutput,
@@ -39,6 +39,7 @@ export function createJobExecution({
   onSuccess = async () => {},
   onFailure = async () => {},
   assertRunAllowed = async () => {},
+  selectFingerprintProfile = null,
   isClosing = () => false,
   now = () => new Date().toISOString(),
 } = {}) {
@@ -66,19 +67,10 @@ export function createJobExecution({
 
   const protocolScript = String(config.protocolScript || "");
   const workspaceRoot = String(config.workspaceRoot || process.cwd());
-  const defaultTlsProfile = String(config.defaultTlsProfile || "chrome146");
-  const explicitTlsProfile = String(config.tlsProfile || process.env.TOSUB2_TLS_PROFILE || "");
-  const chatgptBase = String(config.chatgptBase || process.env.CHATGPT_BASE || "https://chatgpt.com")
-    .replace(/\/+$/, "");
   const retryBaseMs = positiveNumber(config.proxyRetryBaseMs, DEFAULT_PROXY_RETRY_BASE_MS);
   const retryMaxMs = positiveNumber(config.proxyRetryMaxMs, DEFAULT_PROXY_RETRY_MAX_MS);
   const closeGraceMs = Math.min(3_000, positiveNumber(config.closeGraceMs, 3_000));
   const closing = typeof isClosing === "function" ? isClosing : () => Boolean(isClosing);
-  const directTlsProbe = new DirectTlsProfileProbe({
-    explicitProfile: explicitTlsProfile,
-    validationUrl: `${chatgptBase}/`,
-  });
-
   const pending = new Set();
   const backoffControllers = new Set();
   const runs = new Map();
@@ -100,6 +92,23 @@ export function createJobExecution({
     while (pending.size) {
       await Promise.allSettled([...pending]);
     }
+  }
+
+  async function ensureEnvironment(job) {
+    if (job.environmentAttemptId && job.environmentProfileId) return;
+    if (typeof selectFingerprintProfile !== "function") {
+      throw new TypeError("job execution requires selectFingerprintProfile");
+    }
+    const profile = await selectFingerprintProfile();
+    const normalizedProfile = String(profile || "").trim();
+    if (!normalizedProfile) throw new Error("没有可用的浏览器指纹，无法创建授权环境");
+    job.environmentAttemptId = crypto.randomUUID();
+    job.environmentProfileId = normalizedProfile;
+  }
+
+  function clearEnvironment(job) {
+    job.environmentAttemptId = null;
+    job.environmentProfileId = null;
   }
 
   function currentQueueRun(job, queueRunId) {
@@ -180,6 +189,7 @@ export function createJobExecution({
     if (mode === "full" && !job.authAutomationAttempt) {
       beginAuthorizationAutomationAttempt(job, "login");
     }
+    if (usesFingerprintEnvironment(job, mode)) await ensureEnvironment(job);
     const runId = crypto.randomUUID();
     job.runId = runId;
     job.runMode = mode;
@@ -220,8 +230,9 @@ export function createJobExecution({
           0,
           MAX_PROXY_RISK_RETRIES - (job.proxyRiskRetryCount || 0),
         )),
-        TOSUB2_TLS_PROFILE: String(process.env.TOSUB2_TLS_PROFILE || "").trim()
-          || (!job.proxyUrl ? explicitTlsProfile || defaultTlsProfile : ""),
+        TOSUB2_TLS_PROFILE: job.environmentProfileId || "",
+        SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: job.environmentAttemptId || "",
+        SUB_CONVERT_ENVIRONMENT_PROFILE_ID: job.environmentProfileId || "",
       },
     });
     job.child = child;
@@ -348,20 +359,35 @@ export function createJobExecution({
       }
       return;
     }
+    // 风控重建已经接管本轮收尾；旧进程 close 只负责释放 run，
+    // 不能抢先把任务写成普通退出失败。
+    if (job.proxyRiskRestarting) return;
     mail.stop(job);
     job.child = null;
     // 密码和 2FA 可能已经在上游生效，收尾只保存恢复材料，不再发起新的上游操作。
     if (mode === "totp_setup") {
       await auxiliary.finishTotp(job, code, signal);
+      if (isTerminalStatus(job.status) && job.status !== "resume_available"
+        && (job.environmentAttemptId || job.environmentProfileId)) {
+        clearEnvironment(job);
+        await persistence.saveMetadata(job);
+      }
       schedule();
       return;
     }
     if (mode === "password_add") {
       await auxiliary.finishPassword(job, code, signal);
+      if (isTerminalStatus(job.status) && job.status !== "resume_available"
+        && (job.environmentAttemptId || job.environmentProfileId)) {
+        clearEnvironment(job);
+        await persistence.saveMetadata(job);
+      }
       schedule();
       return;
     }
     if (["canceled", "reauth_required"].includes(job.status)) {
+      clearEnvironment(job);
+      await persistence.saveMetadata(job);
       await onFailure(job);
       schedule();
       return;
@@ -398,6 +424,7 @@ export function createJobExecution({
         resultSaved: true, loginCheckpointAvailable: false,
         status: "completed", prompt: "授权完成，可以下载导入文件",
         completedAt: now(), runMode: null, runId: null,
+        environmentAttemptId: null, environmentProfileId: null,
       };
       if (mode === "full") completeAuthorizationAutomationAttempt(completed);
       touchJob(completed, now());
@@ -446,9 +473,18 @@ export function createJobExecution({
 
     if (job.runOutputPath) await removeRunOutput(job.runOutputPath).catch(() => {});
     if (closed || closing() || !currentRun(job, runId, { queueRunId, operationId })) return;
+    const failureMessage = completionError || job.lastError || "";
+    const explicitFingerprintFailure = usesFingerprintEnvironment(job, mode)
+      && isExplicitFingerprintFailure(failureMessage);
+    if (explicitFingerprintFailure) {
+      job.loginCheckpointAvailable = false;
+      if (mode === "full") {
+        await removePrivateFile(job.checkpointPath);
+      }
+    }
     let failureNotified = false;
     if (job.status !== "failed") {
-      if (await fileExists(job.checkpointPath)) {
+      if (!explicitFingerprintFailure && await fileExists(job.checkpointPath)) {
         if (closed || closing() || !currentRun(job, runId, { queueRunId, operationId })) return;
         job.status = "resume_available";
         job.prompt = signal ? `登录进程被 ${signal} 终止，可继续授权` : "登录流程中断，可继续授权";
@@ -466,7 +502,13 @@ export function createJobExecution({
         failureNotified = true;
       }
     }
-    if (!failureNotified) await onFailure(job);
+    if (!failureNotified) {
+      if (job.status !== "resume_available") {
+        clearEnvironment(job);
+        await persistence.saveMetadata(job);
+      }
+      await onFailure(job);
+    }
     schedule();
   }
 
@@ -523,21 +565,7 @@ export function createJobExecution({
       operationId: source.operationId,
     }) && proxyOwners.get(job) === owner;
     try {
-      if (!job.proxyUrl) {
-        if (job.directTlsFallbackAttempted) {
-          await finishProxyRiskRetries(
-            job,
-            "Cloudflare 安全校验未能完成，直连 TLS 指纹筛选已经使用过，请稍后重试",
-            source,
-            owner,
-          );
-          return;
-        }
-        const fallbackProfile = await directTlsProbe.resolve();
-        if (!sourceCurrent()) return;
-        job.directTlsFallbackAttempted = true;
-        appendJobLog(job, `[tls] Cloudflare 求解未完成，正在启用直连 TLS 指纹筛选兜底（${fallbackProfile}）。\n`);
-      } else if (!proxySupportsSessionRotation(job.proxyUrl)) {
+      if (job.proxyUrl && !proxySupportsSessionRotation(job.proxyUrl)) {
         await finishProxyRiskRetries(
           job,
           "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试",
@@ -547,6 +575,15 @@ export function createJobExecution({
         return;
       }
       if (!sourceCurrent()) return;
+      if (!options.connectionFailure && !job.proxyUrl) {
+        job.proxyRiskRetryCount = Math.min(
+          MAX_PROXY_RISK_RETRIES,
+          (job.proxyRiskRetryCount || 0) + 1,
+        );
+      }
+      if (!options.connectionFailure && usesFingerprintEnvironment(job, mode)) {
+        clearEnvironment(job);
+      }
       if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
         await finishProxyRiskRetries(
           job,
@@ -569,7 +606,6 @@ export function createJobExecution({
           return;
         }
       }
-
       mail.stop(job);
       sms.stop(job);
       sms.release(job, "idle");
@@ -578,7 +614,10 @@ export function createJobExecution({
       const restartRunId = job.runId;
       await stopForTransition(job, restartRunId, { queueRunId: null, operationId: source.operationId });
       job.child = null;
-      if (mode === "full") await removePrivateFile(job.checkpointPath);
+      if (mode === "full" && !options.connectionFailure) {
+        await removePrivateFile(job.checkpointPath);
+        job.loginCheckpointAvailable = false;
+      }
       if (!restartCurrent(restartRunId)) return;
       job.parserTail = "";
       job.lastError = null;
@@ -588,7 +627,9 @@ export function createJobExecution({
       job.restartRequired = false;
       appendJobLog(job, options.connectionFailure
         ? `[proxy] 代理连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`
-        : `[proxy] 登录阶段触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话，正在继续更换。\n`);
+        : job.proxyUrl
+          ? `[proxy] 登录阶段触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话，正在继续更换。\n`
+          : "[fingerprint] 登录阶段触发安全校验，已销毁旧环境并准备选择新的浏览器指纹。\n");
 
       if (options.connectionFailure) {
         const retryDelay = Math.min(
@@ -659,6 +700,7 @@ export function createJobExecution({
       job.runMode = null;
       job.runId = null;
       job.child = null;
+      clearEnvironment(job);
       touchJob(job, now());
       void persistence.saveMetadata(job).catch(() => {});
       schedule();
@@ -678,6 +720,7 @@ export function createJobExecution({
       })
     ) return false;
     if (!failJobState(job, message)) return false;
+    clearEnvironment(job);
     job.runMode = null;
     job.runId = null;
     touchJob(job, now());
@@ -823,6 +866,15 @@ function requireMethod(value, method) {
 function positiveNumber(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
+function usesFingerprintEnvironment(job, mode) {
+  return ["full", "refresh", "totp_setup", "password_add"].includes(mode);
+}
+
+function isExplicitFingerprintFailure(message) {
+  return /TLS_PROFILE_(?:REQUIRED|UNSUPPORTED|MISMATCH)|TLS profile .* is not supported|TLS profile must be explicitly selected|TLS worker (?:selected|identity profile)|SENTINEL_ENVIRONMENT_FAILED|Sentinel security token|动态 Sentinel 令牌需要启用|TLS session must be configured before generating Sentinel/i
+    .test(String(message || ""));
 }
 
 // 协议进程只继承运行依赖；数据库、会话和管理员秘密不进入子进程。

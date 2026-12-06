@@ -12,7 +12,7 @@ import { recordOperation, touchJob, transitionStage } from "../domain/job-state.
 export function createJobCommands({ persistence, input, mail, sms, auxiliary, enqueue, withLock, stopExecution, assertAuthorization }) {
   if (typeof stopExecution !== "function") throw new TypeError("job commands require stopExecution");
 
-  async function resetRun(job) {
+  async function resetRun(job, { preserveEnvironment = false } = {}) {
     mail.stop(job);
     sms.release(job, "idle");
     job.queueRunId = null;
@@ -26,9 +26,15 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       currentPhone: null, phoneError: null, lastError: null, parserTail: "",
       securityCheckRequired: false, restartRequired: false,
       proxyRiskRetryCount: 0, proxyConnectionFailureCount: 0,
-      directTlsFallbackAttempted: false, proxyRiskRestarting: false, proxyAttemptParserTail: "",
+      proxyRiskRestarting: false, proxyAttemptParserTail: "",
       runMode: null, queuedMode: null, queuedStartPrompt: null,
     });
+    if (!preserveEnvironment) {
+      Object.assign(job, {
+        environmentAttemptId: null,
+        environmentProfileId: null,
+      });
+    }
     job.proxySessionAttemptIds.clear();
   }
 
@@ -113,7 +119,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       lastError: null, parserTail: "", completedAt: null, currentPhone: phone,
       phoneError: null, securityCheckRequired: false, restartRequired: false,
       proxyRiskRetryCount: 0, proxyConnectionFailureCount: 0,
-      directTlsFallbackAttempted: false, proxyRiskRestarting: false, proxyAttemptParserTail: "",
+      proxyRiskRestarting: false, proxyAttemptParserTail: "",
     });
     job.proxySessionAttemptIds.clear();
     job.mailCandidateCounts.clear();
@@ -329,6 +335,10 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       sms.release(job, "idle");
       job.status = "canceled";
       job.prompt = "流程已取消";
+    }
+    if (job.status !== "resume_available") {
+      job.environmentAttemptId = null;
+      job.environmentProfileId = null;
     }
     touchJob(job);
     await persistence.saveMetadata(job);

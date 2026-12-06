@@ -41,8 +41,6 @@ export function readConsoleConfig(options = {}, env = process.env) {
     smsPollIntervalMs: duration(env.SMS_POLL_INTERVAL_MS ?? env.LUBAN_SMS_POLL_INTERVAL_MS, 3_000, 1),
     smsPollTimeoutMs: duration(env.SMS_POLL_TIMEOUT_MS ?? env.LUBAN_SMS_POLL_TIMEOUT_MS, 600_000, 1),
     smsProviderOptions: { lubanApiBase: env.LUBAN_SMS_API_BASE, smsBowerApiBase: env.SMSBOWER_API_BASE },
-    defaultTlsProfile: "chrome146",
-    tlsProfile: env.TOSUB2_TLS_PROFILE,
     chatgptBase: env.CHATGPT_BASE,
     proxyRetryBaseMs: duration(env.PROXY_CONNECTION_RETRY_BASE_MS, 1_000, 1),
     proxyRetryMaxMs: 15_000,

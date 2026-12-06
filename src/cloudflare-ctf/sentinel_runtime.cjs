@@ -3,6 +3,7 @@ const readline = require("readline");
 const vm = require("vm");
 const { JSDOM, VirtualConsole } = require("jsdom");
 const nodeCrypto = require("crypto");
+const { installRuntimeEnvironment } = require("./runtime-environment.cjs");
 
 const input = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const errors = [];
@@ -105,9 +106,10 @@ function installFetch(win) {
   });
 }
 
-class RuntimeXHR extends EventTarget {
-  constructor() {
-    super();
+class RuntimeXHR {
+  constructor(win) {
+    this._window = win;
+    this._listeners = new Map();
     this.readyState = 0;
     this.status = 0;
     this.statusText = "";
@@ -120,6 +122,25 @@ class RuntimeXHR extends EventTarget {
     this._method = "GET";
     this._url = "";
     this._responseHeaders = "";
+  }
+
+  addEventListener(name, listener) {
+    if (typeof listener !== "function") return;
+    const key = String(name);
+    const listeners = this._listeners.get(key) || new Set();
+    listeners.add(listener);
+    this._listeners.set(key, listeners);
+  }
+
+  removeEventListener(name, listener) {
+    this._listeners.get(String(name))?.delete(listener);
+  }
+
+  dispatchEvent(event) {
+    for (const listener of this._listeners.get(String(event?.type || "")) || []) {
+      listener.call(this, event);
+    }
+    return true;
   }
 
   open(method, url) {
@@ -177,25 +198,13 @@ class RuntimeXHR extends EventTarget {
 function installXHR(win) {
   defineValue(win, "XMLHttpRequest", class extends RuntimeXHR {
     constructor() {
-      super();
-      this._window = win;
+      super(win);
     }
   });
 }
 
 function installEnvironment(win, isFrame) {
-  defineValue(win.navigator, "userAgent", input.userAgent);
-  defineValue(win.navigator, "appVersion", input.userAgent.replace(/^Mozilla\//, ""));
-  defineValue(win.navigator, "platform", input.platform || "MacIntel");
-  defineValue(win.navigator, "language", input.language || "zh-CN");
-  defineValue(win.navigator, "languages", input.languages || ["zh-CN", "zh"]);
-  defineValue(win.navigator, "hardwareConcurrency", input.hardwareConcurrency || 8);
-  defineValue(win.navigator, "deviceMemory", input.deviceMemory || 8);
-  defineValue(win.navigator, "webdriver", undefined);
-  defineValue(win.screen, "width", input.screenWidth || 1920);
-  defineValue(win.screen, "height", input.screenHeight || 1080);
-  defineValue(win.screen, "availWidth", input.screenWidth || 1920);
-  defineValue(win.screen, "availHeight", input.screenHeight || 1080);
+  installRuntimeEnvironment(win, input);
 
   if (!win.crypto.randomUUID) {
     defineValue(win.crypto, "randomUUID", () => nodeCrypto.randomUUID());
@@ -402,6 +411,14 @@ function sendResult(value, method, flow) {
       platform: parentWindow.navigator?.platform ?? null,
       language: parentWindow.navigator?.language ?? null,
       languages: parentWindow.navigator?.languages ?? null,
+      userAgentData: parentWindow.navigator?.userAgentData
+        ? {
+          brands: parentWindow.navigator.userAgentData.brands,
+          mobile: parentWindow.navigator.userAgentData.mobile,
+          platform: parentWindow.navigator.userAgentData.platform,
+        }
+        : null,
+      timezoneId: parentWindow.Intl?.DateTimeFormat?.().resolvedOptions?.().timeZone ?? null,
       hardwareConcurrency: parentWindow.navigator?.hardwareConcurrency ?? null,
       deviceMemory: parentWindow.navigator?.deviceMemory ?? null,
       hasPerformanceMemory: Boolean(parentWindow.performance?.memory),

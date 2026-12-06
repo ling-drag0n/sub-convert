@@ -21,7 +21,15 @@ export function createJobRecordStore({
   async function saveMetadata({
     id, scope, email, status, createdAt, updatedAt, payload, view, selection,
   }) {
-    return database.query(
+    return saveMetadataWith(database.query.bind(database), {
+      id, scope, email, status, createdAt, updatedAt, payload, view, selection,
+    });
+  }
+
+  function saveMetadataWith(query, {
+    id, scope, email, status, createdAt, updatedAt, payload, view, selection,
+  }) {
+    return query(
       `UPDATE app_jobs SET
          email=$3, status=$4, created_at=$5, updated_at=$6,
          payload=$7, view=$8, selection=$9

@@ -17,7 +17,7 @@ export async function createAdminFixture(overrides = {}) {
   const driver = overrides.databaseDriver
     || overrides.env?.DATABASE_DRIVER
     || process.env.SUB_CONVERT_TEST_DRIVER
-    || "postgres";
+    || (process.env.SUB_CONVERT_TEST_DATABASE_URL ? "postgres" : "sqlite");
   if (driver === "sqlite") return createSqliteAdminFixture(overrides);
   if (driver !== "postgres") throw new Error("admin fixture driver must be postgres or sqlite");
   return createPostgresAdminFixture(overrides);
@@ -51,7 +51,13 @@ async function createPostgresAdminFixture(overrides = {}) {
   }
   const setupPool = new pg.Pool({ connectionString: url.toString(), max: 1 });
   try {
-    await setupPool.query(await fs.readFile(path.join(root, "db/migrations/001_initial.sql"), "utf8"));
+    const migrationRoot = path.join(root, "db/migrations");
+    const migrationFiles = (await fs.readdir(migrationRoot))
+      .filter((filename) => /^\d+_.+\.sql$/.test(filename))
+      .sort();
+    for (const filename of migrationFiles) {
+      await setupPool.query(await fs.readFile(path.join(migrationRoot, filename), "utf8"));
+    }
     const salt = crypto.randomBytes(16);
     const digest = await scrypt(FIXTURE_PASSWORD, salt, 64, { N: 16384, r: 8, p: 1 });
     await setupPool.query("INSERT INTO app_admin(id,username,password_hash) VALUES('admin','admin',$1)",

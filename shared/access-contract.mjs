@@ -15,6 +15,11 @@ export function defaultSettings() {
     policies: Object.fromEntries(MODULE_IDS.map((id) => [id, "key"])),
     limits: { protocol: 20, network: 20, queue: 1000, keyQueue: 100, guestQueue: 5, guestConcurrency: 1 },
     integrations: { mail: {}, sms: { providerId: "", config: {} }, sub2api: null, proxyUrl: "" },
+    fingerprint: {
+      mode: "fixed",
+      fixedProfile: "chrome146",
+      disabledProfiles: [],
+    },
     version: 1,
   };
 }

@@ -14,7 +14,6 @@ import selectors
 import subprocess
 import tempfile
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,19 +22,130 @@ from curl_cffi import requests
 
 BASE_DIR = Path(__file__).resolve().parent
 RUNTIME = BASE_DIR / "sentinel_runtime.cjs"
-PROXY = "http://127.0.0.1:8080"
-TLS_PROFILE = "chrome145"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
-)
 SENTINEL_LOADER = "https://sentinel.openai.com/backend-api/sentinel/sdk.js"
 
 
-def session() -> requests.Session:
+class TlsProfileMismatchError(RuntimeError):
+    """The TLS profile and the JavaScript runtime identity disagree."""
+
+    code = "TLS_PROFILE_MISMATCH"
+
+
+def validate_browser_identity(
+    browser_identity: dict[str, Any] | None,
+    user_agent: str,
+) -> dict[str, Any]:
+    """Validate the small identity contract shared by TLS and Sentinel runtime."""
+
+    identity = dict(browser_identity or {})
+    profile = str(identity.get("profile") or "").strip()
+    match = re.fullmatch(r"chrome(\d+)[a-z]?", profile, re.IGNORECASE)
+    if not match:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel runtime requires the selected Chrome profile"
+        )
+
+    expected_major = int(match.group(1))
+    supplied_user_agent = str(user_agent or "").strip()
+    identity_user_agent = str(identity.get("userAgent") or "").strip()
+    if not supplied_user_agent or not identity_user_agent:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel runtime requires an explicit user-agent"
+        )
+    if identity_user_agent != supplied_user_agent:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: TLS user-agent and Sentinel user-agent differ"
+        )
+    user_agent_match = re.search(r"\bChrome/(\d+)", supplied_user_agent)
+    if not user_agent_match or int(user_agent_match.group(1)) != expected_major:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Chrome version differs between profile and user-agent"
+        )
+
+    expected_platform = "MacIntel" if expected_major >= 119 else "Win32"
+    if str(identity.get("platform") or "") != expected_platform:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: TLS platform and Sentinel platform differ"
+        )
+    expected_ch_ua_platform = '"macOS"' if expected_major >= 119 else '"Windows"'
+    if str(identity.get("secChUaPlatform") or "") != expected_ch_ua_platform:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Client-Hints platform does not match the profile"
+        )
+
+    locale = str(identity.get("locale") or "").strip()
+    languages = identity.get("languages")
+    if not locale or not isinstance(languages, list) or not languages or str(languages[0]) != locale:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel locale and language list are inconsistent"
+        )
+    timezone_id = str(identity.get("timezoneId") or "").strip()
+    if not timezone_id:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel timezone is missing"
+        )
+    accept_language = str(identity.get("acceptLanguage") or "").strip()
+    if not accept_language:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel accept-language is missing"
+        )
+
+    screen = identity.get("screen")
+    if not isinstance(screen, dict):
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel screen identity is missing"
+        )
+    runtime_numbers = {
+        "screen width": screen.get("width"),
+        "screen height": screen.get("height"),
+        "device pixel ratio": identity.get("devicePixelRatio", screen.get("devicePixelRatio")),
+        "hardware concurrency": identity.get("hardwareConcurrency"),
+        "device memory": identity.get("deviceMemory"),
+        "color depth": identity.get("colorDepth"),
+        "pixel depth": identity.get("pixelDepth"),
+    }
+    if any(
+        not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0
+        for value in runtime_numbers.values()
+    ):
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Sentinel runtime dimensions are incomplete"
+        )
+
+    identity["userAgent"] = supplied_user_agent
+    identity["languages"] = [str(value) for value in languages]
+    identity["timezoneId"] = timezone_id
+    identity["acceptLanguage"] = accept_language
+    return identity
+
+
+def runtime_user_agent_data(identity: dict[str, Any]) -> dict[str, Any]:
+    configured = identity.get("userAgentData")
+    if isinstance(configured, dict):
+        return dict(configured)
+    brands = [
+        {"brand": brand, "version": version}
+        for brand, version in re.findall(
+            r'"([^"]+)";v="([^"]+)"',
+            str(identity.get("secChUa") or ""),
+        )
+    ]
+    return {
+        "brands": brands,
+        "mobile": str(identity.get("secChUaMobile") or "?0") == "?1",
+        "platform": "macOS" if identity["platform"] == "MacIntel" else "Windows",
+    }
+
+
+def session(profile: str, proxy: str | None) -> requests.Session:
+    if proxy:
+        return requests.Session(
+            impersonate=profile,
+            proxies={"http": proxy, "https": proxy},
+            verify=False,
+        )
     return requests.Session(
-        impersonate=TLS_PROFILE,
-        proxies={"http": PROXY, "https": PROXY},
+        impersonate=profile,
         verify=False,
     )
 
@@ -43,18 +153,18 @@ def session() -> requests.Session:
 def request_headers(
     source_url: str,
     target_url: str,
-    supplied: dict[str, Any] | None = None,
-    user_agent: str = USER_AGENT,
-    browser_identity: dict[str, Any] | None = None,
+    supplied: dict[str, Any] | None,
+    user_agent: str,
+    browser_identity: dict[str, Any],
 ) -> dict[str, str]:
-    identity = browser_identity or {}
+    identity = validate_browser_identity(browser_identity, user_agent)
     source = urlparse(source_url)
     target = urlparse(target_url)
     source_origin = f"{source.scheme}://{source.netloc}"
     target_origin = f"{target.scheme}://{target.netloc}"
     headers = {str(k): str(v) for k, v in (supplied or {}).items()}
     headers.setdefault("user-agent", user_agent)
-    headers.setdefault("accept-language", str(identity.get("acceptLanguage") or "zh-CN,zh;q=0.9,en;q=0.8"))
+    headers.setdefault("accept-language", identity["acceptLanguage"])
     if identity.get("secChUa"):
         headers.setdefault("sec-ch-ua", str(identity["secChUa"]))
     if identity.get("secChUaMobile"):
@@ -72,7 +182,7 @@ def request_headers(
     return headers
 
 
-def fetch_assets(client: requests.Session, page_url: str, user_agent: str = USER_AGENT) -> dict[str, str]:
+def fetch_assets(client: requests.Session, page_url: str, user_agent: str) -> dict[str, str]:
     loader_response = client.get(
         SENTINEL_LOADER,
         headers={
@@ -174,26 +284,34 @@ def assets_from_har(path: Path) -> tuple[dict[str, str], dict[str, Any], dict[st
 def start_runtime(
     assets: dict[str, str],
     page_url: str,
+    *,
+    user_agent: str,
+    browser_identity: dict[str, Any],
     cookies: dict[str, str] | None = None,
     debug: bool = False,
-    screen_width: int = 1920,
-    screen_height: int = 1080,
-    user_agent: str = USER_AGENT,
-    browser_identity: dict[str, Any] | None = None,
     node_command: str = "node",
 ) -> tuple[subprocess.Popen[str], tempfile.NamedTemporaryFile[str]]:
-    identity = browser_identity or {}
+    identity = validate_browser_identity(browser_identity, user_agent)
+    screen = identity["screen"]
     runtime_input = {
         "url": page_url,
         "html": "<!doctype html><html><head></head><body></body></html>",
+        "browserIdentity": identity,
         "userAgent": user_agent,
-        "platform": identity.get("platform") or "MacIntel",
-        "language": identity.get("locale") or "zh-CN",
-        "languages": identity.get("languages") or ["zh-CN", "zh"],
+        "platform": identity["platform"],
+        "language": identity["locale"],
+        "languages": identity["languages"],
+        "timezoneId": identity["timezoneId"],
+        "userAgentData": runtime_user_agent_data(identity),
         "cookies": cookies or {},
         "debug": debug,
-        "screenWidth": screen_width,
-        "screenHeight": screen_height,
+        "screenWidth": screen["width"],
+        "screenHeight": screen["height"],
+        "devicePixelRatio": identity.get("devicePixelRatio", screen.get("devicePixelRatio")),
+        "hardwareConcurrency": identity["hardwareConcurrency"],
+        "deviceMemory": identity["deviceMemory"],
+        "colorDepth": identity["colorDepth"],
+        "pixelDepth": identity["pixelDepth"],
         **assets,
     }
     input_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json")
@@ -223,8 +341,8 @@ def run_call(
     page_url: str,
     method: str,
     flow: str,
-    user_agent: str = USER_AGENT,
-    browser_identity: dict[str, Any] | None = None,
+    user_agent: str,
+    browser_identity: dict[str, Any],
 ) -> dict[str, Any]:
     send(process, {"type": "call", "method": method, "flow": flow})
     assert process.stdout is not None
@@ -316,11 +434,15 @@ def main() -> int:
     parser.add_argument("--flow", default="username_password_create")
     parser.add_argument("--method", choices=["token", "sessionObserverToken"], default="token")
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--screen-width", type=int, default=1920)
-    parser.add_argument("--screen-height", type=int, default=1080)
+    parser.add_argument("--browser-identity", type=Path, required=True)
+    parser.add_argument("--device-id", required=True)
+    parser.add_argument("--proxy")
     args = parser.parse_args()
 
-    client = session()
+    browser_identity = json.loads(args.browser_identity.read_text(encoding="utf-8"))
+    user_agent = str(browser_identity.get("userAgent") or "").strip()
+    browser_identity = validate_browser_identity(browser_identity, user_agent)
+    client: requests.Session | None = None
     process: subprocess.Popen[str] | None = None
     input_file: tempfile.NamedTemporaryFile[str] | None = None
     try:
@@ -328,15 +450,32 @@ def main() -> int:
         if args.har:
             assets, replay_response, cookies = assets_from_har(args.har)
         else:
-            assets = fetch_assets(client, args.page_url)
-            device_id = client.cookies.get("oai-did") or str(uuid.uuid4())
+            client = session(browser_identity["profile"], args.proxy)
+            assets = fetch_assets(client, args.page_url, user_agent)
+        device_id = str(args.device_id).strip()
+        if not device_id:
+            raise RuntimeError("SENTINEL_DEVICE_ID_REQUIRED: provide --device-id")
+        if client is not None:
             client.cookies.set("oai-did", device_id, domain=".openai.com", path="/")
-            cookies = {"oai-did": device_id}
+        cookies = {**cookies, "oai-did": device_id}
         process, input_file = start_runtime(
-            assets, args.page_url, cookies, args.debug,
-            args.screen_width, args.screen_height,
+            assets,
+            args.page_url,
+            user_agent=user_agent,
+            browser_identity=browser_identity,
+            cookies=cookies,
+            debug=args.debug,
         )
-        result = run_call(process, None if replay_response else client, replay_response, args.page_url, args.method, args.flow)
+        result = run_call(
+            process,
+            client,
+            replay_response,
+            args.page_url,
+            args.method,
+            args.flow,
+            user_agent,
+            browser_identity,
+        )
         output = {
             "ok": bool(result.get("value"))
             and not result.get("errors")
@@ -365,7 +504,8 @@ def main() -> int:
                 process.wait()
         if input_file is not None:
             input_file.close()
-        client.close()
+        if client is not None:
+            client.close()
 
 
 if __name__ == "__main__":

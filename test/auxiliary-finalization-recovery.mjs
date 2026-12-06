@@ -112,6 +112,7 @@ for (const mode of ["password_add", "totp_setup"]) {
           requestCancel() { return { mode }; },
           cancel: async () => {},
         },
+        selectFingerprintProfile: async () => "chrome146",
         onSuccess: async () => { successCalls += 1; },
         onFailure: async () => {},
       });

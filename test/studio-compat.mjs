@@ -20,6 +20,7 @@ test("Session Studio 兼容接口连接真实本地队列、验证码与下载",
   const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-compat-"));
   const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
   await seedPublicAccess(databaseFixture.pool);
+  await databaseFixture.releaseSetup();
   const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
   const socket = net.createServer();
   await new Promise((resolve) => socket.listen(0, "127.0.0.1", resolve));
@@ -32,7 +33,7 @@ test("Session Studio 兼容接口连接真实本地队列、验证码与下载",
     cwd: root,
     env: {
       ...process.env,
-      DATABASE_URL: databaseFixture.connectionString,
+      ...databaseFixture.env,
       SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
       ONBOARDING_OUTPUT_ROOT: outputRoot,
       ONBOARDING_PROTOCOL_SCRIPT: path.join(root, "test", "mock-protocol-login.mjs"),

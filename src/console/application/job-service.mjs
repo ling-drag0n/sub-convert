@@ -16,8 +16,11 @@ import { isEmail } from "./input-parser.mjs";
 // 工作区边界在应用用例内执行；HTTP、Studio 与后台巡检不各维护一套过滤逻辑。
 export function createJobService({
   jobs, locks, config, repository, persistence, input, mail, sms, runner, access,
-  networkCount = () => 0, isClosing, onSuccess, onFailure,
+  fingerprints, networkCount = () => 0, isClosing, onSuccess, onFailure,
 }) {
+  if (!fingerprints || typeof fingerprints.select !== "function") {
+    throw new TypeError("job service requires fingerprint profile selector");
+  }
   let paused = true;
   let sweepTimer;
   let sweepFlight;
@@ -33,7 +36,12 @@ export function createJobService({
   const enqueue = (job, mode, prompt) => queue.enqueue(job, mode, prompt);
   const schedule = () => queue.schedule();
   const auxiliary = createAuxiliaryJobs({
-    persistence, input, mail, sms, enqueue, resetRun: (job) => commands.resetRun(job),
+    persistence,
+    input,
+    mail,
+    sms,
+    enqueue,
+    resetRun: (job, options) => commands.resetRun(job, options),
   });
   const commands = createJobCommands({
     persistence, input, mail, sms, auxiliary, enqueue, withLock,
@@ -42,7 +50,9 @@ export function createJobService({
   });
   const execution = createJobExecution({
     config, persistence, mail, sms, auxiliary, runner, withLock, enqueue, schedule,
-    commands, onSuccess, onFailure, isClosing,
+    commands,
+    selectFingerprintProfile: () => fingerprints.select(),
+    onSuccess, onFailure, isClosing,
     assertRunAllowed: (job, mode) => access.checkScope(job.scope, moduleForMode(mode)),
   });
   const queue = createJobQueue({
@@ -144,6 +154,7 @@ export function createJobService({
     access.require(principal, "authorization");
     const email = String(body.email || "").trim().toLowerCase();
     if (!isEmail(email)) throw httpError(400, "请输入有效邮箱");
+    await access.assertFingerprintConfiguration();
     const hasCredentials = ["password", "mailApiUrl", "mailRequestBody", "totpSecret"].some((key) => Object.hasOwn(body, key));
     const credentials = input.normalizeLoginCredentials(body);
     if (body.preserveExistingCredentials === true) credentials.preserveExistingCredentials = true;
@@ -346,6 +357,7 @@ export function createJobService({
     startStudio: (email, credentials, principal) => withLock(email, async () => {
       assertOpen();
       access.require(principal, "authorization");
+      await access.assertFingerprintConfiguration();
       await access.checkScope(principal.scope, "authorization");
       const existing = await find(email, principal);
       if (existing) {

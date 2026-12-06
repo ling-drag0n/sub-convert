@@ -12,6 +12,8 @@ const port = await findAvailablePort();
 const baseUrl = `http://127.0.0.1:${port}`;
 const outputPath = path.join(tempRoot, "sub2api-import-oauth.json");
 const checkpointPath = path.join(tempRoot, "login-checkpoint.json");
+const environmentAttemptId = "attempt-protocol-smoke";
+const environmentProfileId = "chrome146";
 const mockServer = spawn(process.execPath, [
   path.join(projectRoot, "test", "mock-add-phone-page-server.mjs"),
   String(port),
@@ -96,6 +98,8 @@ try {
     email: "checkpoint-password@example.com",
     chatgpt_base: baseUrl,
     auth_base: baseUrl,
+    environment_attempt_id: environmentAttemptId,
+    environment_profile_id: environmentProfileId,
     cookies: [],
     web: { deviceId: "11111111-2222-4333-8444-555555555555" },
     oauth: { codeVerifier: "stale-verifier", state: "stale-state" },
@@ -116,13 +120,107 @@ try {
     "--verbose",
   ], [
     { pattern: /Email OTP \(r=resend/, value: "123456" },
-  ], { CHATGPT_NEW_PASSWORD: "Checkpoint_Test_4826!" });
+  ], {
+    CHATGPT_NEW_PASSWORD: "Checkpoint_Test_4826!",
+    SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
+    SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+  });
   assert.equal(checkpointPasswordAdd.code, 0, processFailure("checkpoint add password", checkpointPasswordAdd));
   assert.equal(checkpointPasswordAdd.completedInputSteps, 1, processFailure("checkpoint add password input", checkpointPasswordAdd));
   assert.match(checkpointPasswordAdd.output, /Reusing verified login checkpoint from phone_required/);
   const updatedPasswordCheckpoint = JSON.parse(await fs.readFile(passwordCheckpointPath, "utf8"));
   assert.equal(updatedPasswordCheckpoint.stage, "email_verified");
   assert.equal(Object.hasOwn(updatedPasswordCheckpoint, "oauth"), false);
+  assert.equal(updatedPasswordCheckpoint.environment_attempt_id, environmentAttemptId);
+  assert.equal(updatedPasswordCheckpoint.environment_profile_id, environmentProfileId);
+
+  const attemptMismatchCheckpointPath = path.join(tempRoot, "attempt-mismatch-checkpoint.json");
+  const attemptMismatchResultPath = path.join(tempRoot, "attempt-mismatch-result.json");
+  await fs.writeFile(attemptMismatchCheckpointPath, `${JSON.stringify({
+    version: 1,
+    stage: "phone_required",
+    updated_at: new Date().toISOString(),
+    email: "attempt-mismatch@example.com",
+    chatgpt_base: baseUrl,
+    auth_base: baseUrl,
+    environment_attempt_id: "different-attempt",
+    environment_profile_id: environmentProfileId,
+    cookies: [],
+    web: { deviceId: "11111111-2222-4333-8444-555555555555" },
+    oauth: { codeVerifier: "stale-verifier", state: "stale-state" },
+  }, null, 2)}\n`, { mode: 0o600 });
+  const attemptMismatch = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email",
+    "attempt-mismatch@example.com",
+    "--add-password",
+    "--password-add-result",
+    attemptMismatchResultPath,
+    "--resume-checkpoint",
+    attemptMismatchCheckpointPath,
+    "--chatgpt-base",
+    baseUrl,
+    "--auth-base",
+    baseUrl,
+    "--verbose",
+  ], [
+    { pattern: /Email OTP \(r=resend/, value: "123456" },
+    { pattern: /Email OTP \(r=resend/, value: "123456" },
+  ], {
+    CHATGPT_NEW_PASSWORD: "Attempt_Mismatch_4826!",
+    SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
+    SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+  });
+  assert.equal(attemptMismatch.code, 0, processFailure("attempt mismatch checkpoint", attemptMismatch));
+  assert.match(attemptMismatch.output, /Saved login checkpoint cannot be reused: CHECKPOINT_INVALID: checkpoint environment identity does not match/);
+  assert.doesNotMatch(attemptMismatch.output, /Reusing verified login checkpoint/);
+  const rebuiltAttemptCheckpoint = JSON.parse(await fs.readFile(attemptMismatchCheckpointPath, "utf8"));
+  assert.equal(rebuiltAttemptCheckpoint.environment_attempt_id, environmentAttemptId);
+  assert.equal(rebuiltAttemptCheckpoint.environment_profile_id, environmentProfileId);
+
+  const profileMismatchCheckpointPath = path.join(tempRoot, "profile-mismatch-checkpoint.json");
+  const profileMismatchResultPath = path.join(tempRoot, "profile-mismatch-result.json");
+  await fs.writeFile(profileMismatchCheckpointPath, `${JSON.stringify({
+    version: 1,
+    stage: "phone_required",
+    updated_at: new Date().toISOString(),
+    email: "profile-mismatch@example.com",
+    chatgpt_base: baseUrl,
+    auth_base: baseUrl,
+    environment_attempt_id: environmentAttemptId,
+    environment_profile_id: "chrome145",
+    cookies: [],
+    web: { deviceId: "11111111-2222-4333-8444-555555555555" },
+    oauth: { codeVerifier: "stale-verifier", state: "stale-state" },
+  }, null, 2)}\n`, { mode: 0o600 });
+  const profileMismatch = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--email",
+    "profile-mismatch@example.com",
+    "--add-password",
+    "--password-add-result",
+    profileMismatchResultPath,
+    "--resume-checkpoint",
+    profileMismatchCheckpointPath,
+    "--chatgpt-base",
+    baseUrl,
+    "--auth-base",
+    baseUrl,
+    "--verbose",
+  ], [
+    { pattern: /Email OTP \(r=resend/, value: "123456" },
+    { pattern: /Email OTP \(r=resend/, value: "123456" },
+  ], {
+    CHATGPT_NEW_PASSWORD: "Profile_Mismatch_4826!",
+    SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
+    SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+  });
+  assert.equal(profileMismatch.code, 0, processFailure("profile mismatch checkpoint", profileMismatch));
+  assert.match(profileMismatch.output, /Saved login checkpoint cannot be reused: CHECKPOINT_INVALID: checkpoint environment identity does not match/);
+  assert.doesNotMatch(profileMismatch.output, /Reusing verified login checkpoint/);
+  const rebuiltProfileCheckpoint = JSON.parse(await fs.readFile(profileMismatchCheckpointPath, "utf8"));
+  assert.equal(rebuiltProfileCheckpoint.environment_attempt_id, environmentAttemptId);
+  assert.equal(rebuiltProfileCheckpoint.environment_profile_id, environmentProfileId);
 
   const wrongEmailOtpOutputPath = path.join(tempRoot, "wrong-email-otp-sub2api.json");
   const wrongEmailOtpLogin = await runNode([

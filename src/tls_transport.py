@@ -2,14 +2,13 @@
 """Small NDJSON bridge around curl_cffi for browser-like TLS requests."""
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
 from typing import get_args
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 try:
     from curl_cffi import requests
@@ -26,12 +25,26 @@ SENTINEL_DIR = Path(__file__).resolve().parent / "cloudflare-ctf"
 if str(SENTINEL_DIR) not in sys.path:
     sys.path.insert(0, str(SENTINEL_DIR))
 from sentinel_client import SentinelClient
+from sentinel_dynamic import validate_browser_identity
 SOLVER_SPEC = importlib.util.spec_from_file_location("tosub2_cloudflare_solver", SOLVER_PATH)
 if SOLVER_SPEC is not None and SOLVER_SPEC.loader is not None:
     CLOUDFLARE_SOLVER = importlib.util.module_from_spec(SOLVER_SPEC)
     SOLVER_SPEC.loader.exec_module(CLOUDFLARE_SOLVER)
 else:  # pragma: no cover - installation corruption
     CLOUDFLARE_SOLVER = None
+
+
+class TlsProfileUnsupportedError(RuntimeError):
+    code = "TLS_PROFILE_UNSUPPORTED"
+
+    def __init__(self, profile, supported):
+        self.profile = str(profile or "")
+        self.supported = list(supported or ())
+        available = ", ".join(self.supported) or "<none>"
+        super().__init__(
+            f"TLS profile {self.profile or '<empty>'} is not supported; "
+            f"available profiles: {available}"
+        )
 
 
 def write_message(payload):
@@ -43,56 +56,57 @@ class Worker:
     def __init__(self):
         self.session = None
         self.proxy = None
-        self.impersonate = "chrome146"
+        self.impersonate = None
         self.verify_tls = True
         self.sentinel_client = None
-        self.fallback_profiles = ("chrome146", "chrome145", "chrome142", "chrome136")
+        self.sentinel_client_key = None
 
-    def configure(self, proxy, impersonate, allow_fallback=True, verify_tls=True):
+    def configure(self, proxy, impersonate, verify_tls=True):
         if IMPORT_ERROR:
             raise RuntimeError(
                 "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
                 f"({IMPORT_ERROR})"
             )
+        requested_profile = str(impersonate or "").strip()
+        if not requested_profile:
+            error = RuntimeError("TLS profile must be explicitly selected")
+            error.code = "TLS_PROFILE_REQUIRED"
+            raise error
+        supported = self._supported_chrome_profiles()
+        if requested_profile not in supported:
+            raise TlsProfileUnsupportedError(requested_profile, supported)
         self.close_sentinel()
         if self.session is not None:
             self.session.close()
             self.session = None
         self.proxy = proxy or None
         self.verify_tls = bool(verify_tls)
-        requested_profile = impersonate or "chrome146"
-        profiles = [requested_profile]
-        if allow_fallback:
-            profiles.extend(
-                profile for profile in self.fallback_profiles if profile != requested_profile
-            )
+        session_options = {"impersonate": requested_profile}
+        if self._uses_local_http_proxy():
+            session_options["proxies"] = {
+                "http": self.proxy,
+                "https": self.proxy,
+            }
+        else:
+            session_options["proxy"] = self.proxy
+        if not self.verify_tls:
+            session_options["verify"] = False
+        try:
+            self.session = requests.Session(**session_options)
+        except Exception as error:
+            self.session = None
+            if self._is_unsupported_impersonate(error):
+                raise TlsProfileUnsupportedError(requested_profile, supported) from error
+            raise
+        self.impersonate = requested_profile
 
-        last_error = None
-        for profile in profiles:
-            try:
-                session_options = {"impersonate": profile}
-                if self._uses_local_http_proxy():
-                    session_options["proxies"] = {
-                        "http": self.proxy,
-                        "https": self.proxy,
-                    }
-                else:
-                    session_options["proxy"] = self.proxy
-                if not self.verify_tls:
-                    session_options["verify"] = False
-                self.session = requests.Session(**session_options)
-                self.impersonate = profile
-                if profile != requested_profile:
-                    sys.stderr.write(
-                        f"[tls] 指纹 {requested_profile} 不受当前 curl_cffi 支持，已降级为 {profile}\n"
-                    )
-                return
-            except Exception as error:
-                last_error = error
-                self.session = None
-                if not self._is_unsupported_impersonate(error):
-                    raise
-        raise last_error
+    def list_profiles(self):
+        if IMPORT_ERROR:
+            raise RuntimeError(
+                "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
+                f"({IMPORT_ERROR})"
+            )
+        return list(self._supported_chrome_profiles())
 
     def _uses_local_http_proxy(self):
         if not self.proxy:
@@ -100,73 +114,6 @@ class Worker:
         parsed = urlparse(self.proxy)
         hostname = (parsed.hostname or "").lower()
         return parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1", "::1"}
-
-    def probe_profiles(self, url, profiles=None, timeout_ms=15000, concurrency=4):
-        if IMPORT_ERROR:
-            raise RuntimeError(
-                "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
-                f"({IMPORT_ERROR})"
-            )
-        candidates = profiles or self._supported_chrome_profiles()
-        if not candidates:
-            raise RuntimeError("No desktop Chrome fingerprints are available in the installed curl_cffi")
-
-        if self.session is not None:
-            self.session.close()
-        self.session = None
-        failures = []
-        attempts = 0
-        batch_size = max(1, min(4, int(concurrency or 4)))
-        for offset in range(0, len(candidates), batch_size):
-            batch = candidates[offset:offset + batch_size]
-            with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                results = list(executor.map(
-                    lambda profile: self._probe_profile(profile, url, timeout_ms),
-                    batch,
-                ))
-            attempts += len(batch)
-
-            selected_index = next(
-                (index for index, result in enumerate(results) if result[1] is not None),
-                None,
-            )
-            if selected_index is not None:
-                selected_profile = batch[selected_index]
-                selected_session = results[selected_index][0]
-                for index, (session, _, _) in enumerate(results):
-                    if index != selected_index and session is not None:
-                        session.close()
-                self.session = selected_session
-                self.proxy = None
-                self.impersonate = selected_profile
-                return {"profile": selected_profile, "attempts": attempts}
-
-            for profile, (session, _, failure) in zip(batch, results):
-                if session is not None:
-                    session.close()
-                failures.append(f"{profile}={failure}")
-
-        summary = ", ".join(failures[-8:])
-        raise RuntimeError(
-            "No supported desktop Chrome fingerprint reached ChatGPT without a security-check page"
-            + (f": {summary}" if summary else "")
-        )
-
-    @classmethod
-    def _probe_profile(cls, profile, url, timeout_ms):
-        session = None
-        try:
-            session = requests.Session(impersonate=profile, proxy=None)
-            response = session.get(
-                url,
-                timeout=max(1, int(timeout_ms)) / 1000,
-                allow_redirects=False,
-            )
-            if cls._is_usable_probe_response(response, url):
-                return session, response, None
-            return session, None, f"HTTP {int(response.status_code)}"
-        except Exception as error:
-            return session, None, type(error).__name__
 
     @staticmethod
     def _supported_chrome_profiles():
@@ -183,74 +130,9 @@ class Worker:
         return sorted(profiles, key=sort_key, reverse=True)
 
     @staticmethod
-    def _is_usable_probe_response(response, request_url="https://chatgpt.com/"):
-        status = int(response.status_code)
-        headers = {str(name).lower(): str(value) for name, value in response.headers.items()}
-        if not 200 <= status < 400:
-            return False
-        if "challenge" in (headers.get("cf-mitigated") or headers.get("x-cf-mitigated") or "").lower():
-            return False
-        if 300 <= status < 400:
-            location = headers.get("location") or ""
-            if not location:
-                return False
-            target = urlparse(urljoin(request_url, location))
-            source = urlparse(request_url)
-            if target.hostname != source.hostname:
-                return False
-            if re.search(r"cdn-cgi|challenge|captcha|security-check|verify", target.path + "?" + target.query, re.I):
-                return False
-        body = bytes(response.content or b"")[:200000].decode("utf-8", errors="ignore")
-        return re.search(r"Just a moment|cdn-cgi|challenge-platform|cf-challenge", body, re.I) is None
-
-    @staticmethod
     def _is_unsupported_impersonate(error):
         message = str(error or "")
         return "impersonat" in message.lower() and "not supported" in message.lower()
-
-    def _request_with_profile_fallback(self, method, url, headers, body_bytes, timeout_ms):
-        try:
-            return self.session.request(
-                method,
-                url,
-                headers=headers,
-                data=body_bytes,
-                timeout=timeout_ms / 1000,
-                allow_redirects=False,
-            )
-        except Exception as error:
-            if not self._is_unsupported_impersonate(error):
-                raise
-
-            original_profile = self.impersonate
-            last_error = error
-            for profile in self.fallback_profiles:
-                if profile == original_profile:
-                    continue
-                try:
-                    self.configure(
-                        self.proxy,
-                        profile,
-                        allow_fallback=False,
-                        verify_tls=self.verify_tls,
-                    )
-                    response = self.session.request(
-                        method,
-                        url,
-                        headers=headers,
-                        data=body_bytes,
-                        timeout=timeout_ms / 1000,
-                        allow_redirects=False,
-                    )
-                    sys.stderr.write(
-                        f"[tls] 指纹 {original_profile} 不受当前 curl_cffi 支持，已降级为 {profile}\n"
-                    )
-                    return response
-                except Exception as fallback_error:
-                    last_error = fallback_error
-                    if not self._is_unsupported_impersonate(fallback_error):
-                        raise
-            raise last_error
 
     def request(self, message):
         if self.session is None:
@@ -266,8 +148,13 @@ class Worker:
         body = message.get("body")
         body_bytes = base64.b64decode(body) if body else None
         timeout_ms = max(1, int(message.get("timeoutMs") or 30000))
-        response = self._request_with_profile_fallback(
-            method, url, headers, body_bytes, timeout_ms
+        response = self.session.request(
+            method,
+            url,
+            headers=headers,
+            data=body_bytes,
+            timeout=timeout_ms / 1000,
+            allow_redirects=False,
         )
         header_items = list(response.headers.multi_items()) if hasattr(response.headers, "multi_items") else list(response.headers.items())
         cookies = []
@@ -317,35 +204,58 @@ class Worker:
             raise RuntimeError("TLS session must be configured before generating Sentinel tokens")
         identity = message.get("browserIdentity") or {}
         user_agent = str(message.get("userAgent") or identity.get("userAgent") or "Mozilla/5.0")
+        identity = validate_browser_identity(identity, user_agent)
         page_url = str(message.get("pageUrl") or "https://auth.openai.com/create-account/password")
-        device_id = str(message.get("deviceID") or "") or None
-        sentinel = SentinelClient(
-            page_url=page_url,
-            client=self.session,
-            user_agent=user_agent,
-            browser_identity=identity,
-            node_command=str(message.get("nodeCommand") or "node"),
-            device_id=device_id,
+        device_id = str(message.get("deviceID") or "").strip()
+        if not device_id:
+            error = RuntimeError("SENTINEL_DEVICE_ID_REQUIRED: Sentinel token generation requires an explicit deviceID")
+            error.code = "SENTINEL_DEVICE_ID_REQUIRED"
+            raise error
+        identity["deviceId"] = device_id
+        node_command = str(message.get("nodeCommand") or "node")
+        parsed_page_url = urlparse(page_url)
+        page_origin = f"{parsed_page_url.scheme}://{parsed_page_url.netloc}"
+        sentinel_key = json.dumps(
+            {
+                "pageOrigin": page_origin,
+                "userAgent": user_agent,
+                "profile": identity.get("profile"),
+                "deviceId": device_id,
+                "browserIdentity": identity,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
         )
-        try:
-            flow = str(message.get("flow") or "default")
-            token = sentinel.token(flow)
-            so_token = None
-            if message.get("includeSessionObserver", True):
-                try:
-                    so_token = sentinel.session_observer_token(flow)
-                except RuntimeError as error:
-                    if "returned no value" not in str(error):
-                        raise
-            return {"token": token, "soToken": so_token}
-        finally:
-            sentinel.close()
+        if self.sentinel_client is None or self.sentinel_client_key != sentinel_key:
+            self.close_sentinel()
+            self.sentinel_client = SentinelClient(
+                page_url=page_url,
+                client=self.session,
+                user_agent=user_agent,
+                browser_identity=identity,
+                node_command=node_command,
+                device_id=device_id,
+            )
+            self.sentinel_client_key = sentinel_key
+        sentinel = self.sentinel_client
+        flow = str(message.get("flow") or "default")
+        token = sentinel.token(flow)
+        so_token = None
+        if message.get("includeSessionObserver", True):
+            try:
+                so_token = sentinel.session_observer_token(flow)
+            except RuntimeError as error:
+                if "returned no value" not in str(error):
+                    raise
+        return {"token": token, "soToken": so_token}
 
     def close_sentinel(self):
         if self.sentinel_client is None:
+            self.sentinel_client_key = None
             return
         self.sentinel_client.close()
         self.sentinel_client = None
+        self.sentinel_client_key = None
 
 
 def main():
@@ -366,13 +276,8 @@ def main():
                     "profile": worker.impersonate,
                     "identityProfile": worker.impersonate,
                 }
-            elif operation == "probe_profiles":
-                result = worker.probe_profiles(
-                    str(message.get("url") or "https://chatgpt.com/"),
-                    message.get("profiles"),
-                    message.get("probeTimeoutMs") or 15000,
-                    message.get("concurrency") or 4,
-                )
+            elif operation == "list_profiles":
+                result = {"profiles": worker.list_profiles()}
             elif operation == "solve_cloudflare":
                 result = worker.solve_cloudflare(message)
             elif operation == "generate_sentinel_tokens":
@@ -385,11 +290,15 @@ def main():
                 result = worker.request(message)
             write_message({"id": request_id, "ok": True, "result": result})
         except Exception as error:
-            write_message({
+            payload = {
                 "id": locals().get("request_id"),
                 "ok": False,
                 "error": f"{type(error).__name__}: {error}",
-            })
+            }
+            code = getattr(error, "code", "")
+            if code:
+                payload["code"] = str(code)
+            write_message(payload)
 
 
 if __name__ == "__main__":

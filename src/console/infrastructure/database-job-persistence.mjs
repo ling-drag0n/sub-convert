@@ -57,30 +57,41 @@ export function createDatabaseJobPersistence({
     if (!job || job.deleted) return;
     const scope = requireScope(explicitScope || job.scope);
     job.scope = scope;
-    const previous = job.metadataWritePromise || Promise.resolve();
-    const next = previous.catch(() => {}).then(async () => {
+    return queueMetadataWrite(job, async () => {
       if (job.deleted) return;
-      const payload = jobSnapshot(job);
-      const view = publicView(job, sanitizeJob);
-      const selection = selectionView(job);
-      const sealed = secrets.seal(payload, `job:${scope}:${job.id}`);
-      // 新任务只能通过 insert 事务创建；迟到写入不会重新创建已删除记录。
-      const result = await records.saveMetadata({
-        id: job.id,
-        scope,
-        email: normalizeEmail(job.email),
-        status: job.status,
-        createdAt: job.createdAt || new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        payload: JSON.stringify(sealed),
-        view,
-        selection,
-      });
-      if (result.rowCount === 0) {
-        throw Object.assign(new Error("任务不存在"), { status: 404, code: "ERR_JOB_NOT_FOUND" });
-      }
+      const result = await records.saveMetadata(metadataRecord(job, scope));
+      assertMetadataSaved(result);
       return result;
     });
+  }
+
+  function metadataRecord(job, scope) {
+    const payload = jobSnapshot(job);
+    const view = publicView(job, sanitizeJob);
+    const selection = selectionView(job);
+    const sealed = secrets.seal(payload, `job:${scope}:${job.id}`);
+    return {
+      id: job.id,
+      scope,
+      email: normalizeEmail(job.email),
+      status: job.status,
+      createdAt: job.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      payload: JSON.stringify(sealed),
+      view,
+      selection,
+    };
+  }
+
+  function assertMetadataSaved(result) {
+    if (result.rowCount === 0) {
+      throw Object.assign(new Error("任务不存在"), { status: 404, code: "ERR_JOB_NOT_FOUND" });
+    }
+  }
+
+  function queueMetadataWrite(job, operation) {
+    const previous = job.metadataWritePromise || Promise.resolve();
+    const next = previous.catch(() => {}).then(operation);
     let tracked;
     tracked = next.then(
       () => { pendingWrites.delete(tracked); },
@@ -256,6 +267,10 @@ export function createDatabaseJobPersistence({
           job.prompt = "服务重启后任务已停止，可以重新授权";
           job.lastError = "服务重启中断了上一次运行";
         }
+        if (job.status === "completed" || job.status === "failed") {
+          job.environmentAttemptId = null;
+          job.environmentProfileId = null;
+        }
         job.runMode = null;
         job.runId = null;
         shouldSave = true;
@@ -421,7 +436,8 @@ export function createDatabaseJobPersistence({
   }
 
   return Object.freeze({
-    saveMetadata, insert, loadCredentials, saveCredentials, deleteCredentials,
+    saveMetadata,
+    insert, loadCredentials, saveCredentials, deleteCredentials,
     get, find, query, selection, remove, restore, sync, close,
     serialize: jobSnapshot,
     hydrate, hydrateRecord,

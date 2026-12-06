@@ -20,6 +20,7 @@ const databaseFixture = await createDatabaseFixture(null, { startDatabase: false
 await seedPublicAccess(databaseFixture.pool);
 await seedAdminAccount(databaseFixture.pool);
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
+await databaseFixture.releaseSetup();
 const smsActions = [];
 let smsChecks = 0;
 let customInboxChecks = 0;
@@ -64,7 +65,7 @@ const child = spawn(process.execPath, [path.join(projectRoot, "src", "console-se
   cwd: projectRoot,
   env: {
     ...process.env,
-    DATABASE_URL: databaseFixture.connectionString,
+    ...databaseFixture.env,
     SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
     ONBOARDING_OUTPUT_ROOT: outputRoot,
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),

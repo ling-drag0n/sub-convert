@@ -9,15 +9,19 @@ import { createDatabase } from "../../src/console/infrastructure/database.mjs";
 import { migrateDatabase } from "../../src/console/infrastructure/database-migrations.mjs";
 import { MODULE_IDS } from "../../shared/access-contract.mjs";
 
-const migrationPath = path.resolve(
+const migrationRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
   "..",
   "db",
   "migrations",
-  "001_initial.sql",
 );
-const migration = await fs.readFile(migrationPath, "utf8");
+const migrations = await Promise.all(
+  (await fs.readdir(migrationRoot))
+    .filter((filename) => /^\d+_.+\.sql$/.test(filename))
+    .sort()
+    .map((filename) => fs.readFile(path.join(migrationRoot, filename), "utf8")),
+);
 
 /**
  * 为每个测试建立独立 PostgreSQL schema，避免测试之间共享任务、会话和 Key。
@@ -26,7 +30,7 @@ const migration = await fs.readFile(migrationPath, "utf8");
  * 测试隔离，不能被当成生产配置。
  */
 export async function createDatabaseFixture(t, {
-  driver = process.env.SUB_CONVERT_TEST_DRIVER || "postgres",
+  driver,
   connectionString = process.env.SUB_CONVERT_TEST_DATABASE_URL,
   filename,
   poolMax = 10,
@@ -34,6 +38,9 @@ export async function createDatabaseFixture(t, {
   masterKey = Buffer.alloc(32, 0x2a),
   startDatabase = true,
 } = {}) {
+  driver = driver
+    || process.env.SUB_CONVERT_TEST_DRIVER
+    || (connectionString ? "postgres" : "sqlite");
   if (driver === "sqlite") {
     return createSqliteFixture(t, { filename, busyTimeoutMs, masterKey, startDatabase });
   }
@@ -54,7 +61,7 @@ export async function createDatabaseFixture(t, {
 
   await base.query(`CREATE SCHEMA ${quotedSchema}`);
   try {
-    await pool.query(migration);
+    for (const migration of migrations) await pool.query(migration);
     if (startDatabase) await database.start({ acquireLock: false, lockScope: schema });
   } catch (error) {
     await database.close().catch(() => {});

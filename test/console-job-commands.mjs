@@ -43,6 +43,21 @@ test("resetRun 清理旧模式，取消排队中的 2FA 时使用 queuedMode", a
   await fixture.commands.resetRun(resetJob);
   assert.equal(resetJob.runMode, null);
   assert.equal(resetJob.queuedMode, null);
+  assert.equal(resetJob.environmentAttemptId, null);
+  assert.equal(resetJob.environmentProfileId, null);
+});
+
+test("resetRun 保留同一授权检查点的浏览器环境", async () => {
+  const fixture = createFixture();
+  const job = createJob({
+    environmentAttemptId: "environment-attempt-1",
+    environmentProfileId: "browser-profile-1",
+  });
+
+  await fixture.commands.resetRun(job, { preserveEnvironment: true });
+
+  assert.equal(job.environmentAttemptId, "environment-attempt-1");
+  assert.equal(job.environmentProfileId, "browser-profile-1");
 });
 
 test("恢复检查点时保留有效短信订单并恢复为 number_acquired", async () => {
@@ -65,6 +80,34 @@ test("恢复检查点时保留有效短信订单并恢复为 number_acquired", a
   assert.equal(job.smsError, null);
   assert.equal(job.smsLastSubmittedCode, submittedCode);
   assert.equal(fixture.calls.enqueues.at(-1)[1], "full");
+});
+
+test("恢复检查点重试保留浏览器环境", async () => {
+  const fixture = createFixture();
+  const job = createJob({
+    status: "resume_available",
+    environmentAttemptId: "environment-attempt-1",
+    environmentProfileId: "browser-profile-1",
+  });
+
+  await fixture.commands.retry(job);
+
+  assert.equal(job.environmentAttemptId, "environment-attempt-1");
+  assert.equal(job.environmentProfileId, "browser-profile-1");
+});
+
+test("非恢复授权重试创建新的浏览器环境", async () => {
+  const fixture = createFixture();
+  const job = createJob({
+    status: "failed",
+    environmentAttemptId: "environment-attempt-old",
+    environmentProfileId: "browser-profile-old",
+  });
+
+  await fixture.commands.retry(job);
+
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
 });
 
 test("仅邮箱更新保留完整水合的凭据，不隐式读取或回填旧值", async () => {
@@ -295,7 +338,8 @@ function createJob(overrides = {}) {
     restartRequired: false,
     proxyRiskRetryCount: 0,
     proxyConnectionFailureCount: 0,
-    directTlsFallbackAttempted: false,
+    environmentAttemptId: null,
+    environmentProfileId: null,
     proxyRiskRestarting: false,
     proxyAttemptParserTail: "",
     proxySessionAttemptIds: new Set(),

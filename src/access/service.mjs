@@ -4,6 +4,12 @@ import { normalizeMailRequestConfig, validMailUrl } from "../console/domain/mail
 import { normalizeProxyUrl } from "../console/domain/job-policy.mjs";
 import { normalizeSub2ApiConfig } from "../console/domain/sub2api-config.mjs";
 import { createSmsProvider } from "../sms-providers.mjs";
+import {
+  buildFingerprintProfileRows,
+  normalizeFingerprintSettings,
+  validateFingerprintSettings,
+  selectFingerprintProfile as chooseFingerprintProfile,
+} from "../fingerprint-profiles.mjs";
 
 import {
   MODULE_IDS,
@@ -40,6 +46,7 @@ export function createAccessService({
   now = () => Date.now(),
   randomBytes = crypto.randomBytes,
   hashToken = (value) => crypto.createHash("sha256").update(value).digest("hex"),
+  fingerprintProfiles = async () => [],
 } = {}) {
   if (!store || typeof store.settings !== "function") {
     throw new TypeError("createAccessService requires access store");
@@ -74,6 +81,33 @@ export function createAccessService({
 
   function requireOpen() {
     if (closed) throw new AccessError(503, "访问服务正在关闭", "service_closed");
+  }
+
+  async function listFingerprintProfiles() {
+    const profiles = typeof fingerprintProfiles === "function"
+      ? await fingerprintProfiles()
+      : fingerprintProfiles;
+    return Array.isArray(profiles) ? profiles : [];
+  }
+
+  async function selectFingerprintProfile({ random = Math.random } = {}) {
+    requireOpen();
+    if (!initialized) await initialize();
+    const supportedProfiles = await listFingerprintProfiles();
+    return chooseFingerprintProfile({
+      settings: settings.fingerprint,
+      supportedProfiles,
+      random,
+    });
+  }
+
+  async function assertFingerprintConfiguration() {
+    requireOpen();
+    if (!initialized) await initialize();
+    return validateFingerprintSettings(
+      settings.fingerprint,
+      await listFingerprintProfiles(),
+    );
   }
 
   async function initialize() {
@@ -425,6 +459,14 @@ export function createAccessService({
       }
     }
     if (input.limits !== undefined) next.limits = normalizeLimits({ ...settings.limits, ...input.limits });
+    if (input.fingerprint !== undefined) {
+      const supportedProfiles = await listFingerprintProfiles();
+      const requested = fingerprintSettingsPatch(input.fingerprint);
+      next.fingerprint = validateFingerprintSettings(
+        normalizeFingerprintSettings({ ...settings.fingerprint, ...requested }),
+        supportedProfiles,
+      );
+    }
     if (input.integrations !== undefined) {
       nextSecrets.integrations = mergeIntegrations(nextSecrets.integrations, input.integrations);
     }
@@ -456,12 +498,21 @@ export function createAccessService({
     next.integrations = clone(nextSecrets.integrations);
     const sealed = await sealSecret(nextSecrets);
     const nextVersion = settingsVersion + 1;
-    const persistedData = { policies: next.policies, limits: next.limits, version: 1 };
+    const persistedData = {
+      policies: next.policies,
+      limits: next.limits,
+      fingerprint: next.fingerprint,
+      version: 1,
+    };
     await store.saveSettings({
       data: persistedData,
       secret: sealed,
       version: nextVersion,
-      auditDetail: { policies: next.policies, limits: next.limits },
+      auditDetail: {
+        policies: next.policies,
+        limits: next.limits,
+        fingerprint: next.fingerprint,
+      },
     });
     Object.assign(settings, next);
     settings.integrations = clone(nextSecrets.integrations || {});
@@ -479,6 +530,21 @@ export function createAccessService({
     };
   }
 
+  async function getFingerprintProfiles() {
+    requireOpen();
+    if (!initialized) await initialize();
+    const supportedProfiles = await listFingerprintProfiles();
+    const normalized = normalizeFingerprintSettings(settings.fingerprint);
+    return {
+      mode: normalized.mode,
+      fixedProfile: normalized.fixedProfile,
+      profiles: buildFingerprintProfileRows({
+        settings: normalized,
+        supportedProfiles,
+      }),
+    };
+  }
+
   async function handle(req, res, url) {
     const pathname = url?.pathname || "/";
     if (!pathname.startsWith("/api/")) return false;
@@ -490,6 +556,7 @@ export function createAccessService({
       || pathname === "/api/admin/keys"
       || /^\/api\/admin\/keys\/[^/]+(?:\/(?:rotate|revoke))?$/.test(pathname)
       || pathname === "/api/admin/settings"
+      || pathname === "/api/admin/fingerprint-profiles"
       || pathname === "/api/admin/audit";
     if (!knownRoute) return false;
     try {
@@ -578,6 +645,10 @@ export function createAccessService({
           sendJson(res, 200, await saveSettings(await readBody(req)));
           return true;
         }
+        if (pathname === "/api/admin/fingerprint-profiles" && req.method === "GET") {
+          sendJson(res, 200, await getFingerprintProfiles());
+          return true;
+        }
         if (pathname === "/api/admin/audit" && req.method === "GET") {
           sendJson(res, 200, { entries: await store.listAudit() });
           return true;
@@ -612,6 +683,9 @@ export function createAccessService({
     revokeKey,
     rotateKey,
     saveSettings,
+    getFingerprintProfiles,
+    assertFingerprintConfiguration,
+    selectFingerprintProfile,
   });
 
   async function assertSessionChange(req) {
@@ -740,6 +814,14 @@ function mergeSettings(target, value) {
     for (const id of MODULE_IDS) if (POLICY_VALUES.includes(value.policies[id])) target.policies[id] = value.policies[id];
   }
   if (value.limits && typeof value.limits === "object") target.limits = normalizeLimits({ ...target.limits, ...value.limits });
+  if (value.fingerprint !== undefined) {
+    target.fingerprint = normalizeFingerprintSettings({
+      ...target.fingerprint,
+      ...(value.fingerprint && typeof value.fingerprint === "object" && !Array.isArray(value.fingerprint)
+        ? value.fingerprint
+        : {}),
+    });
+  }
   return target;
 }
 
@@ -749,6 +831,40 @@ function normalizeLimits(input) {
     values[key] = positiveInt(values[key], defaultSettings().limits[key]);
   }
   return values;
+}
+
+function fingerprintSettingsPatch(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new AccessError(400, "浏览器指纹配置必须是对象", "FINGERPRINT_CONFIG_INVALID");
+  }
+  const allowed = new Set(["mode", "fixedProfile", "disabledProfiles"]);
+  const unknown = Object.keys(value).filter((key) => !allowed.has(key));
+  if (unknown.length) {
+    throw new AccessError(
+      400,
+      `浏览器指纹配置包含未知字段：${unknown.join(", ")}`,
+      "FINGERPRINT_CONFIG_INVALID",
+    );
+  }
+  if (Object.hasOwn(value, "mode")
+    && (typeof value.mode !== "string" || !value.mode.trim())) {
+    throw new AccessError(400, "浏览器指纹模式必须是字符串", "FINGERPRINT_CONFIG_INVALID");
+  }
+  if (Object.hasOwn(value, "fixedProfile") && typeof value.fixedProfile !== "string") {
+    throw new AccessError(400, "固定浏览器指纹必须是字符串", "FINGERPRINT_CONFIG_INVALID");
+  }
+  if (Object.hasOwn(value, "disabledProfiles")) {
+    if (!Array.isArray(value.disabledProfiles)
+      || value.disabledProfiles.some((profile) => typeof profile !== "string"
+        || !/^chrome\d+[a-z]?$/i.test(profile.trim()))) {
+      throw new AccessError(
+        400,
+        "停用指纹必须是桌面 Chrome Profile 数组",
+        "FINGERPRINT_CONFIG_INVALID",
+      );
+    }
+  }
+  return value;
 }
 
 function mergeIntegrations(current, next) {

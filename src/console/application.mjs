@@ -30,6 +30,7 @@ import { readJson, sendJson } from "./http/responses.mjs";
 import { newSmsState, normalizeProxyUrl, restoredSmsState, sanitizeJob } from "./domain/job-policy.mjs";
 import { validMailUrl } from "./domain/mail-config.mjs";
 import { isActiveStatus } from "./domain/job-state.mjs";
+import { DirectTlsProfileCatalog } from "../tls-transport.mjs";
 
 // 每个实例拥有独立状态与资源；创建时不监听端口、不运行任务、不启动计时器。
 export async function createConsoleApplication(options = {}) {
@@ -39,6 +40,7 @@ export async function createConsoleApplication(options = {}) {
   const locks = createJobLocks();
   const repository = createJobRepository({ outputRoot: config.outputRoot });
   const secrets = options.secretBox || createSecretBox(await loadMasterKey({ env, key: options.masterKey }));
+  const tlsProfileCatalog = options.fingerprintCatalog || new DirectTlsProfileCatalog();
   let backendUnavailable = false;
   let admission;
   const database = options.database || createDatabase({
@@ -51,8 +53,18 @@ export async function createConsoleApplication(options = {}) {
       void Promise.allSettled([admission?.close(), sub2api.close(), studio?.close(), tasks.close()]);
     },
   });
+  const accessStore = createAccessStore({ database });
   const access = createAccessService({
-    store: createAccessStore({ database }), secrets, env, features: consoleFeatures(),
+    store: accessStore,
+    secrets,
+    env,
+    features: consoleFeatures(),
+    fingerprintProfiles: () => tlsProfileCatalog.list(),
+  });
+  const fingerprints = Object.freeze({
+    select: () => access.selectFingerprintProfile({
+      random: options.fingerprintRandom || Math.random,
+    }),
   });
   let lifecycle = "created";
   let closing = false;
@@ -88,7 +100,7 @@ export async function createConsoleApplication(options = {}) {
     pollIntervalMs: config.smsPollIntervalMs, timeoutMs: config.smsPollTimeoutMs,
   });
   const tasks = createJobService({
-    jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access,
+    jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access, fingerprints,
     networkCount: (scope) => admission?.count(scope) || 0,
     runner: createProtocolRunner({ spawnImpl: options.spawnImpl }),
     onSuccess: (job) => sub2api.finishSuccess(job),

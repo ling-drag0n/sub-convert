@@ -98,12 +98,14 @@ function isConfigured(value) {
   return false;
 }
 
-function makeSettingsDraft(value) {
+function makeSettingsDraft(value, fingerprintProfiles = {}) {
   const settings = value || {};
   const integrations = settings.integrations || {};
   const mail = integrations.mail || {};
   const sms = integrations.sms || {};
   const sub2api = integrations.sub2api || {};
+  const fingerprint = settings.fingerprint || {};
+  const profileData = fingerprintProfiles || {};
   return {
     limits: { ...(settings.limits || {}) },
     mailMethod: mail.method || "GET",
@@ -122,6 +124,11 @@ function makeSettingsDraft(value) {
       ? sub2api.modelWhitelist.join(", ") : String(sub2api.modelWhitelist || ""),
     sub2apiFingerprintMode: sub2api.codexFingerprintMode || "session",
     sub2apiMonitorEnabled: sub2api.monitorEnabled === true,
+    fingerprintMode: fingerprint.mode || profileData.mode || "fixed",
+    fingerprintFixedProfile: fingerprint.fixedProfile || profileData.fixedProfile || "",
+    fingerprintDisabledProfiles: Array.isArray(fingerprint.disabledProfiles)
+      ? [...fingerprint.disabledProfiles]
+      : [],
     proxyUrl: typeof integrations.proxyUrl === "string" ? integrations.proxyUrl : "",
     mailConfigured: isConfigured(mail.headers),
     smsConfigured: isConfigured(sms.config),
@@ -175,6 +182,11 @@ function buildSettingsPayload(draft) {
   else if (draft.sub2apiAdminKey.trim()) sub2api.adminApiKey = draft.sub2apiAdminKey.trim();
   return {
     limits: draft.limits,
+    fingerprint: {
+      mode: draft.fingerprintMode,
+      fixedProfile: draft.fingerprintFixedProfile,
+      disabledProfiles: [...new Set(draft.fingerprintDisabledProfiles || [])],
+    },
     integrations: {
       mail,
       sms,
@@ -185,10 +197,10 @@ function buildSettingsPayload(draft) {
   };
 }
 
-function SettingsEditor({ settings, onSave, onCancel, busy }) {
-  const [draft, setDraft] = useState(() => makeSettingsDraft(settings));
+function SettingsEditor({ settings, fingerprintProfiles, onSave, onCancel, busy }) {
+  const [draft, setDraft] = useState(() => makeSettingsDraft(settings, fingerprintProfiles));
   const [error, setError] = useState("");
-  useEffect(() => setDraft(makeSettingsDraft(settings)), [settings]);
+  useEffect(() => setDraft(makeSettingsDraft(settings, fingerprintProfiles)), [fingerprintProfiles, settings]);
   const set = (key, value) => setDraft((current) => ({ ...current, [key]: value }));
   const setLimit = (key, value) => setDraft((current) => ({
     ...current,
@@ -244,10 +256,40 @@ function SettingsEditor({ settings, onSave, onCancel, busy }) {
         {draft.proxyUrlConfigured && <label className="admin-toggle admin-field-wide"><input type="checkbox" checked={draft.clearProxyUrl} onChange={(event) => set("clearProxyUrl", event.target.checked)} />清除已保存的服务器代理</label>}
       </div>
       <label className="admin-toggle"><input type="checkbox" checked={draft.sub2apiMonitorEnabled} onChange={(event) => set("sub2apiMonitorEnabled", event.target.checked)} />启用 Sub2API 巡检（仅管理员，模块关闭时暂停）</label>
+      <div className="admin-settings-divider" />
+      <div className="admin-card-heading"><div><p className="admin-kicker">BROWSER FINGERPRINT</p><h2>浏览器指纹</h2></div></div>
+      <div className="admin-field-grid admin-field-grid-2">
+        <label className="admin-form"><span>浏览器指纹模式</span><select aria-label="浏览器指纹模式" value={draft.fingerprintMode} onChange={(event) => set("fingerprintMode", event.target.value)}><option value="fixed">固定</option><option value="random">随机</option></select></label>
+        <label className="admin-form"><span>固定浏览器指纹</span><select aria-label="固定浏览器指纹" value={draft.fingerprintFixedProfile} onChange={(event) => set("fingerprintFixedProfile", event.target.value)}>{(fingerprintProfiles?.profiles || []).map((profile) => {
+          const enabled = profile.supported && !draft.fingerprintDisabledProfiles.includes(profile.profile);
+          return <option key={profile.profile} value={profile.profile} disabled={!profile.supported || !enabled}>{profile.profile}{profile.latest ? "（最新）" : ""}{!profile.supported ? "（不支持）" : !enabled ? "（已停用）" : ""}</option>;
+        })}</select></label>
+      </div>
+      <div className="admin-fingerprint-table admin-policy-list" role="table" aria-label="浏览器指纹 Profile" style={{ overflowX: "auto" }}>
+        <div className="admin-fingerprint-row admin-fingerprint-header" role="row" style={{ minWidth: 500, display: "grid", gridTemplateColumns: "1.4fr 1fr" }}>
+          <span role="columnheader">Profile</span><span role="columnheader">支持 / 启用</span>
+        </div>
+        {(fingerprintProfiles?.profiles || []).map((profile) => {
+          const enabled = profile.supported
+            && !draft.fingerprintDisabledProfiles.includes(profile.profile);
+          const fixed = profile.profile === draft.fingerprintFixedProfile;
+          return (
+            <div className="admin-fingerprint-row admin-policy-row" role="row" key={profile.profile} style={{ minWidth: 500, display: "grid", gridTemplateColumns: "1.4fr 1fr" }}>
+              <span role="cell"><strong>{profile.profile}</strong>{profile.latest && <small>最新</small>}</span>
+              <span role="cell">{profile.supported ? "支持" : "不支持"} / <label><input type="checkbox" aria-label={`启用 ${profile.profile}`} checked={enabled} disabled={busy || !profile.supported || fixed} onChange={(event) => setDraft((current) => {
+                const disabled = new Set(current.fingerprintDisabledProfiles);
+                if (event.target.checked) disabled.delete(profile.profile);
+                else disabled.add(profile.profile);
+                return { ...current, fingerprintDisabledProfiles: [...disabled] };
+              })} />{enabled ? fixed ? "固定" : "启用" : "停用"}</label></span>
+            </div>
+          );
+        })}
+      </div>
       </fieldset>
       <div className="admin-modal-actions">
         <button className="admin-icon-button" type="button" onClick={() => {
-          setDraft(makeSettingsDraft(settings)); setError(""); onCancel();
+          setDraft(makeSettingsDraft(settings, fingerprintProfiles)); setError(""); onCancel();
         }}>{busy ? "取消等待" : "取消修改"}</button>
         <button className="admin-button admin-button-primary" type="submit" disabled={busy}>{busy ? <LoaderCircle className="admin-spin" size={15} /> : <Save size={15} />}保存系统设置</button>
       </div>
@@ -375,6 +417,7 @@ function AdminDashboard({ onLogout }) {
   const [keys, setKeys] = useState([]);
   const [settings, setSettings] = useState(null);
   const [policies, setPolicies] = useState({});
+  const [fingerprintProfiles, setFingerprintProfiles] = useState(null);
   const [keyName, setKeyName] = useState("");
   const [keyExpiresAt, setKeyExpiresAt] = useState(defaultKeyExpiry);
   const [keyMaxConcurrency, setKeyMaxConcurrency] = useState("2");
@@ -417,14 +460,16 @@ function AdminDashboard({ onLogout }) {
     loadRequest.current = controller;
     setLoading(true);
     try {
-      const [keyData, settingData] = await Promise.all([
+      const [keyData, settingData, fingerprintData] = await Promise.all([
         consoleJson("/api/admin/keys", { ensureSession: false, signal: controller.signal }),
         consoleJson("/api/admin/settings", { ensureSession: false, signal: controller.signal }),
+        consoleJson("/api/admin/fingerprint-profiles", { ensureSession: false, signal: controller.signal }),
       ]);
       if (controller.signal.aborted) return;
       setKeys(keyData.keys);
       setSettings(settingData);
       setPolicies(settingData.policies);
+      setFingerprintProfiles(fingerprintData);
       await loadOperations(1);
     } catch (requestError) {
       if (requestError.name !== "AbortError") setError(requestError.message);
@@ -516,8 +561,18 @@ function AdminDashboard({ onLogout }) {
       if (generation !== settingsGeneration.current || controller.signal.aborted) return;
       setSettings(data);
       setPolicies(data.policies);
-      setNotice("系统设置已保存");
-      await Promise.all([bootstrapConsole({ force: true, signal: controller.signal }), loadOperations()]);
+      try {
+        const [, , fingerprintData] = await Promise.all([
+          bootstrapConsole({ force: true, signal: controller.signal }),
+          loadOperations(),
+          consoleJson("/api/admin/fingerprint-profiles", { ensureSession: false, signal: controller.signal }),
+        ]);
+        setFingerprintProfiles(fingerprintData);
+        setNotice("系统设置已保存");
+      } catch (refreshError) {
+        if (refreshError.name === "AbortError") throw refreshError;
+        setNotice(`系统设置已保存，但状态刷新失败：${refreshError.message}`);
+      }
     } finally {
       if (generation === settingsGeneration.current) setSettingsBusy(false);
     }
@@ -557,7 +612,7 @@ function AdminDashboard({ onLogout }) {
           <section className="admin-card"><div className="admin-card-heading"><div><p className="admin-kicker">ISSUE ACCESS KEY</p><h2>创建访问 Key</h2></div><KeyRound size={18} /></div>
             <form className="admin-form admin-key-form" onSubmit={createKey}><label>名称<input value={keyName} onChange={(event) => setKeyName(event.target.value)} placeholder="例如：运营组" /></label><div className="admin-form-row"><label>有效期<input type="datetime-local" value={keyExpiresAt} onChange={(event) => setKeyExpiresAt(event.target.value)} /></label><label>最大并发<input type="number" min="1" max="10000" value={keyMaxConcurrency} onChange={(event) => setKeyMaxConcurrency(event.target.value)} required /></label></div><p className="admin-muted">默认 30 天；清空有效期可设为长期有效。</p><div className="admin-checks">{MODULES.map((module) => <label key={module.id}><input type="checkbox" checked={keyModules.has(module.id)} onChange={(event) => setKeyModules((current) => { const next = new Set(current); if (event.target.checked) next.add(module.id); else next.delete(module.id); return next; })} />{module.label}</label>)}</div><button className="admin-button admin-button-primary" type="submit" disabled={keyCreating}>{keyCreating && <LoaderCircle className="admin-spin" size={15} />}生成一次性 Key</button></form>
           </section>
-          {settings && <section className="admin-card"><SettingsEditor settings={settings} onSave={saveSettings} onCancel={cancelSettings} busy={settingsBusy} /></section>}
+          {settings && <section className="admin-card"><SettingsEditor settings={settings} fingerprintProfiles={fingerprintProfiles} onSave={saveSettings} onCancel={cancelSettings} busy={settingsBusy} /></section>}
         </div>
         <section className="admin-card"><div className="admin-card-heading"><div><p className="admin-kicker">KEY WORKSPACES</p><h2>已分发 Key</h2></div><span className="admin-count">{keys.length}</span></div>{loading ? <p className="admin-muted">正在读取…</p> : keys.length ? <div className="admin-key-list">{keys.map((item) => <KeyRow key={item.id} item={item} onChange={changeKey} onEdit={setEditingKey} onRotate={rotateKey} onRevoke={revokeKey} onError={setError} />)}</div> : <div className="admin-empty">还没有访问 Key，创建后在这里管理。</div>}</section>
         <OperationsPanel jobs={jobs} audit={audit} onRefresh={loadOperations} onCancelJob={cancelJob} onDeleteJob={deleteJob} onError={setError} />

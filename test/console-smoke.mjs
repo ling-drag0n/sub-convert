@@ -22,7 +22,7 @@ await seedAdminAccount(databaseFixture.pool);
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
 await databaseFixture.pool.query(
   "UPDATE app_settings SET secret = $1 WHERE id = 1",
-  [createSecretBox(databaseFixture.masterKey).seal({
+  [JSON.stringify(createSecretBox(databaseFixture.masterKey).seal({
     integrations: {
       mail: {
         method: "POST",
@@ -30,8 +30,9 @@ await databaseFixture.pool.query(
         headers: { Authorization: "Bearer private-mail-token", Referer: "https://mail.example/private" },
       },
     },
-  }, "app-settings")],
+  }, "app-settings"))],
 );
+await databaseFixture.releaseSetup();
 const sub2apiPort = await findAvailablePort();
 const sub2apiUrl = `http://127.0.0.1:${sub2apiPort}`;
 let uploadedAccounts = [];
@@ -156,7 +157,7 @@ const child = spawn(process.execPath, [
     PROXY_CONNECTION_RETRY_BASE_MS: "1",
     SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
     TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),
-    DATABASE_URL: databaseFixture.connectionString,
+    ...databaseFixture.env,
     SUB_CONVERT_MASTER_KEY_FILE: masterKeyFile,
   },
   stdio: ["ignore", "pipe", "pipe"],
@@ -978,19 +979,17 @@ try {
   });
   assert.equal(directRiskResponse.status, 201);
   const directRiskCreated = await directRiskResponse.json();
-  const directRiskFailed = await waitForJob(
+  const directRiskCompleted = await waitForJob(
     headers,
     directRiskCreated.job.id,
-    (value) => value.status === "failed",
+    (value) => value.status === "completed",
   );
-  assert.match(directRiskFailed.lastError || "", /直连 TLS 指纹筛选已经使用过/);
-  const directRiskReloginResponse = await fetch(`${baseUrl}/api/jobs/${directRiskCreated.job.id}/relogin`, {
-    method: "POST",
-    headers,
-    body: "{}",
-  });
-  assert.equal(directRiskReloginResponse.status, 200, await directRiskReloginResponse.text());
-  await waitForJob(headers, directRiskCreated.job.id, (value) => value.status === "completed");
+  assert.equal(directRiskCompleted.canDownload, true);
+  const directRiskLogs = await fetch(
+    `${baseUrl}/api/jobs/${directRiskCreated.job.id}/logs`,
+    { headers },
+  ).then((response) => response.json());
+  assert.match(directRiskLogs.logs, /\[fingerprint\].*销毁旧环境/);
 
   const rotatingProxy = "socks5h://account-region-JP-sid-initial-t-20:password@proxy.example:5000";
   const proxyRetryResponse = await fetch(`${baseUrl}/api/jobs`, {

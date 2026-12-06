@@ -29,3 +29,4 @@ docs/screenshots/
 *.db-shm
 *.key
 *.pem
+.bce-tool/

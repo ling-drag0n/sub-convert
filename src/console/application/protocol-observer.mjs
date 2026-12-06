@@ -63,17 +63,21 @@ export function createProtocolObserver({
     if (save) void persistence.saveMetadata(job).catch(() => {});
   }
 
-  function securityCheck(job, profile = false) {
+  function securityCheck(job, profile = false, environmentFailure = false) {
     if (job.runMode === "totp_setup" || job.runMode === "password_add") {
-      job[job.runMode === "totp_setup" ? "totpSetupError" : "passwordAddError"] = job.runMode === "totp_setup"
-        ? profile ? "账号资料校验未通过，2FA 尚未设置" : "本次登录需要浏览器安全校验，2FA 尚未设置"
-        : profile ? "账号资料校验未通过，密码尚未添加" : "添加密码需要浏览器安全校验，请稍后重试或更换代理 IP";
+      job[job.runMode === "totp_setup" ? "totpSetupError" : "passwordAddError"] = environmentFailure
+        ? "SENTINEL_ENVIRONMENT_FAILED: 动态 Sentinel security token 构造失败，当前浏览器指纹环境已失效"
+        : job.runMode === "totp_setup"
+          ? profile ? "账号资料校验未通过，2FA 尚未设置" : "本次登录需要浏览器安全校验，2FA 尚未设置"
+          : profile ? "账号资料校验未通过，密码尚未添加" : "添加密码需要浏览器安全校验，请稍后重试或更换代理 IP";
       touchJob(job);
       return;
     }
     interrupt(job, {
       prompt: profile ? "账号资料创建需要安全校验" : "手机号绑定需要浏览器安全校验",
-      message: profile
+      message: environmentFailure
+        ? "SENTINEL_ENVIRONMENT_FAILED: 动态 Sentinel security token 构造失败，当前浏览器指纹环境已失效"
+        : profile
         ? "邮箱验证码已经通过，但账号资料创建仍被 Sentinel 安全校验拒绝；可以点击重新授权再次生成动态校验令牌"
         : "邮箱登录已经成功，但服务端拒绝了本次纯协议短信请求；可以手动重试，若仍被拒绝则需要稍后再试",
       security: true, save: profile,
@@ -137,8 +141,16 @@ export function createProtocolObserver({
       stage(job, "working", "账号已经启用 2FA，正在收尾");
     }
     if (job.runMode === "totp_setup" && scan.includes("[ok] 2FA setup activated")) stage(job, "working", "2FA 已激活，正在安全保存密钥");
-    if (scan.includes("[security-check-required]")) { securityCheck(job); return; }
-    if (scan.includes("[profile-security-check-required]")) { securityCheck(job, true); return; }
+    if (scan.includes("[profile-security-check-required]")
+      && /Could not generate the Sentinel security token/i.test(scan)) {
+      securityCheck(job, true, true);
+      return;
+    }
+    if (scan.includes("[security-check-required]")
+      || scan.includes("[profile-security-check-required]")) {
+      void onProxyRisk(job, { connectionFailure: false });
+      return;
+    }
     if (scan.includes("ACCOUNT_PROFILE_REQUIRED")) {
       interrupt(job, {
         prompt: "账号注册资料未完成",

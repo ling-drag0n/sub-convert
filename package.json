@@ -13,6 +13,7 @@
     "admin:reset": "node --env-file-if-exists=.env scripts/admin-account.mjs reset",
     "db:import-legacy": "node --env-file-if-exists=.env scripts/import-legacy.mjs",
     "test:access": "node --test test/access-service.mjs test/database-storage.mjs test/studio-scope.mjs test/mailbox-boundary.mjs",
+    "test:fingerprint": "node --test --test-timeout=60000 test/console-fingerprint-admission.mjs test/fingerprint-profiles.mjs",
     "test:database": "node --import ./scripts/require-test-database.mjs --test test/database-integration.mjs test/database-lock-loss.mjs test/access-postgres.mjs test/admin-application.mjs test/database-failure-application.mjs test/job-deletion-races.mjs test/job-revocation-races.mjs test/access-module-matrix.mjs",
     "test:capacity": "node test/database-capacity.mjs",
     "test:backends": "node --import ./scripts/require-test-database.mjs --test --test-timeout=60000 test/database-adapters.mjs test/database-backends.mjs test/access-atomicity.mjs test/database-cli.mjs test/monitor-policy.mjs",
@@ -30,12 +31,12 @@
     "test:production": "node --test test/production-console.mjs",
     "preview:verify": "node scripts/verify-production-preview.mjs",
     "reference:verify": "node scripts/verify-session-reference.mjs",
-    "verify": "node scripts/require-test-database.mjs && npm run check:architecture && npm run check:bootstrap && npm run test:access && npm run test:database && npm run test:backends && npm run check:studio && npm run check:refactor && npm run check && npm run build && npm run test:production && npm run test:ui && npm run reference:verify && npm run test:sqlite",
+    "verify": "node scripts/require-test-database.mjs && npm run check:architecture && npm run check:bootstrap && npm run test:access && npm run test:fingerprint && npm run test:database && npm run test:backends && npm run check:studio && npm run check:refactor && npm run check && npm run build && npm run test:production && npm run test:ui && npm run reference:verify && npm run test:sqlite",
     "daemon:start": "pm2 start ecosystem.config.cjs",
     "daemon:restart": "pm2 restart sub-convert --update-env",
     "daemon:stop": "pm2 stop sub-convert",
     "daemon:logs": "pm2 logs sub-convert",
-    "check": "node --check src/console-server.mjs && node --check src/protocol-login.mjs && node --check src/tls-transport.mjs && node --check src/mail-otp.mjs && node --check src/luban-sms.mjs && node --check src/smsbower.mjs && node --check src/custom-sms.mjs && node --check src/sms-providers.mjs && node --check src/credential-store.mjs && node test/tls-transport.mjs && node test/credential-store.mjs && node test/sms-providers.mjs && node test/console-job-lock-smoke.mjs && node test/console-smoke.mjs && node test/console-restore-shutdown-smoke.mjs && node test/sms-provider-console-smoke.mjs && node test/protocol-smoke.mjs && node test/password-mfa-workspace-smoke.mjs"
+    "check": "node --check src/console-server.mjs && node --check src/protocol-login.mjs && node --check src/tls-transport.mjs && node --check src/mail-otp.mjs && node --check src/luban-sms.mjs && node --check src/smsbower.mjs && node --check src/custom-sms.mjs && node --check src/sms-providers.mjs && node --check src/credential-store.mjs && node test/tls-transport.mjs && node test/sentinel-runtime.mjs && node test/credential-store.mjs && node test/sms-providers.mjs && node test/console-job-lock-smoke.mjs && node test/console-smoke.mjs && node test/console-restore-shutdown-smoke.mjs && node test/sms-provider-console-smoke.mjs && node test/protocol-smoke.mjs && node test/password-mfa-workspace-smoke.mjs"
   },
   "keywords": [
     "chatgpt",
