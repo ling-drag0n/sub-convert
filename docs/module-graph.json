@@ -1,0 +1,1900 @@
+{
+  "status": "passed",
+  "modules": 141,
+  "localDependencies": 261,
+  "entries": {
+    "src/console/application.mjs": 271,
+    "src/console-server.mjs": 17,
+    "web/src/AuthorizationConsole.jsx": 249,
+    "web/src/studio/workspace-controller.mjs": 248
+  },
+  "cycles": 0,
+  "unresolvedImports": 0,
+  "invalidNamedImports": 0,
+  "domainBoundaryViolations": 0,
+  "unreachableProductModules": 0,
+  "generatedAt": "2026-12-05T23:10:37.114Z",
+  "entryPoints": [
+    "src/console-server.mjs",
+    "web/src/main.jsx"
+  ],
+  "moduleGraph": [
+    {
+      "file": "shared/access-contract.mjs",
+      "lines": 24,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "MODULES",
+        "MODULE_IDS",
+        "POLICY_VALUES",
+        "defaultSettings",
+        "moduleForMode"
+      ]
+    },
+    {
+      "file": "shared/auth-contract.mjs",
+      "lines": 5,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "EMAIL_CODE",
+        "LOGIN_TOTP_SECRET",
+        "PHONE_CODE",
+        "PHONE_NUMBER"
+      ]
+    },
+    {
+      "file": "src/access/network-admission.mjs",
+      "lines": 201,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createNetworkAdmission"
+      ]
+    },
+    {
+      "file": "src/access/service.mjs",
+      "lines": 1001,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs",
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/mail-config.mjs",
+        "src/console/domain/sub2api-config.mjs",
+        "src/sms-providers.mjs"
+      ],
+      "exports": [
+        "AccessError",
+        "createAccessService"
+      ]
+    },
+    {
+      "file": "src/console-server.mjs",
+      "lines": 17,
+      "reachable": true,
+      "dependencies": [
+        "src/console/application.mjs",
+        "src/console/config.mjs"
+      ],
+      "exports": []
+    },
+    {
+      "file": "src/console/application.mjs",
+      "lines": 271,
+      "reachable": true,
+      "dependencies": [
+        "shared/auth-contract.mjs",
+        "src/access/network-admission.mjs",
+        "src/access/service.mjs",
+        "src/console/application/input-parser.mjs",
+        "src/console/application/job-locks.mjs",
+        "src/console/application/job-outcomes.mjs",
+        "src/console/application/job-service.mjs",
+        "src/console/application/mail-automation.mjs",
+        "src/console/application/sms-automation.mjs",
+        "src/console/application/sub2api-service.mjs",
+        "src/console/config.mjs",
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/domain/mail-config.mjs",
+        "src/console/http/console-api.mjs",
+        "src/console/http/console-handler.mjs",
+        "src/console/http/responses.mjs",
+        "src/console/infrastructure/database-job-persistence.mjs",
+        "src/console/infrastructure/database-monitor-store.mjs",
+        "src/console/infrastructure/database.mjs",
+        "src/console/infrastructure/http-server.mjs",
+        "src/console/infrastructure/job-repository.mjs",
+        "src/console/infrastructure/mailbox-fetch.mjs",
+        "src/console/infrastructure/protocol-runner.mjs",
+        "src/console/infrastructure/secret-box.mjs",
+        "src/redact.mjs",
+        "src/studio-compat.mjs",
+        "src/studio-network.mjs",
+        "src/web-server.mjs"
+      ],
+      "exports": [
+        "createConsoleApplication"
+      ]
+    },
+    {
+      "file": "src/console/application/auxiliary-jobs.mjs",
+      "lines": 311,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/infrastructure/files.mjs"
+      ],
+      "exports": [
+        "createAuxiliaryJobs"
+      ]
+    },
+    {
+      "file": "src/console/application/input-parser.mjs",
+      "lines": 390,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createInputParser",
+        "isEmail"
+      ]
+    },
+    {
+      "file": "src/console/application/job-commands.mjs",
+      "lines": 346,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/infrastructure/files.mjs",
+        "src/job-output.mjs"
+      ],
+      "exports": [
+        "createJobCommands"
+      ]
+    },
+    {
+      "file": "src/console/application/job-execution.mjs",
+      "lines": 788,
+      "reachable": true,
+      "dependencies": [
+        "src/console/application/protocol-observer.mjs",
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/infrastructure/files.mjs",
+        "src/job-output.mjs",
+        "src/tls-transport.mjs"
+      ],
+      "exports": [
+        "createJobExecution"
+      ]
+    },
+    {
+      "file": "src/console/application/job-factory.mjs",
+      "lines": 184,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs"
+      ],
+      "exports": [
+        "createJobFactory"
+      ]
+    },
+    {
+      "file": "src/console/application/job-locks.mjs",
+      "lines": 33,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createJobLocks"
+      ]
+    },
+    {
+      "file": "src/console/application/job-outcomes.mjs",
+      "lines": 87,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/infrastructure/files.mjs",
+        "src/job-output.mjs"
+      ],
+      "exports": [
+        "createJobOutcomes",
+        "downloadTimestamp"
+      ]
+    },
+    {
+      "file": "src/console/application/job-queue.mjs",
+      "lines": 118,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs"
+      ],
+      "exports": [
+        "createJobQueue"
+      ]
+    },
+    {
+      "file": "src/console/application/job-service.mjs",
+      "lines": 419,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs",
+        "src/console/application/auxiliary-jobs.mjs",
+        "src/console/application/input-parser.mjs",
+        "src/console/application/job-commands.mjs",
+        "src/console/application/job-execution.mjs",
+        "src/console/application/job-factory.mjs",
+        "src/console/application/job-queue.mjs",
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/domain/job-view.mjs"
+      ],
+      "exports": [
+        "createJobService"
+      ]
+    },
+    {
+      "file": "src/console/application/mail-automation.mjs",
+      "lines": 156,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/console/domain/mail-config.mjs",
+        "src/mail-otp.mjs"
+      ],
+      "exports": [
+        "createMailAutomation"
+      ]
+    },
+    {
+      "file": "src/console/application/protocol-observer.mjs",
+      "lines": 242,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs"
+      ],
+      "exports": [
+        "createProtocolObserver"
+      ]
+    },
+    {
+      "file": "src/console/application/sms-automation.mjs",
+      "lines": 260,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/job-state.mjs",
+        "src/sms-providers.mjs"
+      ],
+      "exports": [
+        "createSmsAutomation",
+        "safeSmsProviderError"
+      ]
+    },
+    {
+      "file": "src/console/application/sub2api-service.mjs",
+      "lines": 631,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/sub2api-config.mjs",
+        "src/console/infrastructure/sub2api-client.mjs"
+      ],
+      "exports": [
+        "createSub2ApiService"
+      ]
+    },
+    {
+      "file": "src/console/config.mjs",
+      "lines": 50,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "parseConsoleArguments",
+        "readConsoleConfig"
+      ]
+    },
+    {
+      "file": "src/console/domain/job-policy.mjs",
+      "lines": 151,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-state.mjs",
+        "src/redact.mjs"
+      ],
+      "exports": [
+        "appendJobLog",
+        "beginAuthorizationAutomationAttempt",
+        "canAddPassword",
+        "canForceRelogin",
+        "canSetupTotp",
+        "clearAutoRepairBlock",
+        "completeAuthorizationAutomationAttempt",
+        "failJobState",
+        "httpError",
+        "isActive",
+        "isPermanentAccountFailure",
+        "isTerminalStatus",
+        "markAuthorizationAutomatic",
+        "markAuthorizationManual",
+        "markAuthorizationRequirement",
+        "markAutoRepairBlocked",
+        "newSmsState",
+        "normalizeProxyUrl",
+        "requireStage",
+        "restoredSmsState",
+        "sanitizeJob"
+      ]
+    },
+    {
+      "file": "src/console/domain/job-state.mjs",
+      "lines": 64,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "canForceReloginStatus",
+        "canRegenerateStatus",
+        "canRetryStatus",
+        "failStage",
+        "isActiveStatus",
+        "isTerminalStatus",
+        "occupiesActiveSlot",
+        "recordOperation",
+        "terminalStatuses",
+        "touchJob",
+        "transitionStage"
+      ]
+    },
+    {
+      "file": "src/console/domain/job-view.mjs",
+      "lines": 42,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/sub2api-config.mjs"
+      ],
+      "exports": [
+        "publicJob",
+        "selectionJob"
+      ]
+    },
+    {
+      "file": "src/console/domain/mail-config.mjs",
+      "lines": 46,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs"
+      ],
+      "exports": [
+        "normalizeMailRequestConfig",
+        "validMailUrl"
+      ]
+    },
+    {
+      "file": "src/console/domain/sub2api-config.mjs",
+      "lines": 141,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "getAutoRepairEligibility",
+        "isSub2ApiAccountInMonitoredGroups",
+        "monitorBackendIdentity",
+        "normalizeSub2ApiConfig",
+        "sub2ApiAccountEmail"
+      ]
+    },
+    {
+      "file": "src/console/http/console-api.mjs",
+      "lines": 156,
+      "reachable": true,
+      "dependencies": [
+        "src/console/http/responses.mjs",
+        "src/sms-providers.mjs"
+      ],
+      "exports": [
+        "consoleFeatures",
+        "createConsoleApi"
+      ]
+    },
+    {
+      "file": "src/console/http/console-handler.mjs",
+      "lines": 51,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createConsoleHttpHandler"
+      ]
+    },
+    {
+      "file": "src/console/http/responses.mjs",
+      "lines": 47,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-policy.mjs"
+      ],
+      "exports": [
+        "readJson",
+        "sendDownload",
+        "sendJson"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/database-job-persistence.mjs",
+      "lines": 664,
+      "reachable": true,
+      "dependencies": [
+        "src/console/domain/job-view.mjs"
+      ],
+      "exports": [
+        "createDatabaseJobPersistence"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/database-monitor-store.mjs",
+      "lines": 21,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createDatabaseMonitorStore"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/database.mjs",
+      "lines": 237,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "LOCK_ID",
+        "createDatabase"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/files.mjs",
+      "lines": 34,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "fileExists",
+        "generateStrongPassword",
+        "readPrivateJson",
+        "removePrivateFile"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/http-server.mjs",
+      "lines": 41,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "closeHttpServer",
+        "consoleUrls",
+        "listen"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/job-repository.mjs",
+      "lines": 62,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createJobRepository"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/mailbox-fetch.mjs",
+      "lines": 74,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createMailboxFetch",
+        "isPublicAddress"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/protocol-runner.mjs",
+      "lines": 14,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createProtocolRunner"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/secret-box.mjs",
+      "lines": 71,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createSecretBox",
+        "loadMasterKey"
+      ]
+    },
+    {
+      "file": "src/console/infrastructure/sub2api-client.mjs",
+      "lines": 109,
+      "reachable": true,
+      "dependencies": [
+        "src/redact.mjs"
+      ],
+      "exports": [
+        "createSub2ApiClient"
+      ]
+    },
+    {
+      "file": "src/credential-store.mjs",
+      "lines": 334,
+      "reachable": false,
+      "dependencies": [],
+      "exports": [
+        "createCredentialStore"
+      ]
+    },
+    {
+      "file": "src/custom-sms.mjs",
+      "lines": 97,
+      "reachable": true,
+      "dependencies": [
+        "src/mail-otp.mjs"
+      ],
+      "exports": [
+        "CustomSmsError",
+        "createCustomSmsClient",
+        "parseCustomSmsEntries"
+      ]
+    },
+    {
+      "file": "src/job-output.mjs",
+      "lines": 116,
+      "reachable": true,
+      "dependencies": [
+        "src/oauth-result.mjs"
+      ],
+      "exports": [
+        "JobOutputValidationError",
+        "createRunOutputPath",
+        "publishRunOutput",
+        "readValidatedOutput",
+        "removeRunOutput",
+        "seedRunOutput",
+        "validateSub2ApiOutput"
+      ]
+    },
+    {
+      "file": "src/luban-sms.mjs",
+      "lines": 162,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "LubanSmsError",
+        "createLubanSmsClient",
+        "extractLubanSmsCode"
+      ]
+    },
+    {
+      "file": "src/mail-otp.mjs",
+      "lines": 255,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "extractMailboxOtpCandidates",
+        "fetchMailboxOtpCandidates",
+        "filterMailboxOtpCandidatesByRequestTime",
+        "validateMailApiUrl"
+      ]
+    },
+    {
+      "file": "src/oauth-result.mjs",
+      "lines": 75,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "validateOAuthResult"
+      ]
+    },
+    {
+      "file": "src/protocol-login.mjs",
+      "lines": 2423,
+      "reachable": false,
+      "dependencies": [
+        "src/tls-transport.mjs"
+      ],
+      "exports": []
+    },
+    {
+      "file": "src/redact.mjs",
+      "lines": 98,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "redactSensitive"
+      ]
+    },
+    {
+      "file": "src/sentinel-sdk.js",
+      "lines": 1,
+      "reachable": false,
+      "dependencies": [],
+      "exports": []
+    },
+    {
+      "file": "src/sms-providers.mjs",
+      "lines": 119,
+      "reachable": true,
+      "dependencies": [
+        "src/custom-sms.mjs",
+        "src/luban-sms.mjs",
+        "src/smsbower.mjs"
+      ],
+      "exports": [
+        "SMS_PROVIDER_DEFINITIONS",
+        "createSmsProvider",
+        "publicSmsProviderDefinitions"
+      ]
+    },
+    {
+      "file": "src/smsbower.mjs",
+      "lines": 238,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "SmsBowerError",
+        "createSmsBowerClient"
+      ]
+    },
+    {
+      "file": "src/studio-compat.mjs",
+      "lines": 361,
+      "reachable": true,
+      "dependencies": [
+        "shared/auth-contract.mjs",
+        "src/oauth-result.mjs"
+      ],
+      "exports": [
+        "createStudioCompat"
+      ]
+    },
+    {
+      "file": "src/studio-network.mjs",
+      "lines": 84,
+      "reachable": true,
+      "dependencies": [
+        "src/studio-network/errors.mjs",
+        "src/studio-network/http.mjs",
+        "src/studio-network/mfa.mjs",
+        "src/studio-network/oauth.mjs",
+        "src/studio-network/probe.mjs"
+      ],
+      "exports": [
+        "StudioNetworkError",
+        "createStudioNetwork"
+      ]
+    },
+    {
+      "file": "src/studio-network/errors.mjs",
+      "lines": 106,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "StudioNetworkError",
+        "envNumber",
+        "errorDetailsFromPayload",
+        "errorFrom",
+        "jsonObject",
+        "normalizeFetchError",
+        "text"
+      ]
+    },
+    {
+      "file": "src/studio-network/http.mjs",
+      "lines": 221,
+      "reachable": true,
+      "dependencies": [
+        "src/studio-network/errors.mjs"
+      ],
+      "exports": [
+        "MAX_RESPONSE_BYTES",
+        "createHttpTransport",
+        "fetchWithTimeout",
+        "responsePayload"
+      ]
+    },
+    {
+      "file": "src/studio-network/mfa.mjs",
+      "lines": 341,
+      "reachable": true,
+      "dependencies": [
+        "src/studio-network/errors.mjs"
+      ],
+      "exports": [
+        "CODE_RE",
+        "TOTP_ALGORITHMS",
+        "createMfaService",
+        "generateTotp",
+        "mfaEntries",
+        "normalizeMfaEntry",
+        "parseTotpOptions"
+      ]
+    },
+    {
+      "file": "src/studio-network/oauth.mjs",
+      "lines": 92,
+      "reachable": true,
+      "dependencies": [
+        "src/studio-network/errors.mjs"
+      ],
+      "exports": [
+        "DEFAULT_OPENAI_CLIENT_ID",
+        "DEFAULT_OPENAI_TOKEN_URL",
+        "createOAuthService",
+        "normalizeRefreshBody"
+      ]
+    },
+    {
+      "file": "src/studio-network/probe.mjs",
+      "lines": 244,
+      "reachable": true,
+      "dependencies": [
+        "src/studio-network/errors.mjs"
+      ],
+      "exports": [
+        "createProbeService"
+      ]
+    },
+    {
+      "file": "src/tls-transport.mjs",
+      "lines": 609,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "DirectTlsProfileProbe",
+        "TlsFingerprintTransport",
+        "browserIdentityForTlsProfile",
+        "proxySupportsSessionRotation",
+        "rotateProxySession",
+        "shouldUseTlsTransport"
+      ]
+    },
+    {
+      "file": "src/web-server.mjs",
+      "lines": 317,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWebServer",
+        "default"
+      ]
+    },
+    {
+      "file": "web/src/access-launcher.mjs",
+      "lines": 105,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "mountAccessLauncher"
+      ]
+    },
+    {
+      "file": "web/src/admin-console.jsx",
+      "lines": 535,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs",
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "AdminConsole",
+        "default",
+        "mountAdminConsole"
+      ]
+    },
+    {
+      "file": "web/src/advanced-console.jsx",
+      "lines": 185,
+      "reachable": true,
+      "dependencies": [
+        "web/src/AuthorizationConsole.jsx",
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "default",
+        "mountAdvancedConsole"
+      ]
+    },
+    {
+      "file": "web/src/api/console-client.mjs",
+      "lines": 454,
+      "reachable": true,
+      "dependencies": [
+        "web/src/lib/job-batches.mjs"
+      ],
+      "exports": [
+        "bootstrapConsole",
+        "consoleFetch",
+        "consoleJson",
+        "createConsoleClient",
+        "ensureConsoleModule",
+        "ensureConsoleSession",
+        "getAccessSnapshot",
+        "loadCompletedCredentials",
+        "loginAdmin",
+        "loginWithKey",
+        "logoutAdmin",
+        "logoutKey",
+        "subscribeAccess"
+      ]
+    },
+    {
+      "file": "web/src/api/studio-client.mjs",
+      "lines": 8,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "studioFetch"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/adapters/downloads.mjs",
+      "lines": 28,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "downloadFilename",
+        "localTimestamp",
+        "saveDownloadResponse"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/AuthorizationDialogs.jsx",
+      "lines": 106,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/components/BatchDialogs.jsx",
+        "web/src/authorization-console/components/MailRequestDialog.jsx",
+        "web/src/authorization-console/components/SmsProviderDialog.jsx",
+        "web/src/authorization-console/components/Sub2ApiDialog.jsx"
+      ],
+      "exports": [
+        "AuthorizationDialogs"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/AuthorizationHeader.jsx",
+      "lines": 18,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "AuthorizationHeader"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/BatchDialogs.jsx",
+      "lines": 51,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "BatchDialog",
+        "FilterDialog"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/ConfigurationPanel.jsx",
+      "lines": 70,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/model/formatting.mjs"
+      ],
+      "exports": [
+        "ConfigurationPanel"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/JobBadges.jsx",
+      "lines": 63,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "LoginMethodBadge",
+        "StatusBadge"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/JobLogs.jsx",
+      "lines": 45,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "JobLogs"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/JobRow.jsx",
+      "lines": 336,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/adapters/downloads.mjs",
+        "web/src/authorization-console/components/JobBadges.jsx",
+        "web/src/authorization-console/components/JobLogs.jsx",
+        "web/src/authorization-console/model/formatting.mjs",
+        "web/src/authorization-console/model/jobs.mjs",
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "JobRow",
+        "JobRowWithLogs"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/JobTable.jsx",
+      "lines": 82,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/components/JobRow.jsx"
+      ],
+      "exports": [
+        "JobTable"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/MailRequestDialog.jsx",
+      "lines": 40,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "MailRequestDialog"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/Pagination.jsx",
+      "lines": 13,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "Pagination"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/SelectionToolbar.jsx",
+      "lines": 47,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "SelectionToolbar"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/SmsProviderDialog.jsx",
+      "lines": 86,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/authorization-console/model/sms.mjs"
+      ],
+      "exports": [
+        "SmsProviderDialog"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/Sub2ApiDialog.jsx",
+      "lines": 109,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "Sub2ApiDialog"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/components/TaskToolbar.jsx",
+      "lines": 45,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/model/jobs.mjs"
+      ],
+      "exports": [
+        "DialogCount",
+        "TaskToolbar"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-console-bootstrap.mjs",
+      "lines": 90,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "useConsoleBootstrap"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-actions.mjs",
+      "lines": 40,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/hooks/use-job-bulk-actions.mjs",
+        "web/src/authorization-console/hooks/use-job-creation.mjs",
+        "web/src/authorization-console/hooks/use-request-registry.mjs"
+      ],
+      "exports": [
+        "useJobActions"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-bulk-actions.mjs",
+      "lines": 19,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/hooks/use-job-command-actions.mjs",
+        "web/src/authorization-console/hooks/use-job-export-actions.mjs"
+      ],
+      "exports": [
+        "useJobBulkActions"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-command-actions.mjs",
+      "lines": 223,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/lib/job-batches.mjs"
+      ],
+      "exports": [
+        "useJobCommandActions"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-creation.mjs",
+      "lines": 99,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/jobs.mjs",
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "useJobCreation"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-export-actions.mjs",
+      "lines": 105,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/adapters/downloads.mjs",
+        "web/src/lib/job-batches.mjs"
+      ],
+      "exports": [
+        "useJobExportActions"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-query.mjs",
+      "lines": 107,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs"
+      ],
+      "exports": [
+        "useJobQuery"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-job-selection.mjs",
+      "lines": 76,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/model/jobs.mjs"
+      ],
+      "exports": [
+        "useJobSelection"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-mail-settings.mjs",
+      "lines": 150,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "useMailSettings"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-monitor-polling.mjs",
+      "lines": 77,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "useMonitorPolling"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-request-registry.mjs",
+      "lines": 27,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "useRequestRegistry"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-settings-controller.mjs",
+      "lines": 26,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/hooks/use-mail-settings.mjs",
+        "web/src/authorization-console/hooks/use-sms-settings.mjs",
+        "web/src/authorization-console/hooks/use-sub2api-settings.mjs"
+      ],
+      "exports": [
+        "useSettingsController"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-sms-settings.mjs",
+      "lines": 224,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/authorization-console/model/sms.mjs"
+      ],
+      "exports": [
+        "useSmsSettings"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/hooks/use-sub2api-settings.mjs",
+      "lines": 269,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/hooks/use-monitor-polling.mjs",
+        "web/src/authorization-console/model/settings.mjs"
+      ],
+      "exports": [
+        "useSub2ApiSettings"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/model/formatting.mjs",
+      "lines": 23,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "formatDateTime",
+        "formatRelativeMonitorTime"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/model/jobs.mjs",
+      "lines": 128,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "TERMINAL_JOB_STATUSES",
+        "countBatchLines",
+        "extractResponseMessage",
+        "getInputConfig",
+        "mergeJobs",
+        "operationLabel",
+        "parseEmailFilter",
+        "selectionCapabilities",
+        "smsStatusText"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/model/settings.mjs",
+      "lines": 189,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "DEFAULT_MONITOR_STATUS",
+        "SMS_PROVIDER_EXTERNAL_LINKS",
+        "buildMailRequestConfig",
+        "formatMailRequestSummary",
+        "formatSub2ApiProxy",
+        "inspectCustomSmsEntries",
+        "normalizeMailRequestSettings",
+        "normalizeMonitorStatus",
+        "normalizeSub2ApiSettings",
+        "proxyOverride",
+        "resolveSmsProvider",
+        "withSmsProviderDefaults"
+      ]
+    },
+    {
+      "file": "web/src/authorization-console/model/sms.mjs",
+      "lines": 16,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "formatSmsCountryName",
+        "formatSmsPriceOption"
+      ]
+    },
+    {
+      "file": "web/src/AuthorizationConsole.jsx",
+      "lines": 249,
+      "reachable": true,
+      "dependencies": [
+        "web/src/authorization-console/components/AuthorizationDialogs.jsx",
+        "web/src/authorization-console/components/AuthorizationHeader.jsx",
+        "web/src/authorization-console/components/ConfigurationPanel.jsx",
+        "web/src/authorization-console/components/JobTable.jsx",
+        "web/src/authorization-console/components/Pagination.jsx",
+        "web/src/authorization-console/components/SelectionToolbar.jsx",
+        "web/src/authorization-console/components/TaskToolbar.jsx",
+        "web/src/authorization-console/hooks/use-console-bootstrap.mjs",
+        "web/src/authorization-console/hooks/use-job-actions.mjs",
+        "web/src/authorization-console/hooks/use-job-query.mjs",
+        "web/src/authorization-console/hooks/use-job-selection.mjs",
+        "web/src/authorization-console/hooks/use-settings-controller.mjs",
+        "web/src/authorization-console/model/jobs.mjs",
+        "web/src/hooks/use-modal-focus.js"
+      ],
+      "exports": [
+        "default"
+      ]
+    },
+    {
+      "file": "web/src/hooks/use-modal-focus.js",
+      "lines": 41,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "useModalFocus"
+      ]
+    },
+    {
+      "file": "web/src/lib/job-batches.mjs",
+      "lines": 27,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "ACTION_BATCH_SIZE",
+        "mergeDownloadPayloads",
+        "mergeSourceText",
+        "splitBatches"
+      ]
+    },
+    {
+      "file": "web/src/main.jsx",
+      "lines": 27,
+      "reachable": true,
+      "dependencies": [
+        "web/src/access-launcher.mjs",
+        "web/src/admin-console.jsx",
+        "web/src/studio/advanced-launcher.mjs",
+        "web/src/studio/workspace-controller.mjs"
+      ],
+      "exports": []
+    },
+    {
+      "file": "web/src/studio/advanced-launcher.mjs",
+      "lines": 39,
+      "reachable": true,
+      "dependencies": [
+        "web/src/advanced-console.jsx"
+      ],
+      "exports": [
+        "mountAdvancedLauncher"
+      ]
+    },
+    {
+      "file": "web/src/studio/api/browser-privacy.mjs",
+      "lines": 41,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/studio-client.mjs"
+      ],
+      "exports": [
+        "clearLegacyMfaStorage",
+        "resetBrowserCache"
+      ]
+    },
+    {
+      "file": "web/src/studio/api/mfa.mjs",
+      "lines": 35,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/studio-client.mjs",
+        "web/src/studio/domain/mfa.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "lookupMfaCodes"
+      ]
+    },
+    {
+      "file": "web/src/studio/api/probe.mjs",
+      "lines": 293,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/studio-client.mjs",
+        "web/src/studio/api/relogin.mjs",
+        "web/src/studio/domain/relogin-errors.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "DEFAULT_PROBE_MODEL",
+        "PROBE_MODELS",
+        "describeProbeFailure",
+        "probeWithRecovery"
+      ]
+    },
+    {
+      "file": "web/src/studio/api/refresh.mjs",
+      "lines": 64,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/studio-client.mjs",
+        "web/src/studio/domain/refresh.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "refreshCredential"
+      ]
+    },
+    {
+      "file": "web/src/studio/api/relogin.mjs",
+      "lines": 218,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/studio-client.mjs",
+        "web/src/studio/domain/relogin-errors.mjs",
+        "web/src/studio/domain/relogin-input.mjs",
+        "web/src/studio/lib/request-pacer.mjs"
+      ],
+      "exports": [
+        "cancelReloginChallenge",
+        "getPageClientId",
+        "readReloginResponse",
+        "resumeEmailCode",
+        "resumePhoneChallenge",
+        "startRelogin"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/convert-controller.mjs",
+      "lines": 678,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/api/refresh.mjs",
+        "web/src/studio/domain/credentials.mjs",
+        "web/src/studio/domain/refresh.mjs",
+        "web/src/studio/lib/html.mjs",
+        "web/src/studio/lib/input-text.mjs",
+        "web/src/studio/lib/map-concurrent.mjs",
+        "web/src/vendor/archive.mjs"
+      ],
+      "exports": [
+        "createConvertController"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/email-token-controller.mjs",
+      "lines": 199,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/credentials.mjs",
+        "web/src/studio/domain/email-token.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "createEmailTokenController"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/mfa-controller.mjs",
+      "lines": 652,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/api/browser-privacy.mjs",
+        "web/src/studio/api/mfa.mjs",
+        "web/src/studio/domain/mfa.mjs",
+        "web/src/studio/domain/totp.mjs",
+        "web/src/studio/lib/html.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "createMfaController"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/relogin-controller.mjs",
+      "lines": 1360,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/api/probe.mjs",
+        "web/src/studio/api/relogin.mjs",
+        "web/src/studio/controllers/relogin-dialogs.mjs",
+        "web/src/studio/domain/credentials.mjs",
+        "web/src/studio/domain/relogin-errors.mjs",
+        "web/src/studio/domain/relogin-export.mjs",
+        "web/src/studio/domain/relogin-input.mjs",
+        "web/src/studio/domain/totp.mjs",
+        "web/src/studio/lib/concurrency.mjs",
+        "web/src/studio/lib/input-text.mjs",
+        "web/src/studio/views/relogin-view.mjs"
+      ],
+      "exports": [
+        "createReloginController"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/relogin-dialogs.mjs",
+      "lines": 694,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/relogin-input.mjs"
+      ],
+      "exports": [
+        "createReloginDialogs"
+      ]
+    },
+    {
+      "file": "web/src/studio/controllers/split-controller.mjs",
+      "lines": 245,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/credentials.mjs",
+        "web/src/studio/lib/html.mjs",
+        "web/src/vendor/archive.mjs"
+      ],
+      "exports": [
+        "createSplitController"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/accounts.mjs",
+      "lines": 131,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/core/workspace-store.mjs",
+        "web/src/studio/domain/credentials.mjs"
+      ],
+      "exports": [
+        "createAccountsStore"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/operations.mjs",
+      "lines": 67,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWorkspaceOperations"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/view-utils.mjs",
+      "lines": 27,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "clearChildren",
+        "renderEmpty",
+        "setDisabled",
+        "setHidden",
+        "setPressed",
+        "setText"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/workspace-downloads.mjs",
+      "lines": 92,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWorkspaceDownloads"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/workspace-lifecycle.mjs",
+      "lines": 136,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWorkspaceLifecycle"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/workspace-notifications.mjs",
+      "lines": 59,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWorkspaceNotifier"
+      ]
+    },
+    {
+      "file": "web/src/studio/core/workspace-store.mjs",
+      "lines": 51,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createWorkspaceStore"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/credentials.mjs",
+      "lines": 940,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "FORMAT_LABELS",
+        "SESSION_FORMATS",
+        "canConvertCredential",
+        "canConvertSelection",
+        "chooseCompatibleFormat",
+        "convertSessionAccounts",
+        "credentialFilename",
+        "decodeJwtClaims",
+        "deduplicateCredentials",
+        "formatLocalDate",
+        "isCredentialFile",
+        "maskCredentialPreview",
+        "normalizeCredentialRecord",
+        "normalizeIsoDate",
+        "parseSessionCredentials",
+        "parseSessionInput",
+        "requiresSingleAccountFile",
+        "sanitizeFilePrefix",
+        "sessionCredentialStatus",
+        "splitSessionAccounts"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/email-token.mjs",
+      "lines": 46,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "collectEmailTokens",
+        "emailTokenStatistics",
+        "serializeEmailTokens"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/mfa.mjs",
+      "lines": 242,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/totp.mjs",
+        "web/src/studio/lib/input-text.mjs"
+      ],
+      "exports": [
+        "exportMfaAccounts",
+        "mergeMfaFavorites",
+        "mfaCountdown",
+        "mfaRetryDelay",
+        "nextMfaRefreshAt",
+        "normalizeLocalMfaAccount",
+        "normalizeMfaEmail",
+        "normalizeMfaResults",
+        "parseMfaAccounts",
+        "parseMfaEmails"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/refresh.mjs",
+      "lines": 119,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/credentials.mjs"
+      ],
+      "exports": [
+        "RefreshRequestError",
+        "applyRefreshedCredential",
+        "buildRefreshRequest",
+        "canRefreshCredential"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/relogin-errors.mjs",
+      "lines": 766,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/lib/input-text.mjs",
+        "web/src/studio/lib/login-values.mjs"
+      ],
+      "exports": [
+        "describeReloginFailure",
+        "normalizeReloginError"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/relogin-export.mjs",
+      "lines": 78,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/domain/credentials.mjs"
+      ],
+      "exports": [
+        "NATIVE_OAUTH_FORMAT",
+        "RELOGIN_FORMATS",
+        "canExportReloginResult",
+        "exportReloginResult",
+        "exportReloginResults",
+        "reloginBundleFilename",
+        "reloginFormatLabel",
+        "reloginResultFilename"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/relogin-input.mjs",
+      "lines": 1004,
+      "reachable": true,
+      "dependencies": [
+        "shared/auth-contract.mjs",
+        "web/src/studio/lib/input-text.mjs",
+        "web/src/studio/lib/login-values.mjs"
+      ],
+      "exports": [
+        "EMAIL_OTP_MODE",
+        "ONLINE_MFA_MODE",
+        "PASSWORD_MFA_MODE",
+        "PASSWORD_MODE",
+        "PHONE_CHANNELS",
+        "clearCandidateSecrets",
+        "isReloginFailurePayload",
+        "isReloginFile",
+        "mergeLoginCandidates",
+        "missingLoginFields",
+        "normalizePhoneNumber",
+        "normalizePhoneVerificationCode",
+        "normalizeVerificationCode",
+        "parseReloginInput",
+        "phoneChallengeMessage",
+        "removeLoginCandidate",
+        "resolveLoginMode",
+        "serializeLoginCandidate"
+      ]
+    },
+    {
+      "file": "web/src/studio/domain/totp.mjs",
+      "lines": 134,
+      "reachable": true,
+      "dependencies": [
+        "web/src/vendor/otpauth.mjs"
+      ],
+      "exports": [
+        "createTotpInstance",
+        "formatTotpCode",
+        "generateTotpCode",
+        "maskTotpSecret",
+        "parseMfaEntry",
+        "parseMfaText"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/concurrency.mjs",
+      "lines": 115,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createChallengeExpiredError",
+        "createChallengeQueue",
+        "normalizeReloginConcurrency",
+        "runEmailQueue"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/html.mjs",
+      "lines": 8,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "escapeHtml"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/input-text.mjs",
+      "lines": 121,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "errorMessage",
+        "lineNumberAtOffset",
+        "maskJsonRanges",
+        "redactMessage",
+        "scanJsonDocuments"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/login-values.mjs",
+      "lines": 26,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "diagnosticText",
+        "firstLoginValue",
+        "isLoginObject",
+        "loginText",
+        "normalizeDiagnosticCode"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/map-concurrent.mjs",
+      "lines": 18,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "mapConcurrentSettled"
+      ]
+    },
+    {
+      "file": "web/src/studio/lib/request-pacer.mjs",
+      "lines": 109,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createRequestPacer"
+      ]
+    },
+    {
+      "file": "web/src/studio/views/relogin-view.mjs",
+      "lines": 276,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/core/view-utils.mjs",
+        "web/src/studio/lib/html.mjs"
+      ],
+      "exports": [
+        "createReloginView"
+      ]
+    },
+    {
+      "file": "web/src/studio/workspace-controller.mjs",
+      "lines": 248,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/studio/api/browser-privacy.mjs",
+        "web/src/studio/controllers/convert-controller.mjs",
+        "web/src/studio/controllers/email-token-controller.mjs",
+        "web/src/studio/controllers/mfa-controller.mjs",
+        "web/src/studio/controllers/relogin-controller.mjs",
+        "web/src/studio/controllers/split-controller.mjs",
+        "web/src/studio/core/accounts.mjs",
+        "web/src/studio/core/operations.mjs",
+        "web/src/studio/core/workspace-downloads.mjs",
+        "web/src/studio/core/workspace-lifecycle.mjs",
+        "web/src/studio/core/workspace-notifications.mjs",
+        "web/src/studio/lib/input-text.mjs",
+        "web/src/studio/workspace-elements.mjs",
+        "web/src/studio/workspace-icons.mjs",
+        "web/src/studio/workspace-template.mjs",
+        "web/src/vendor/icons.mjs"
+      ],
+      "exports": [
+        "mountWorkspace"
+      ]
+    },
+    {
+      "file": "web/src/studio/workspace-elements.mjs",
+      "lines": 186,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "collectWorkspaceElements"
+      ]
+    },
+    {
+      "file": "web/src/studio/workspace-icons.mjs",
+      "lines": 42,
+      "reachable": true,
+      "dependencies": [
+        "web/src/vendor/icons.mjs"
+      ],
+      "exports": [
+        "WORKSPACE_ICONS"
+      ]
+    },
+    {
+      "file": "web/src/studio/workspace-template.mjs",
+      "lines": 869,
+      "reachable": true,
+      "dependencies": [
+        "web/src/studio/api/probe.mjs",
+        "web/src/studio/domain/credentials.mjs",
+        "web/src/studio/domain/relogin-export.mjs",
+        "web/src/studio/domain/relogin-input.mjs"
+      ],
+      "exports": [
+        "workspaceTemplate"
+      ]
+    },
+    {
+      "file": "web/src/vendor/archive.mjs",
+      "lines": 410,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "encodeUtf8",
+        "zipSync"
+      ]
+    },
+    {
+      "file": "web/src/vendor/icons.mjs",
+      "lines": 638,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "ActivityIcon",
+        "ArchiveIcon",
+        "CheckIcon",
+        "CheckSquareIcon",
+        "ChevronRightIcon",
+        "CircleAlertIcon",
+        "CircleCheckIcon",
+        "ClipboardIcon",
+        "Clock3Icon",
+        "CombineIcon",
+        "CopyIcon",
+        "DatabaseIcon",
+        "DownloadIcon",
+        "ExternalLinkIcon",
+        "EyeIcon",
+        "EyeOffIcon",
+        "FileDownIcon",
+        "FileJsonIcon",
+        "FileTextIcon",
+        "FilesIcon",
+        "FolderOpenIcon",
+        "KeyRoundIcon",
+        "Layers3Icon",
+        "ListFilterIcon",
+        "LogInIcon",
+        "MailCheckIcon",
+        "MailIcon",
+        "PackageOpenIcon",
+        "RefreshCwIcon",
+        "SearchIcon",
+        "SendIcon",
+        "ShieldCheckIcon",
+        "SmartphoneIcon",
+        "SplitIcon",
+        "Trash2Icon",
+        "UploadIcon",
+        "XIcon",
+        "createIcons"
+      ]
+    },
+    {
+      "file": "web/src/vendor/otpauth.mjs",
+      "lines": 1097,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "OtpAuthUri",
+        "OtpSecret",
+        "Totp"
+      ]
+    }
+  ]
+}

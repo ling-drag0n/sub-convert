@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# 参考快照按原始字节校验，保留其精确内容，不执行换行转换。
+test/fixtures/session-studio/** -text
+web/src/reference/session-studio.css -text

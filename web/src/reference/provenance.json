@@ -1,0 +1,22 @@
+{
+  "source": "用户保存的 Session Studio.html / Session Studio_files，与此前抓取快照一致",
+  "script": {
+    "name": "index-zE79gRGo.js",
+    "sha256": "528066ae4e575ae8a9128e8ad4669eee145dff31f39313b8a8decc364aa3cbff",
+    "bytes": 329825
+  },
+  "stylesheet": {
+    "name": "index-BUQolv_s.css",
+    "sha256": "978b9920451c015dedb299004dbfb02dd4aca4991e71ab0c628dacfce32db639",
+    "bytes": 38503
+  },
+  "initialTransforms": [
+    "移除构建预加载垫片",
+    "AST 分离纯业务引擎与页面",
+    "请求注入本站控制台令牌",
+    "品牌及本机任务保存说明",
+    "保留第三方库许可证注释"
+  ],
+  "sourceMaintenance": "业务源码在 web/src/studio/ 独立维护；第三方代码隔离到 web/src/vendor/；快照仅用于核验与浏览器对照。",
+  "migrationVersion": 1
+}

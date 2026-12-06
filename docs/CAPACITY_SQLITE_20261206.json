@@ -1,0 +1,30 @@
+{
+  "status": "passed",
+  "testedAt": "2026-12-06T08:18:48.690Z",
+  "database": "sqlite",
+  "sqliteVersion": "3.51.3",
+  "nodeVersion": "v22.23.2",
+  "kind": "authenticated HTTP task list",
+  "rows": 10000,
+  "concurrency": 100,
+  "requests": 1000,
+  "metrics": {
+    "kind": "sqlite",
+    "connections": 1,
+    "activeCount": 0,
+    "waitingCount": 0,
+    "journalMode": "wal",
+    "exclusiveLock": true
+  },
+  "maximumWaiting": 99,
+  "seedMs": 892.22,
+  "elapsedMs": 27809.96,
+  "p50Ms": 2763.52,
+  "p95Ms": 2901.86,
+  "eventLoopP95Ms": 20.48,
+  "cpuUserMs": 22157,
+  "cpuSystemMs": 6719,
+  "rssBytes": 88711168,
+  "errors": [],
+  "upstream": "none — metadata HTTP only; not OAuth throughput"
+}

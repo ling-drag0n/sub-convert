@@ -1,0 +1,20 @@
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sub_convert_dev
+      POSTGRES_USER: sub_convert
+      POSTGRES_PASSWORD: sub_convert_dev_only
+    ports:
+      - "127.0.0.1:55439:5432"
+    volumes:
+      - sub-convert-dev-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sub_convert -d sub_convert_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  sub-convert-dev-db:

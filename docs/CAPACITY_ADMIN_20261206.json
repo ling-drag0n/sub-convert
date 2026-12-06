@@ -1,0 +1,22 @@
+{
+  "status": "passed",
+  "testedAt": "2026-12-06T08:18:18.916Z",
+  "kind": "authenticated HTTP task list",
+  "rows": 10000,
+  "concurrency": 100,
+  "requests": 1000,
+  "poolSource": "application-owned pg.Pool; includes the advisory-lock client",
+  "poolMax": 10,
+  "poolConnections": 10,
+  "maximumPoolConnections": 10,
+  "maximumPoolWaiters": 91,
+  "elapsedMs": 2633.6,
+  "p50Ms": 245.6,
+  "p95Ms": 289.71,
+  "maxResponseBytes": 4948,
+  "cpuUserMs": 2375,
+  "cpuSystemMs": 422,
+  "rssBytes": 122445824,
+  "errors": [],
+  "upstream": "none — metadata HTTP only; not OAuth throughput"
+}

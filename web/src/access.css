@@ -1,0 +1,57 @@
+.access-launcher,
+.access-admin-link {
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.access-launcher {
+  color: #176246;
+  background: #e5f4ed;
+  border: 1px solid #c5e6d8;
+  cursor: pointer;
+}
+.access-launcher:hover,
+.access-launcher.is-connected {
+  color: #fff;
+  background: #167457;
+  border-color: #167457;
+}
+.access-admin-link {
+  color: #667069;
+  text-decoration: none;
+}
+.access-admin-link:hover { color: #167457; text-decoration: underline; }
+.access-dialog {
+  width: min(390px, calc(100vw - 28px));
+  padding: 0;
+  color: #20352c;
+  background: #f7faf8;
+  border: 1px solid #c8d8cd;
+  border-radius: 12px;
+  box-shadow: 0 18px 50px rgba(17,25,20,.26);
+}
+.access-dialog::backdrop { background: rgba(18,24,20,.48); }
+.access-dialog-card { padding: 18px; }
+.access-dialog-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.access-dialog-heading p { margin:0 0 4px; color:#628173; font-size:9px; font-weight:800; letter-spacing:.16em; }
+.access-dialog-heading h2 { margin:0; font-size:18px; letter-spacing:-.03em; }
+.access-dialog-close { width:27px; height:27px; color:#667069; background:#fff; border:1px solid #cad7cf; border-radius:6px; font-size:18px; line-height:1; cursor:pointer; }
+.access-dialog-copy { margin:14px 0; color:#718078; font-size:11px; line-height:1.6; }
+.access-dialog-field { display:grid; gap:5px; color:#53635b; font-size:11px; font-weight:700; }
+.access-dialog-field input { height:37px; padding:0 10px; color:#20352c; background:#fff; border:1px solid #cbd8cf; border-radius:7px; outline:0; font-size:12px; }
+.access-dialog-field input:focus { border-color:#237652; box-shadow:0 0 0 3px rgba(35,118,82,.11); }
+.access-dialog-error { min-height:17px; margin:7px 0 0; color:#ad4747; font-size:11px; }
+.access-dialog-actions { display:flex; justify-content:flex-end; gap:7px; margin-top:5px; }
+.access-dialog-actions button { min-height:32px; padding:0 11px; border-radius:6px; font-size:11px; font-weight:750; cursor:pointer; }
+.access-dialog-cancel { color:#53635b; background:#fff; border:1px solid #cbd8cf; }
+.access-dialog-submit { color:#fff; background:#237652; border:1px solid #237652; }
+.access-dialog-submit:disabled { opacity:.55; cursor:not-allowed; }
+@media (max-width: 520px) {
+  .access-admin-link { display:none; }
+}

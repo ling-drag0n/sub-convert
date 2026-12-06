@@ -1,0 +1,27 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_DRIVER: sqlite
+      SQLITE_PATH: /var/lib/sub-convert/sub-convert.sqlite
+      SUB_CONVERT_ORIGIN: ${SUB_CONVERT_ORIGIN:?set SUB_CONVERT_ORIGIN in .env}
+      ONBOARDING_HOST: 0.0.0.0
+      ONBOARDING_PORT: 4400
+      ONBOARDING_OUTPUT_ROOT: /var/lib/sub-convert/jobs
+      SUB_CONVERT_MASTER_KEY_FILE: /run/secrets/sub_convert_master_key
+      TOSUB2_PYTHON: python3
+    ports:
+      - "${APP_PORT:-4400}:4400"
+    volumes:
+      - sqlite-data:/var/lib/sub-convert
+      - ./secrets/master-key:/run/secrets/sub_convert_master_key:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+
+volumes:
+  sqlite-data:

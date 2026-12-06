@@ -1,0 +1,14 @@
+node_modules
+web/dist
+tmp
+.git
+.github
+.env
+.env.*
+secrets
+data
+artifacts
+docs/screenshots
+test
+*.log
+*.tmp
