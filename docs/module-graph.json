@@ -1,9 +1,9 @@
 {
   "status": "passed",
   "modules": 155,
-  "localDependencies": 288,
+  "localDependencies": 287,
   "entries": {
-    "src/console/application.mjs": 290,
+    "src/console/application.mjs": 293,
     "src/console-server.mjs": 17,
     "web/src/AuthorizationConsole.jsx": 250,
     "web/src/studio/workspace-controller.mjs": 248
@@ -13,7 +13,7 @@
   "invalidNamedImports": 0,
   "domainBoundaryViolations": 0,
   "unreachableProductModules": 0,
-  "generatedAt": "2026-12-06T18:07:18.322Z",
+  "generatedAt": "2026-12-06T22:56:32.433Z",
   "entryPoints": [
     "src/console-server.mjs",
     "web/src/main.jsx",
@@ -93,7 +93,7 @@
     },
     {
       "file": "src/access/service.mjs",
-      "lines": 1080,
+      "lines": 1062,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",
@@ -120,7 +120,7 @@
     },
     {
       "file": "src/console/application.mjs",
-      "lines": 290,
+      "lines": 293,
       "reachable": true,
       "dependencies": [
         "shared/auth-contract.mjs",
@@ -162,7 +162,7 @@
     },
     {
       "file": "src/console/application/auxiliary-jobs.mjs",
-      "lines": 350,
+      "lines": 347,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -185,7 +185,7 @@
     },
     {
       "file": "src/console/application/job-commands.mjs",
-      "lines": 350,
+      "lines": 348,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -199,7 +199,7 @@
     },
     {
       "file": "src/console/application/job-execution.mjs",
-      "lines": 973,
+      "lines": 923,
       "reachable": true,
       "dependencies": [
         "src/console/application/protocol-observer.mjs",
@@ -215,7 +215,7 @@
     },
     {
       "file": "src/console/application/job-factory.mjs",
-      "lines": 186,
+      "lines": 185,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs"
@@ -260,7 +260,7 @@
     },
     {
       "file": "src/console/application/job-service.mjs",
-      "lines": 448,
+      "lines": 446,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",
@@ -294,7 +294,7 @@
     },
     {
       "file": "src/console/application/protocol-observer.mjs",
-      "lines": 254,
+      "lines": 257,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -467,11 +467,10 @@
     },
     {
       "file": "src/console/infrastructure/access-store.mjs",
-      "lines": 319,
+      "lines": 289,
       "reachable": true,
       "dependencies": [
-        "src/console/infrastructure/database-values.mjs",
-        "src/console/infrastructure/fingerprint-profile-stats.mjs"
+        "src/console/infrastructure/database-values.mjs"
       ],
       "exports": [
         "createAccessStore"
@@ -498,7 +497,7 @@
     },
     {
       "file": "src/console/infrastructure/database-job-persistence.mjs",
-      "lines": 583,
+      "lines": 558,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-view.mjs",
@@ -567,17 +566,6 @@
       ]
     },
     {
-      "file": "src/console/infrastructure/fingerprint-profile-stats.mjs",
-      "lines": 61,
-      "reachable": true,
-      "dependencies": [
-        "src/console/infrastructure/database-values.mjs"
-      ],
-      "exports": [
-        "incrementFingerprintProfileOutcome"
-      ]
-    },
-    {
       "file": "src/console/infrastructure/http-server.mjs",
       "lines": 41,
       "reachable": true,
@@ -590,11 +578,10 @@
     },
     {
       "file": "src/console/infrastructure/job-record-store.mjs",
-      "lines": 306,
+      "lines": 290,
       "reachable": true,
       "dependencies": [
-        "src/console/infrastructure/database-values.mjs",
-        "src/console/infrastructure/fingerprint-profile-stats.mjs"
+        "src/console/infrastructure/database-values.mjs"
       ],
       "exports": [
         "createJobRecordStore"
@@ -633,7 +620,7 @@
     },
     {
       "file": "src/console/infrastructure/protocol-runner.mjs",
-      "lines": 14,
+      "lines": 79,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -703,14 +690,22 @@
       ]
     },
     {
+      "file": "src/environment-identity.mjs",
+      "lines": 257,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createAttemptIdentity"
+      ]
+    },
+    {
       "file": "src/fingerprint-profiles.mjs",
-      "lines": 185,
+      "lines": 122,
       "reachable": true,
       "dependencies": [],
       "exports": [
         "DEFAULT_FINGERPRINT_SETTINGS",
         "buildFingerprintProfileRows",
-        "computeFingerprintTrustScore",
         "normalizeFingerprintSettings",
         "selectFingerprintProfile",
         "validateFingerprintSettings"
@@ -768,9 +763,10 @@
     },
     {
       "file": "src/protocol-login.mjs",
-      "lines": 2483,
+      "lines": 2578,
       "reachable": false,
       "dependencies": [
+        "src/environment-identity.mjs",
         "src/tls-transport.mjs"
       ],
       "exports": []
@@ -917,9 +913,11 @@
     },
     {
       "file": "src/tls-transport.mjs",
-      "lines": 642,
+      "lines": 774,
       "reachable": true,
-      "dependencies": [],
+      "dependencies": [
+        "src/environment-identity.mjs"
+      ],
       "exports": [
         "DirectTlsProfileCatalog",
         "TlsFingerprintTransport",
@@ -952,7 +950,7 @@
     },
     {
       "file": "web/src/admin-console.jsx",
-      "lines": 652,
+      "lines": 646,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",

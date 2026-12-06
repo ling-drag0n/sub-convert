@@ -11,6 +11,7 @@ from sentinel_dynamic import (
     fetch_assets,
     run_call,
     start_runtime,
+    terminate_process_tree,
     validate_browser_identity,
 )
 
@@ -103,16 +104,17 @@ class SentinelClient:
         return headers
 
     def close(self) -> None:
-        if self.process.poll() is None:
-            try:
-                assert self.process.stdin is not None
-                self.process.stdin.write(json.dumps({"type": "shutdown"}) + "\n")
-                self.process.stdin.flush()
-                self.process.wait(timeout=2)
-            except Exception:
-                self.process.kill()
-                self.process.wait()
-        self.input_file.close()
+        try:
+            if self.process.poll() is None:
+                try:
+                    assert self.process.stdin is not None
+                    self.process.stdin.write(json.dumps({"type": "shutdown"}) + "\n")
+                    self.process.stdin.flush()
+                    self.process.wait(timeout=2)
+                except Exception:
+                    terminate_process_tree(self.process)
+        finally:
+            self.input_file.close()
 
     def __enter__(self) -> "SentinelClient":
         return self

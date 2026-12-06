@@ -1,7 +1,9 @@
 import importlib
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -182,6 +184,22 @@ class SentinelClientLifecycleTest(unittest.TestCase):
                 "userAgent": IDENTITY["userAgent"],
             })
 
+    def test_worker_rejects_missing_identity_or_user_agent(self):
+        worker = tls_transport.Worker()
+        worker.session = object()
+        with self.assertRaisesRegex(RuntimeError, "TLS_PROFILE_MISMATCH"):
+            worker.generate_sentinel_tokens({
+                "browserIdentity": {},
+                "userAgent": IDENTITY["userAgent"],
+                "deviceID": "attempt-device-1",
+            })
+        with self.assertRaisesRegex(RuntimeError, "TLS_PROFILE_MISMATCH"):
+            worker.generate_sentinel_tokens({
+                "browserIdentity": IDENTITY,
+                "userAgent": "",
+                "deviceID": "attempt-device-1",
+            })
+
     def test_configure_releases_runtime_and_session(self):
         original_requests = tls_transport.requests
         tls_transport.requests = FakeRequests
@@ -281,6 +299,41 @@ class SentinelClientContractTest(unittest.TestCase):
         finally:
             sentinel_client.fetch_assets = original_fetch_assets
             sentinel_client.start_runtime = original_start_runtime
+
+    def test_windows_tree_termination_rejects_taskkill_failure(self):
+        process = mock.Mock()
+        process.pid = 4321
+        process.poll.return_value = None
+        result = subprocess.CompletedProcess(["taskkill"], 1)
+
+        with mock.patch.object(sentinel_dynamic.os, "name", "nt"), mock.patch.object(
+            sentinel_dynamic.subprocess,
+            "run",
+            return_value=result,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "SENTINEL_RUNTIME_TERMINATE_FAILED",
+            ):
+                sentinel_dynamic.terminate_process_tree(process)
+
+        process.wait.assert_not_called()
+
+    def test_windows_tree_termination_waits_with_a_bound(self):
+        process = mock.Mock()
+        process.pid = 4322
+        process.poll.return_value = None
+        result = subprocess.CompletedProcess(["taskkill"], 0)
+
+        with mock.patch.object(sentinel_dynamic.os, "name", "nt"), mock.patch.object(
+            sentinel_dynamic.subprocess,
+            "run",
+            return_value=result,
+        ) as taskkill:
+            sentinel_dynamic.terminate_process_tree(process, timeout_seconds=3)
+
+        self.assertEqual(taskkill.call_args.kwargs["timeout"], 3)
+        process.wait.assert_called_once_with(timeout=3)
 
 
 if __name__ == "__main__":

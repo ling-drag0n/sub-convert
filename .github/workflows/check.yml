@@ -72,6 +72,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Check core storage and architecture
-        run: node test/tls-transport.mjs && node test/credential-store.mjs && node test/sms-providers.mjs && npm run check:architecture
+        run: node test/tls-transport.mjs && node test/protocol-runner.mjs && node test/credential-store.mjs && node test/sms-providers.mjs && npm run check:architecture
       - name: Verify SQLite application and browser
         run: npm run test:sqlite

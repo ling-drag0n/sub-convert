@@ -112,6 +112,7 @@ test("无候选或固定 Profile 不受支持时在创建任务前拒绝", async
         runnerStarts += 1;
         throw new Error("runner must not start");
       },
+      terminate() {},
     },
     access,
     fingerprints: {

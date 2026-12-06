@@ -102,7 +102,10 @@ export async function createConsoleApplication(options = {}) {
   const tasks = createJobService({
     jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access, fingerprints,
     networkCount: (scope) => admission?.count(scope) || 0,
-    runner: createProtocolRunner({ spawnImpl: options.spawnImpl }),
+    runner: createProtocolRunner({
+      spawnImpl: options.spawnImpl,
+      terminateImpl: options.terminateProtocolProcess,
+    }),
     onSuccess: (job) => sub2api.finishSuccess(job),
     onFailure: (job) => sub2api.finishFailure(job),
   });

@@ -394,6 +394,7 @@ export class TlsFingerprintTransport {
     }
     this.child = spawn(python.command, [...python.args, WORKER_SCRIPT], {
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     this.child.stdout.setEncoding("utf8");
@@ -449,16 +450,25 @@ export class TlsFingerprintTransport {
   }
 
   async close() {
-    if (this.closed) return;
+    if (this.closed && !this.child) return;
     if (!this.child) {
       this.closed = true;
       return;
     }
     const child = this.child;
-    await this.send({ operation: "close", timeoutMs: 2_000 }).catch(() => {});
+    if (!this.closed) {
+      await this.send({ operation: "close", timeoutMs: 2_000 }).catch(() => {});
+    }
     this.closed = true;
-    if (this.child === child) child.kill();
-    this.child = null;
+    if (this.child === child && !childExited(child)) {
+      try {
+        await terminateTlsWorker(child);
+      } catch (error) {
+        this.failPending(error);
+        throw error;
+      }
+    }
+    if (this.child === child) this.child = null;
     this.failPending(new Error("TLS transport closed"));
   }
 }
@@ -543,6 +553,81 @@ function findPythonCommand() {
     if (check.status === 0) return candidate;
   }
   return null;
+}
+
+function terminateTlsWorker(child) {
+  if (!Number.isInteger(child?.pid) || child.pid <= 0) {
+    throw new TypeError("TLS worker PID is required");
+  }
+  if (process.platform !== "win32") {
+    signalTlsWorkerGroup(child, "SIGTERM");
+    return waitForChildExit(child).catch((error) => {
+      if (error?.code !== "ERR_TLS_WORKER_STOP_TIMEOUT") throw error;
+      signalTlsWorkerGroup(child, "SIGKILL");
+      return waitForChildExit(child);
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const terminator = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      terminator.kill?.("SIGKILL");
+      reject(Object.assign(
+        new Error(`taskkill timed out while terminating TLS worker tree ${child.pid}`),
+        { code: "ERR_TLS_WORKER_TERMINATE_TIMEOUT" },
+      ));
+    }, 5_000);
+    const settle = (operation) => {
+      clearTimeout(timer);
+      operation();
+    };
+    terminator.once("error", (error) => settle(() => reject(error)));
+    terminator.once("close", (code, signal) => settle(() => {
+      if (code === 0 || childExited(child)) {
+        waitForChildExit(child).then(resolve, reject);
+        return;
+      }
+      reject(Object.assign(
+        new Error(`taskkill failed for TLS worker tree ${child.pid} (${signal || code})`),
+        { code: "ERR_TLS_WORKER_TERMINATE_FAILED" },
+      ));
+    }));
+  });
+}
+
+function signalTlsWorkerGroup(child, signal) {
+  try {
+    process.kill(-child.pid, signal);
+  } catch (error) {
+    if (error?.code !== "ESRCH") throw error;
+  }
+}
+
+function waitForChildExit(child, timeoutMs = 2_000) {
+  if (childExited(child)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      child.off("close", onClose);
+      reject(Object.assign(
+        new Error(`TLS worker did not exit after termination (${child.pid})`),
+        { code: "ERR_TLS_WORKER_STOP_TIMEOUT" },
+      ));
+    }, timeoutMs);
+    child.once("close", onClose);
+  });
+}
+
+function childExited(child) {
+  return (
+    (child?.exitCode !== null && child?.exitCode !== undefined)
+    || Boolean(child?.signalCode)
+  );
 }
 
 function encodeBody(body) {

@@ -75,10 +75,7 @@ class Worker:
         supported = self._supported_chrome_profiles()
         if requested_profile not in supported:
             raise TlsProfileUnsupportedError(requested_profile, supported)
-        self.close_sentinel()
-        if self.session is not None:
-            self.session.close()
-            self.session = None
+        self.close()
         self.proxy = proxy or None
         self.verify_tls = bool(verify_tls)
         session_options = {"impersonate": requested_profile}
@@ -187,13 +184,17 @@ class Worker:
         challenge_url = str(message.get("url") or "")
         parsed = urlparse(challenge_url)
         verification_url = f"{parsed.scheme}://{parsed.netloc}/"
+        identity = validate_browser_identity(
+            message.get("browserIdentity"),
+            str(message.get("userAgent") or ""),
+        )
         return CLOUDFLARE_SOLVER.solve_challenge(
             self.session,
             challenge_url=challenge_url,
             challenge_html=challenge_html,
             challenge_size=len(challenge_html.encode("utf-8")),
-            user_agent=str(message.get("userAgent") or "Mozilla/5.0"),
-            browser_identity=message.get("browserIdentity") or {},
+            user_agent=identity["userAgent"],
+            browser_identity=identity,
             verification_url=verification_url,
             node_command=str(message.get("nodeCommand") or "node"),
             timeout_seconds=max(10, int(message.get("solverTimeoutMs") or 70000) // 1000),
@@ -202,9 +203,8 @@ class Worker:
     def generate_sentinel_tokens(self, message):
         if self.session is None:
             raise RuntimeError("TLS session must be configured before generating Sentinel tokens")
-        identity = message.get("browserIdentity") or {}
-        user_agent = str(message.get("userAgent") or identity.get("userAgent") or "Mozilla/5.0")
-        identity = validate_browser_identity(identity, user_agent)
+        user_agent = str(message.get("userAgent") or "")
+        identity = validate_browser_identity(message.get("browserIdentity"), user_agent)
         page_url = str(message.get("pageUrl") or "https://auth.openai.com/create-account/password")
         device_id = str(message.get("deviceID") or "").strip()
         if not device_id:
@@ -257,48 +257,57 @@ class Worker:
         self.sentinel_client = None
         self.sentinel_client_key = None
 
+    def close(self):
+        self.close_sentinel()
+        if self.session is not None:
+            self.session.close()
+            self.session = None
+
 
 def main():
     worker = Worker()
-    for raw_line in sys.stdin:
-        try:
-            message = json.loads(raw_line)
-            request_id = message.get("id")
-            operation = message.get("operation", "request")
-            if operation == "configure":
-                worker.configure(
-                    message.get("proxy"),
-                    message.get("impersonate"),
-                    verify_tls=message.get("verifyTls", True),
-                )
-                result = {
-                    "configured": True,
-                    "profile": worker.impersonate,
-                    "identityProfile": worker.impersonate,
+    try:
+        for raw_line in sys.stdin:
+            try:
+                message = json.loads(raw_line)
+                request_id = message.get("id")
+                operation = message.get("operation", "request")
+                if operation == "configure":
+                    worker.configure(
+                        message.get("proxy"),
+                        message.get("impersonate"),
+                        verify_tls=message.get("verifyTls", True),
+                    )
+                    result = {
+                        "configured": True,
+                        "profile": worker.impersonate,
+                        "identityProfile": worker.impersonate,
+                    }
+                elif operation == "list_profiles":
+                    result = {"profiles": worker.list_profiles()}
+                elif operation == "solve_cloudflare":
+                    result = worker.solve_cloudflare(message)
+                elif operation == "generate_sentinel_tokens":
+                    result = worker.generate_sentinel_tokens(message)
+                elif operation == "close":
+                    worker.close()
+                    write_message({"id": request_id, "ok": True, "result": {"closed": True}})
+                    return
+                else:
+                    result = worker.request(message)
+                write_message({"id": request_id, "ok": True, "result": result})
+            except Exception as error:
+                payload = {
+                    "id": locals().get("request_id"),
+                    "ok": False,
+                    "error": f"{type(error).__name__}: {error}",
                 }
-            elif operation == "list_profiles":
-                result = {"profiles": worker.list_profiles()}
-            elif operation == "solve_cloudflare":
-                result = worker.solve_cloudflare(message)
-            elif operation == "generate_sentinel_tokens":
-                result = worker.generate_sentinel_tokens(message)
-            elif operation == "close":
-                worker.close_sentinel()
-                write_message({"id": request_id, "ok": True, "result": {"closed": True}})
-                return
-            else:
-                result = worker.request(message)
-            write_message({"id": request_id, "ok": True, "result": result})
-        except Exception as error:
-            payload = {
-                "id": locals().get("request_id"),
-                "ok": False,
-                "error": f"{type(error).__name__}: {error}",
-            }
-            code = getattr(error, "code", "")
-            if code:
-                payload["code"] = str(code)
-            write_message(payload)
+                code = getattr(error, "code", "")
+                if code:
+                    payload["code"] = str(code)
+                write_message(payload)
+    finally:
+        worker.close()
 
 
 if __name__ == "__main__":

@@ -57,6 +57,7 @@ export function createJobExecution({
   requireMethod(auxiliary, "restoreTotp");
   requireMethod(auxiliary, "restorePassword");
   requireMethod(runner, "start");
+  requireMethod(runner, "terminate");
   requireMethod(commands, "fallback");
   requireMethod(commands, "submitLocked");
   requireMethod(commands, "requestCancel");
@@ -292,6 +293,7 @@ export function createJobExecution({
           currentJob.email,
           () => commands.submitLocked(currentJob, body, options),
         ))),
+      onTerminate: (currentJob) => terminateObservedRun(currentJob),
     });
     child.stdout?.on("data", (chunk) => {
       if (job.runId === runId) observer.consume(job, chunk.toString("utf8"));
@@ -338,8 +340,8 @@ export function createJobExecution({
         }))
         .finally(async () => {
           // 进程退出不代表收尾已结束；保留运行身份，直到文件和元数据都处理完成。
-          runs.delete(runId);
           await removeRunOutput(run.outputPath).catch(() => {});
+          runs.delete(runId);
         }));
     });
   }
@@ -740,7 +742,34 @@ export function createJobExecution({
     }
   }
 
-  async function waitForRunExit(runList, timeoutMs) {
+  function terminateObservedRun(job) {
+    const runId = job.runId;
+    return track(stop(job).catch(async (error) => {
+      if (job.runId !== runId) return;
+      const message = `协议进程终止失败：${error.message}`;
+      appendJobLog(job, `[process] ${message}\n`);
+      job.lastError = job.lastError ? `${job.lastError}；${message}` : message;
+      touchJob(job, now());
+      await persistence.saveMetadata(job).catch(() => {});
+    }));
+  }
+
+  function terminateRuns(runList, signal) {
+    const errors = [];
+    for (const run of runList) {
+      try {
+        const result = runner.terminate(run.child, signal);
+        if (result && typeof result.then === "function") {
+          result.catch((error) => errors.push(error));
+        }
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    return errors;
+  }
+
+  async function waitForRunExit(runList, timeoutMs, terminationErrors = []) {
     if (!runList.length) return;
     const controller = new AbortController();
     const timeout = delay(timeoutMs, undefined, { signal: controller.signal })
@@ -754,9 +783,7 @@ export function createJobExecution({
       controller.abort();
     }
     const remaining = runList.filter((run) => !run.exited);
-    for (const run of remaining) {
-      try { run.child?.kill("SIGKILL"); } catch {}
-    }
+    const forceErrors = await terminateRuns(remaining, "SIGKILL");
     if (!remaining.length) return;
     const killController = new AbortController();
     const killTimeout = delay(250, undefined, { signal: killController.signal })
@@ -770,7 +797,10 @@ export function createJobExecution({
       killController.abort();
     }
     if (remaining.some((run) => !run.exited)) {
-      throw Object.assign(new Error("协议进程在终止后未确认退出"), { code: "ERR_PROTOCOL_STOP_TIMEOUT" });
+      throw Object.assign(new Error("协议进程在终止后未确认退出"), {
+        code: "ERR_PROTOCOL_STOP_TIMEOUT",
+        cause: forceErrors[0] || terminationErrors[0],
+      });
     }
   }
 
@@ -783,9 +813,9 @@ export function createJobExecution({
       for (const { job, child } of activeRuns) {
         mail.stop(job);
         sms.stop(job);
-        try { child?.kill("SIGTERM"); } catch {}
       }
-      try { await waitForRunExit(activeRuns, closeGraceMs); }
+      const terminationErrors = terminateRuns(activeRuns, "SIGTERM");
+      try { await waitForRunExit(activeRuns, closeGraceMs, terminationErrors); }
       finally { await waitPending(); }
     })();
     return closePromise;
@@ -794,10 +824,8 @@ export function createJobExecution({
   async function stop(job) {
     const activeRuns = [...runs.values()]
       .filter((run) => run.job === job && !run.exited);
-    for (const { child } of activeRuns) {
-      try { child?.kill("SIGTERM"); } catch {}
-    }
-    await waitForRunExit(activeRuns, closeGraceMs);
+    const terminationErrors = terminateRuns(activeRuns, "SIGTERM");
+    await waitForRunExit(activeRuns, closeGraceMs, terminationErrors);
   }
 
   function buildArguments(job, mode) {

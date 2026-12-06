@@ -79,6 +79,9 @@ for (const mode of ["password_add", "totp_setup"]) {
           child.kill = () => {};
           return child;
         },
+        terminate(target, signal) {
+          return target.kill(signal);
+        },
       };
       let finishScheduled;
       const scheduled = new Promise((resolve) => { finishScheduled = resolve; });

@@ -40,8 +40,11 @@ function phoneOtpError(message) {
 }
 
 export function createProtocolObserver({
-  persistence, mail, sms, auxiliary, onProxyRisk, onRefreshInvalid, onSubmit,
+  persistence, mail, sms, auxiliary, onProxyRisk, onRefreshInvalid, onSubmit, onTerminate,
 }) {
+  if (typeof onTerminate !== "function") {
+    throw new TypeError("protocol observer requires onTerminate");
+  }
   const stage = transitionStage;
 
   function fail(job, message) {
@@ -58,7 +61,7 @@ export function createProtocolObserver({
     Object.assign(job, { status, prompt, lastError: message, phoneError: null });
     if (security) job.securityCheckRequired = true;
     if (status === "reauth_required") job.restartRequired = true;
-    job.child?.kill("SIGTERM");
+    void onTerminate(job);
     touchJob(job);
     if (save) void persistence.saveMetadata(job).catch(() => {});
   }
@@ -132,7 +135,7 @@ export function createProtocolObserver({
       void auxiliary.loadTotp(job).catch((error) => {
         if (job.runId !== runId) return;
         job.totpSetupError = `无法读取 2FA 密钥：${error.message}`;
-        job.child?.kill("SIGTERM");
+        void onTerminate(job);
         touchJob(job);
       }).finally(() => { if (job.runId === runId) job.totpResultLoading = false; });
     }

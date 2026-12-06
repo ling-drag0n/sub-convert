@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import selectors
+import signal
 import subprocess
 import tempfile
 import time
@@ -290,6 +292,7 @@ def start_runtime(
     cookies: dict[str, str] | None = None,
     debug: bool = False,
     node_command: str = "node",
+    isolated_process_group: bool = False,
 ) -> tuple[subprocess.Popen[str], tempfile.NamedTemporaryFile[str]]:
     identity = validate_browser_identity(browser_identity, user_agent)
     screen = identity["screen"]
@@ -317,14 +320,21 @@ def start_runtime(
     input_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json")
     json.dump(runtime_input, input_file)
     input_file.flush()
-    process = subprocess.Popen(
-        [node_command, str(RUNTIME), input_file.name],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=None,
-        text=True,
-        bufsize=1,
-    )
+    process_options = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": None,
+        "text": True,
+        "bufsize": 1,
+    }
+    if os.name == "nt":
+        process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    # The TLS worker owns the Unix process group. Inheriting it lets the
+    # worker's group termination include this runtime without killing its
+    # Python parent when the runtime is closed independently.
+    elif isolated_process_group:
+        process_options["start_new_session"] = True
+    process = subprocess.Popen([node_command, str(RUNTIME), input_file.name], **process_options)
     return process, input_file
 
 
@@ -425,6 +435,89 @@ def safe_value_summary(value: str | None) -> dict[str, Any]:
     }
 
 
+def terminate_process_tree(
+    process: subprocess.Popen[str],
+    timeout_seconds: float = 5,
+) -> None:
+    """Terminate the runtime and any descendants created by the SDK."""
+
+    if process.poll() is not None:
+        return
+    pid = int(process.pid)
+    if os.name == "nt":
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"SENTINEL_RUNTIME_TERMINATE_TIMEOUT: taskkill timed out for PID {pid}"
+            ) from error
+        if result.returncode != 0 and process.poll() is None:
+            raise RuntimeError(
+                f"SENTINEL_RUNTIME_TERMINATE_FAILED: taskkill exited "
+                f"{result.returncode} for PID {pid}"
+            )
+    else:
+        try:
+            process_group_id = os.getpgid(pid)
+            if process_group_id == pid:
+                os.killpg(process_group_id, signal.SIGKILL)
+            else:
+                for descendant_pid in descendant_pids(pid):
+                    try:
+                        os.kill(descendant_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        continue
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"SENTINEL_RUNTIME_STOP_TIMEOUT: PID {pid} did not exit"
+        ) from error
+
+
+def descendant_pids(root_pid: int) -> list[int]:
+    """Return descendants deepest-first without crossing the process tree."""
+
+    result = subprocess.run(
+        ["ps", "-eo", "pid=,ppid="],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return []
+    children_by_parent: dict[int, list[int]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        try:
+            pid, parent_pid = (int(value) for value in fields)
+        except ValueError:
+            continue
+        children_by_parent.setdefault(parent_pid, []).append(pid)
+
+    descendants: list[int] = []
+
+    def visit(parent_pid: int) -> None:
+        for child_pid in children_by_parent.get(parent_pid, []):
+            visit(child_pid)
+            descendants.append(child_pid)
+
+    visit(root_pid)
+    return descendants
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run dynamic Sentinel SDK locally")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -465,6 +558,7 @@ def main() -> int:
             browser_identity=browser_identity,
             cookies=cookies,
             debug=args.debug,
+            isolated_process_group=True,
         )
         result = run_call(
             process,
@@ -495,17 +589,18 @@ def main() -> int:
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0 if output["ok"] else 1
     finally:
-        if process is not None and process.poll() is None:
-            try:
-                send(process, {"type": "shutdown"})
-                process.wait(timeout=2)
-            except Exception:
-                process.kill()
-                process.wait()
-        if input_file is not None:
-            input_file.close()
-        if client is not None:
-            client.close()
+        try:
+            if process is not None and process.poll() is None:
+                try:
+                    send(process, {"type": "shutdown"})
+                    process.wait(timeout=2)
+                except Exception:
+                    terminate_process_tree(process)
+        finally:
+            if input_file is not None:
+                input_file.close()
+            if client is not None:
+                client.close()
 
 
 if __name__ == "__main__":

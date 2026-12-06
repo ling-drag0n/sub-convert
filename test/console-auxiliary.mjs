@@ -164,6 +164,7 @@ test("JobService 组合根向辅助流程转发环境保留选项", async (t) =>
       start() {
         throw new Error("paused service must not start protocol runner");
       },
+      terminate() {},
     },
     access: {
       require() {},

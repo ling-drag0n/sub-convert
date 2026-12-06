@@ -172,6 +172,7 @@ async function createServiceFixture(t) {
       runner.calls += 1;
       throw new Error("runner must not start while service is paused");
     },
+    terminate() {},
   };
   const mail = {
     baseline: async () => {},

@@ -392,6 +392,24 @@ spec.loader.exec_module(module)
 
 active_session = object()
 captured = {}
+user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+browser_identity = {
+    "profile": "chrome146",
+    "browserMajorVersion": 146,
+    "userAgent": user_agent,
+    "secChUaPlatform": '"macOS"',
+    "platform": "MacIntel",
+    "locale": "zh-CN",
+    "languages": ["zh-CN", "zh", "en"],
+    "acceptLanguage": "zh-CN,zh;q=0.9,en;q=0.8",
+    "timezoneId": "Asia/Shanghai",
+    "screen": {"width": 1920, "height": 1080},
+    "devicePixelRatio": 1,
+    "hardwareConcurrency": 8,
+    "deviceMemory": 8,
+    "colorDepth": 24,
+    "pixelDepth": 24,
+}
 
 class FakeSolver:
     @staticmethod
@@ -406,7 +424,8 @@ worker.session = active_session
 result = worker.solve_cloudflare({
     "url": "https://chatgpt.com/api/test",
     "challengeBody": base64.b64encode(b"<script>window._cf_chl_opt={}</script>").decode("ascii"),
-    "userAgent": "Mozilla/5.0 Chrome/146.0.0.0 Safari/537.36",
+    "userAgent": user_agent,
+    "browserIdentity": browser_identity,
     "nodeCommand": "/usr/local/bin/node",
     "solverTimeoutMs": 70000,
 })
@@ -478,6 +497,24 @@ spec.loader.exec_module(module)
 
 active_session = object()
 captured = {}
+user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+browser_identity = {
+    "profile": "chrome145",
+    "browserMajorVersion": 145,
+    "userAgent": user_agent,
+    "secChUaPlatform": '"macOS"',
+    "platform": "MacIntel",
+    "locale": "zh-CN",
+    "languages": ["zh-CN", "zh", "en"],
+    "acceptLanguage": "zh-CN,zh;q=0.9,en;q=0.8",
+    "timezoneId": "Asia/Shanghai",
+    "screen": {"width": 1920, "height": 1080},
+    "devicePixelRatio": 1,
+    "hardwareConcurrency": 8,
+    "deviceMemory": 8,
+    "colorDepth": 24,
+    "pixelDepth": 24,
+}
 
 class FakeSentinelClient:
     instances = []
@@ -502,34 +539,16 @@ result = worker.generate_sentinel_tokens({
     "flow": "password_verify",
     "deviceID": "device",
     "pageUrl": "https://auth.openai.com/log-in/password",
-    "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
-    "browserIdentity": {
-        "profile": "chrome145",
-        "browserMajorVersion": 145,
-        "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
-        "secChUaPlatform": '"macOS"',
-        "platform": "MacIntel",
-        "locale": "zh-CN",
-        "languages": ["zh-CN", "zh"],
-        "timezoneId": "Asia/Shanghai",
-    },
+    "userAgent": user_agent,
+    "browserIdentity": browser_identity,
     "nodeCommand": "/usr/local/bin/node",
 })
 second = worker.generate_sentinel_tokens({
     "flow": "email_otp_validate",
     "deviceID": "device",
     "pageUrl": "https://auth.openai.com/email-verification",
-    "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
-    "browserIdentity": {
-        "profile": "chrome145",
-        "browserMajorVersion": 145,
-        "userAgent": "Mozilla/5.0 Chrome/145.0.0.0 Safari/537.36",
-        "secChUaPlatform": '"macOS"',
-        "platform": "MacIntel",
-        "locale": "zh-CN",
-        "languages": ["zh-CN", "zh"],
-        "timezoneId": "Asia/Shanghai",
-    },
+    "userAgent": user_agent,
+    "browserIdentity": browser_identity,
     "nodeCommand": "/usr/local/bin/node",
 })
 assert '"flow":"password_verify"' in result["token"]

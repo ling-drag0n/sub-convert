@@ -131,6 +131,9 @@ test("真实应用：并发限额、跨 Key 邮箱互斥、撤权取消与同邮
       };
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
   });
   t.after(() => f.close());
   const admin = f.client(); await admin.login();
@@ -200,6 +203,9 @@ test("真实应用：协议与网络共用 Key 并发，停用 Key 中止在途�
         return true;
       };
       return child;
+    },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
     },
     fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
       outbound += 1;

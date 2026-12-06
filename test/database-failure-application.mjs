@@ -27,6 +27,9 @@ test("真实应用失去实例锁后停止后台工作，静态页面仍可使�
       };
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
   });
   t.after(async () => {
     // 故障后元数据写入失败会作为关机错误返回，测试目录与 schema 仍必须清理。

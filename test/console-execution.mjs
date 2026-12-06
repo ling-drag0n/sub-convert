@@ -680,7 +680,7 @@ test("旧辅助 run 的收尾异常不能恢复新的辅助操作", async () => 
   job.queueRunId = "queue-2";
   job.operationId = "new-operation";
   job.status = "totp_starting";
-  await fixture.flush();
+  await waitForRunFinalization(execution, job);
 
   assert.equal(restoreCalls, 0);
   assert.equal(job.status, "totp_starting");
@@ -925,6 +925,9 @@ async function createFixture({
       this.started.push(next);
       return next;
     },
+    terminate(target, signal) {
+      return target.kill(signal);
+    },
   };
   const persistence = {
     async saveMetadata(job) {
@@ -1128,4 +1131,14 @@ async function flush() {
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
+async function waitForRunFinalization(execution, job, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (execution.hasRun(job)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`run finalization did not finish within ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
 }

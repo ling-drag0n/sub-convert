@@ -218,7 +218,15 @@ test("删除任务先等待协议进程退出，再删除任务目录", { timeou
   child.kill = (signal) => { reportStop(signal); return true; };
   t.after(() => child.emit("close", null, "SIGTERM"));
   const { create, options } = await fixture(t);
-  const app = await create({ spawnImpl() { reportSpawn(); return child; } });
+  const app = await create({
+    spawnImpl() {
+      reportSpawn();
+      return child;
+    },
+    terminateProtocolProcess(target, signal) {
+      return target.kill(signal);
+    },
+  });
   const address = await app.start();
   const base = `http://127.0.0.1:${address.port}`;
   const client = createSessionClient(() => base);

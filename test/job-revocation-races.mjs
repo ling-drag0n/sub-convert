@@ -43,6 +43,9 @@ async function runPublicationRace({ action, stage = "read" }) {
       run = { child, outputPath: args[args.indexOf("--sub2api-out") + 1] };
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
   });
   const readFile = fs.readFile;
   const query = pg.Pool.prototype.query;
@@ -161,6 +164,9 @@ for (const committed of [false, true]) test(`真实应用：元数据${committed
       run = { child, outputPath: args[args.indexOf("--sub2api-out") + 1] };
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
   });
   const originalQuery = pg.Pool.prototype.query;
   let metadataCommitObserved = false;
@@ -237,6 +243,9 @@ for (const committed of [false, true]) test(`真实应用：元数据${committed
       child.kill = () => true;
       run = { child, outputPath: args[args.indexOf("--sub2api-out") + 1] };
       return child;
+    },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
     },
   });
   const originalQuery = pg.Pool.prototype.query;
@@ -336,6 +345,9 @@ async function runCompletedPublicationRace(action) {
         outputPath: args[args.indexOf("--sub2api-out") + 1],
       });
       return child;
+    },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
     },
   });
   const originalRename = fs.rename;
@@ -444,6 +456,9 @@ for (const mode of ["totp_setup", "password_add"]) {
         runs.push({ child, args, env: options.env });
         return child;
       },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
     });
     const readFile = fs.readFile;
     const entered = deferred();

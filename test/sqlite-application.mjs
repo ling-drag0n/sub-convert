@@ -21,6 +21,9 @@ test("SQLite 真实 HTTP：管理员、设置、Key、任务取消和重启恢�
       children.set(args[args.indexOf("--email") + 1], child);
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
   });
   t.after(() => fixture.close());
 

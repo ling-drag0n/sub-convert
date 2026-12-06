@@ -37,6 +37,9 @@ test("真实 HTTP：七模块在 off/key/public 下按 admin/key/guest 准入", 
       child.commandArgs = args;
       return child;
     },
+    terminateProtocolProcess(child, signal) {
+      return child.kill(signal);
+    },
     fetchImpl: async (url) => {
       upstreamCalls.push(String(url));
       if (String(url).includes("/oauth/token")) {

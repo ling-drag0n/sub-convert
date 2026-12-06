@@ -206,7 +206,6 @@ export function createAuxiliaryJobs({
     job.pendingNewPassword = null;
     job.passwordAddResumesAuthorization = false;
     releaseEnvironment(job);
-    job.child?.kill("SIGTERM");
     job.child = null;
     touchJob(job, now());
     void removePrivateFile(job.passwordAddResultPath).catch(() => {});
@@ -294,7 +293,6 @@ export function createAuxiliaryJobs({
     job.totpSetupResumesAuthorization = false;
     job.lastError = resumeAuthorization ? "点击继续流程可恢复 Codex 授权" : null;
     job.runMode = null;
-    job.child?.kill("SIGTERM");
     job.child = null;
     releaseEnvironment(job);
     void removePrivateFile(job.totpResultPath).catch(() => {});
