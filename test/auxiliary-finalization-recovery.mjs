@@ -116,6 +116,7 @@ for (const mode of ["password_add", "totp_setup"]) {
           cancel: async () => {},
         },
         selectFingerprintProfile: async () => "chrome146",
+        getProxyPool: () => "http://proxy.fixture:8080",
         onSuccess: async () => { successCalls += 1; },
         onFailure: async () => {},
       });

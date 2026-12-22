@@ -3,6 +3,36 @@ import {
   markAuthorizationRequirement, sanitizeJob,
 } from "../domain/job-policy.mjs";
 import { touchJob, transitionStage } from "../domain/job-state.mjs";
+import { verificationFailures } from "../../upstream-verification.mjs";
+
+// readline 提示没有换行；已完整的固定标记也可立即消费，避免等待用户输入后才更新界面。
+const RECORD_BOUNDARY = new RegExp([
+  "Email OTP (r=resend, q=quit):",
+  "Password (q=quit):",
+  "2FA setup OTP (6 digits, q=quit):",
+  "2FA OTP (6 digits, q=quit):",
+  "Phone number, E.164 format (p=quit):",
+  "Phone OTP (r=resend, p=change phone, q=quit):",
+  "[3/5] Password login page reached.",
+  "[login] Password-first: submitting configured password on the current authentication session.",
+  "[3/5] Email OTP page reached.",
+  "[checkpoint] Saved verified email login state.",
+  "[checkpoint] Updated verified login state after adding the password.",
+  "[checkpoint] Updated verified login state after setting 2FA.",
+  "[2fa-setup-ready]",
+  "[2fa-already-enabled]",
+  "[ok] 2FA setup activated",
+  "[auth-expired]",
+  "[email-otp-rejected]",
+  "[mfa] TOTP 2FA challenge reached.",
+  "[mfa] Generated a 6-digit code from the configured 2FA key.",
+  "[ok] Phone OTP validated",
+  "[5/5] Select workspace",
+  "[6/6] Convert OAuth callback",
+  "[4/5] Existing workspace/session selected",
+  "[ok] Saved sub2api import:",
+  "[ok] Account password added and saved securely",
+].map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("\\r?\\n").join("|"), "g");
 
 function responseMessage(value) {
   const text = String(value || "").trim();
@@ -46,6 +76,22 @@ export function createProtocolObserver({
     throw new TypeError("protocol observer requires onTerminate");
   }
   const stage = transitionStage;
+  const parsers = new WeakMap();
+
+  function parserFor(job) {
+    let parser = parsers.get(job);
+    // 提交输入或重启时现有命令会清空 parserTail，同时丢弃此前未完成的记录。
+    if (!parser || job.parserTail !== parser.snapshot) {
+      parser = { tails: new Map(), snapshot: "", emailRejected: false, phoneOtpRejected: false };
+      parsers.set(job, parser);
+    }
+    return parser;
+  }
+
+  function saveTails(job, parser) {
+    parser.snapshot = [...parser.tails.values()].join("\n").slice(-2_000);
+    job.parserTail = parser.snapshot;
+  }
 
   function fail(job, message) {
     if (!failJobState(job, message)) return;
@@ -81,32 +127,67 @@ export function createProtocolObserver({
       message: environmentFailure
         ? "SENTINEL_ENVIRONMENT_FAILED: 动态 Sentinel security token 构造失败，当前浏览器指纹环境已失效"
         : profile
-        ? "邮箱验证码已经通过，但账号资料创建仍被 Sentinel 安全校验拒绝；可以点击重新授权再次生成动态校验令牌"
-        : "邮箱登录已经成功，但服务端拒绝了本次纯协议短信请求；可以手动重试，若仍被拒绝则需要稍后再试",
+        ? "账号身份验证已经通过，但账号资料创建仍被 Sentinel 安全校验拒绝；可以点击重新授权再次生成动态校验令牌"
+        : "账号登录已经成功，但服务端拒绝了本次纯协议短信请求；可以手动重试，若仍被拒绝则需要稍后再试",
       security: true, save: profile,
     });
   }
 
-  function consume(job, rawText) {
-    const attemptScan = `${job.proxyAttemptParserTail || ""}${rawText}`;
-    job.proxyAttemptParserTail = attemptScan.slice(-160);
-    let notices = "";
-    for (const match of attemptScan.matchAll(/\[proxy-session-attempt\]\s+([a-f0-9-]{36})/gi)) {
-      const id = match[1].toLowerCase();
-      if (job.proxySessionAttemptIds.has(id)) continue;
-      job.proxySessionAttemptIds.add(id);
-      job.proxyRiskRetryCount = Math.min(10, (job.proxyRiskRetryCount || 0) + 1);
-      job.proxyConnectionFailureCount = 0;
-      notices += `[proxy] 正在检测第 ${job.proxyRiskRetryCount}/10 个新代理会话。\n`;
-      void persistence.saveMetadata(job).catch(() => {});
-    }
-    const text = `${notices}${sanitizeJob(job, rawText)}`
-      .replace(/^\[proxy-session-attempt\][^\r\n]*(?:\r?\n)?/gim, "");
+  function consume(job, rawText, source = "stdout") {
+    const text = sanitizeJob(job, rawText);
     job.logs = `${job.logs}${text}`.slice(-80_000);
-    const scan = `${job.parserTail}${text}`;
-    job.parserTail = scan.slice(-2_000);
+    const parser = parserFor(job);
+    const stream = source === "stderr" ? "stderr" : "stdout";
+    const scan = `${parser.tails.get(stream) || ""}${text}`;
+    const records = [];
+    let offset = 0;
+    for (const match of scan.matchAll(RECORD_BOUNDARY)) {
+      const end = match.index + match[0].length;
+      records.push(scan.slice(offset, end));
+      offset = end;
+    }
+    parser.tails.delete(stream);
+    if (offset < scan.length) parser.tails.set(stream, scan.slice(offset).slice(-2_000));
+    saveTails(job, parser);
+    // 只处理新记录，历史 MFA/手机号提示不再覆盖后到的邮箱输入状态。
+    for (const record of records) {
+      if (isTerminalStatus(job.status)) break;
+      const content = record.trimStart();
+      if (content && consumeRecord(job, content, parser) === false) break;
+    }
+    touchJob(job);
+  }
 
-    if (scan.includes("[3/5] Password login page reached.")) {
+  function flush(job) {
+    const parser = parserFor(job);
+    const pending = [...parser.tails.values()];
+    parser.tails.clear();
+    saveTails(job, parser);
+    for (const record of pending) {
+      if (isTerminalStatus(job.status)) break;
+      const content = record.trimStart();
+      if (content && consumeRecord(job, content, parser) === false) break;
+    }
+    touchJob(job);
+  }
+
+  function consumeRecord(job, scan, parser) {
+    const stopped = /^\[verification-stopped:([a-z_]+)\]/m.exec(scan)?.[1];
+    if (stopped && Object.hasOwn(verificationFailures, stopped)) {
+      // 验证中止是本轮的最终结果，不作为网络故障重新排队。
+      const failure = verificationFailures[stopped];
+      if (job.runMode === "totp_setup" || job.runMode === "password_add") {
+        job[job.runMode === "totp_setup" ? "totpSetupError" : "passwordAddError"] = failure.message;
+        touchJob(job);
+      } else if (!isTerminalStatus(job.status)) {
+        job.verificationFailure = stopped;
+        interrupt(job, { ...failure, save: true });
+      }
+      return false;
+    }
+
+    if (scan.includes("[3/5] Password login page reached.")
+      || scan.includes("[login] Password-first: submitting configured password on the current authentication session.")) {
       markAuthorizationRequirement(job, "password");
       if (job.password) markAuthorizationAutomatic(job, "password");
     }
@@ -121,11 +202,11 @@ export function createProtocolObserver({
     }
     if (scan.includes("[proxy-risk-retry]")) {
       void onProxyRisk(job, { connectionFailure: scan.includes("PROXY_CONNECTION_RETRY") });
-      return;
+      return false;
     }
     if (job.runMode === "refresh" && scan.includes("REFRESH_TOKEN_INVALID")) {
       void onRefreshInvalid(job);
-      return;
+      return false;
     }
     if (job.runMode === "totp_setup" && scan.includes("[2fa-setup-ready]")
       && !job.totpResultLoading && !job.totpSetupSecret) {
@@ -147,20 +228,20 @@ export function createProtocolObserver({
     if (scan.includes("[profile-security-check-required]")
       && /Could not generate the Sentinel security token/i.test(scan)) {
       securityCheck(job, true, true);
-      return;
+      return false;
     }
     if (scan.includes("[security-check-required]")
       || scan.includes("[profile-security-check-required]")) {
       void onProxyRisk(job, { connectionFailure: false });
-      return;
+      return false;
     }
     if (scan.includes("ACCOUNT_PROFILE_REQUIRED")) {
       interrupt(job, {
         prompt: "账号注册资料未完成",
-        message: "邮箱验证已经成功，但该邮箱还没有完成账号资料填写。请先在官方页面完成姓名和出生日期后再重新授权。",
+        message: "账号身份验证已经成功，但该邮箱还没有完成账号资料填写。请先在官方页面完成姓名和出生日期后再重新授权。",
         save: true,
       });
-      return;
+      return false;
     }
     const errors = [...scan.matchAll(/^\[error\]\s*([^\r\n]+)/gim)];
     if (/Your sign-in session is no longer valid|["']code["']\s*:\s*["'](?:invalid_state|invalid_auth_step)["']|Invalid authorization step/i.test(errors.at(-1)?.[1] || "")) {
@@ -172,19 +253,25 @@ export function createProtocolObserver({
         interrupt(job, { status: "reauth_required", prompt: "登录状态已失效，需要重新授权",
           message: "当前登录状态已经失效，继续更换手机号也无法发送验证码" });
       }
-      return;
+      return false;
     }
     if (scan.includes("[auth-expired]")) {
+      parser.emailRejected = false;
+      parser.phoneOtpRejected = false;
       sms.release(job, "idle");
       job.currentPhone = null;
       job.phoneError = null;
-      stage(job, "starting", "新登录状态被服务端拒绝，正在自动重新获取邮箱验证码");
+      stage(job, "starting", "新登录状态被服务端拒绝，正在按已有账号资料重新登录");
     }
+    if (scan.includes("[email-otp-rejected]")) parser.emailRejected = true;
     if (scan.includes("Email OTP (r=resend, q=quit):")) {
+      parser.phoneOtpRejected = false;
       markAuthorizationRequirement(job, "emailOtp");
-      stage(job, "email_otp", scan.includes("[email-otp-rejected]")
+      job.emailOtpRejected = parser.emailRejected;
+      stage(job, "email_otp", parser.emailRejected
         ? "邮箱验证码错误，请重新输入或重新发送"
         : job.mailApiUrl ? "正在等待收码接口返回新验证码，也可以手动输入" : "请输入邮箱验证码");
+      parser.emailRejected = false;
       if (job.mailApiUrl) void mail.poll(job);
     }
     if (scan.includes("Password (q=quit):")) {
@@ -206,11 +293,17 @@ export function createProtocolObserver({
     const phonePrompt = scan.lastIndexOf("Phone number, E.164 format");
     const otpPrompt = scan.lastIndexOf("Phone OTP (r=resend, p=change phone, q=quit):");
     if (phonePrompt > otpPrompt) {
+      parser.phoneOtpRejected = false;
       mail.stop(job);
-      stage(job, "phone", "请输入需要绑定的手机号");
+      stage(job, "phone", job.phoneError
+        ? job.currentPhone ? `手机号 ${job.currentPhone} 无法接收验证码，请更换手机号` : "手机号验证未通过，请更换手机号"
+        : "请输入需要绑定的手机号");
     } else if (otpPrompt > phonePrompt) {
-      if (job.smsStatus !== "error") job.phoneError = null;
-      stage(job, "phone_otp", job.currentPhone ? `短信验证码已发送至 ${job.currentPhone}` : "请输入手机短信验证码");
+      if (!parser.phoneOtpRejected && job.smsStatus !== "error") job.phoneError = null;
+      stage(job, "phone_otp", parser.phoneOtpRejected
+        ? job.currentPhone ? `请重新输入发送至 ${job.currentPhone} 的验证码` : "请重新输入手机验证码"
+        : job.currentPhone ? `短信验证码已发送至 ${job.currentPhone}` : "请输入手机短信验证码");
+      parser.phoneOtpRejected = false;
       if (job.smsOrderId && job.smsNumber === job.currentPhone) void sms.poll(job);
     }
     const sendFailures = [...scan.matchAll(/\[warn\] Could not send SMS to (\+\d+):\s*([^\r\n]+)/g)];
@@ -223,6 +316,7 @@ export function createProtocolObserver({
     }
     const validation = [...scan.matchAll(/\[warn\] Phone OTP validation failed:\s*([^\r\n]+)/g)].at(-1)?.[1];
     if (validation) {
+      parser.phoneOtpRejected = true;
       job.phoneError = phoneOtpError(validation);
       sms.stop(job);
       if (job.smsStatus === "submitted") {
@@ -236,7 +330,7 @@ export function createProtocolObserver({
         void onSubmit(job, { action: "change_phone", value: "" }, { preservePhoneError: true })
           .catch((error) => fail(job, `无法自动返回换号步骤：${error.message}`));
         touchJob(job);
-        return;
+        return false;
       }
     }
     if (scan.includes("[ok] Phone OTP validated")) sms.complete(job);
@@ -250,8 +344,7 @@ export function createProtocolObserver({
       else if (job.runMode === "password_add") job.passwordAddError = message;
       else fail(job, message);
     }
-    touchJob(job);
   }
 
-  return { consume, fail };
+  return { consume, flush, fail };
 }

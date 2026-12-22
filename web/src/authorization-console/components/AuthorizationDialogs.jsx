@@ -3,6 +3,7 @@ import { BatchDialog, FilterDialog } from "./BatchDialogs.jsx";
 import { MailRequestDialog } from "./MailRequestDialog.jsx";
 import { SmsProviderDialog } from "./SmsProviderDialog.jsx";
 import { Sub2ApiDialog } from "./Sub2ApiDialog.jsx";
+import { formatMonitorResult } from "../model/formatting.mjs";
 
 export function AuthorizationDialogs({
   settings,
@@ -26,11 +27,18 @@ export function AuthorizationDialogs({
         <SmsProviderDialog
           definitions={settings.smsDefinitions}
           provider={settings.draftSmsProvider}
+          source={settings.smsSource}
+          isAdmin={settings.isAdmin}
+          defaultConfigured={settings.smsDefaultConfigured}
+          personalConfigured={settings.smsPersonalConfigured}
           options={settings.smsOptions}
           loading={settings.smsLoading}
           error={settings.smsError}
           onChangeProvider={settings.updateSmsProvider}
           onChangeField={settings.updateSmsField}
+          onSelectPriceOption={settings.selectSmsPriceOption}
+          onSourceChange={settings.setSmsSource}
+          onClearPersonal={settings.clearSmsPersonal}
           onLoadOptions={settings.loadSmsOptions}
           onClose={() => settings.setSmsOpen(false)}
           onSave={settings.saveSms}
@@ -39,9 +47,15 @@ export function AuthorizationDialogs({
       {settings.mailOpen && (
         <MailRequestDialog
           settings={settings.mailDraft}
+          source={settings.mailSource}
+          isAdmin={settings.isAdmin}
+          defaultConfigured={settings.mailDefaultConfigured}
+          personalConfigured={settings.mailPersonalConfigured}
           error={settings.mailError}
           saving={settings.mailSaving}
           onChange={(values) => settings.setMailDraft((current) => ({ ...current, ...values }))}
+          onSourceChange={settings.setMailSource}
+          onClearPersonal={settings.clearMailPersonal}
           onClose={() => settings.setMailOpen(false)}
           onSave={settings.saveMail}
         />
@@ -49,15 +63,22 @@ export function AuthorizationDialogs({
       {settings.sub2apiOpen && (
         <Sub2ApiDialog
           settings={settings.sub2apiDraft}
+          source={settings.sub2apiSource}
+          defaultConfigured={settings.sub2apiDefaultConfigured}
+          personalConfigured={settings.sub2apiPersonalConfigured}
+          isAdmin={settings.isAdmin}
           groups={settings.sub2apiGroups}
           proxies={settings.sub2apiProxies}
           monitorStatus={settings.monitorStatus}
+          monitorError={settings.monitorError}
           features={settings.features}
           loading={settings.sub2apiLoading}
           saving={settings.sub2apiSaving}
           checking={settings.monitorChecking}
           error={settings.sub2apiError}
           onChange={settings.updateSub2Api}
+          onSourceChange={settings.setSub2apiSource}
+          onClearPersonal={settings.clearSub2ApiPersonal}
           onToggleGroup={settings.toggleSub2ApiGroup}
           onSelectAll={settings.selectAllSub2ApiGroups}
           onClearGroups={settings.clearSub2ApiGroups}
@@ -90,17 +111,4 @@ export function AuthorizationDialogs({
       )}
     </>
   );
-}
-
-function formatMonitorResult(result) {
-  if (!result || typeof result !== "object") return "号池巡检已完成";
-  const parts = [`检查 ${Number(result.checked || 0)} 条异常记录`];
-  if (result.started) parts.push(`已启动自动修复 ${result.started} 条`);
-  if (result.updated) parts.push(`已更新 ${result.updated} 条`);
-  if (result.blocked) parts.push(`永久跳过 ${result.blocked} 条`);
-  if (result.ineligible) parts.push(`需人工 ${result.ineligible} 条`);
-  if (result.missingTask) parts.push(`本地无任务 ${result.missingTask} 条`);
-  if (result.busy) parts.push(`正在运行 ${result.busy} 条`);
-  if (result.cooldown) parts.push(`冷却中 ${result.cooldown} 条`);
-  return parts.join("，");
 }

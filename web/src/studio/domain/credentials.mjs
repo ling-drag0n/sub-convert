@@ -61,6 +61,10 @@ function isCredentialFile(file) {
 function isRecordObject(value) {
   return !!value && typeof value == "object" && !Array.isArray(value);
 }
+function isWebSessionBundle(value) {
+  return value?.type === "chatgpt-web-session" || value?.authorization_mode === "web"
+    || value?.authorizationMode === "web";
+}
 function firstNonEmptyString(...e) {
   for (const t of e) if (typeof t == "string" && t.trim() !== "") return t.trim();
 }
@@ -241,7 +245,7 @@ function parseSessionInput(input, sourceName = "pasted-json") {
     o.add(a);
     const proxies = Array.isArray(a.proxies) ? a.proxies.filter(isRecordObject) : inheritedProxies;
     const c = extractCredentialFields(a);
-    if (c.accessToken || c.apiKey || c.sessionKey) {
+    if (isWebSessionBundle(a) || c.accessToken || c.apiKey || c.sessionKey) {
       n.push({
         value: a,
         sourceName: sourceName,
@@ -355,6 +359,7 @@ function parseCredentialDocuments(input) {
 }
 function normalizeCredentialRecord(input, source = {}) {
   if (!isRecordObject(input)) throw new Error("账号记录不是 JSON 对象");
+  if (isWebSessionBundle(input)) throw new Error("Web Session 请使用原始结果下载，格式转换仅处理 OAuth 凭据");
   const n = extractCredentialFields(input),
     {
       accessToken: o,

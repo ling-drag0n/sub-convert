@@ -29,7 +29,8 @@ test("Unix runner 启动独立进程组", () => {
   assert.equal(calls[0].command, "node");
   assert.deepEqual(calls[0].args, ["fixture.mjs", "--one"]);
   assert.deepEqual(calls[0].options.cwd, "fixture-root");
-  assert.deepEqual(calls[0].options.env, { FIXTURE: "1" });
+  assert.equal(calls[0].options.env.FIXTURE, "1");
+  assert.equal(calls[0].options.env.SUB_CONVERT_PROTOCOL_MANAGED, "1");
   assert.deepEqual(calls[0].options.stdio, ["ignore", "pipe", "pipe"]);
   assert.equal(calls[0].options.detached, true);
 });
@@ -39,6 +40,7 @@ test("Unix runner 终止时结束整个进程组", () => {
   const runner = createProtocolRunner({
     platform: "linux",
     spawnImpl: () => ({ pid: 4321 }),
+    readdirSync: () => [],
     killImpl(pid, signal) {
       killCalls.push({ pid, signal });
     },
@@ -48,6 +50,28 @@ test("Unix runner 终止时结束整个进程组", () => {
 
   assert.deepEqual(killCalls, [
     { pid: -4321, signal: "SIGTERM" },
+  ]);
+});
+
+test("协议子进程意外退出后回收仍在同一进程组中的子树", async () => {
+  const killCalls = [];
+  const child = new EventEmitter();
+  child.pid = 4322;
+  const runner = createProtocolRunner({
+    platform: "linux",
+    spawnImpl: () => child,
+    readdirSync: () => [],
+    killImpl(pid, signal) {
+      killCalls.push({ pid, signal });
+    },
+  });
+
+  runner.start("fixture.mjs");
+  child.emit("exit", null, "SIGABRT");
+  await runner.waitForCleanup(child);
+
+  assert.deepEqual(killCalls, [
+    { pid: -4322, signal: "SIGTERM" },
   ]);
 });
 
@@ -89,6 +113,47 @@ test("Windows runner 传播 taskkill 失败", async () => {
   );
 });
 
+test("Windows runner 等待异步 taskkill 完成", async () => {
+  let closed = false;
+  const runner = createProtocolRunner({
+    platform: "win32",
+    spawnImpl: () => ({ pid: 8767 }),
+    terminateSpawnImpl() {
+      const child = new EventEmitter();
+      setTimeout(() => {
+        closed = true;
+        child.emit("close", 0, null);
+      }, 20);
+      return child;
+    },
+  });
+
+  await runner.terminate({ pid: 8767 }, "SIGTERM");
+  assert.equal(closed, true);
+});
+
+test("Windows runner 记录 root 已退出但后代未验证的诊断", async () => {
+  const child = new EventEmitter();
+  child.pid = 8768;
+  const runner = createProtocolRunner({
+    platform: "win32",
+    spawnImpl: () => child,
+    terminateSpawnImpl() {
+      throw new Error("taskkill should not start after root exit");
+    },
+  });
+
+  runner.start("fixture.mjs");
+  child.signalCode = "SIGABRT";
+  child.emit("exit", null, "SIGABRT");
+
+  const result = await runner.waitForCleanup(child);
+  assert.equal(result.status, "root-exited");
+  assert.equal(result.rootSignal, "SIGABRT");
+  assert.equal(result.descendantsVerified, false);
+  assert.equal(result.cleanupVerified, false);
+});
+
 test("runner 使用显式注入的终止实现", () => {
   const calls = [];
   const child = {};
@@ -103,6 +168,43 @@ test("runner 使用显式注入的终止实现", () => {
   assert.deepEqual(calls, [{ target: child, signal: "SIGTERM" }]);
 });
 
+test("主动 terminate 复用同一个清理 Promise", async () => {
+  const child = new EventEmitter();
+  child.pid = 8770;
+  const runner = createProtocolRunner({
+    platform: "linux",
+    spawnImpl: () => child,
+    readdirSync: () => [],
+    killImpl() {},
+  });
+
+  runner.start("fixture.mjs");
+  const first = runner.terminate(child, "SIGTERM");
+  const second = runner.terminate(child, "SIGTERM");
+
+  assert.strictEqual(first, second);
+  await first;
+});
+
+test("注入终止实现同步触发 exit 时仍使用同一个清理链，不回落默认 taskkill", async () => {
+  const child = new EventEmitter();
+  let terminations = 0;
+  const runner = createProtocolRunner({
+    spawnImpl: () => child,
+    terminateSpawnImpl() { throw new Error("unexpected taskkill"); },
+    terminateImpl(target) {
+      terminations += 1;
+      target.emit("exit", null, "SIGTERM");
+      target.emit("close", null, "SIGTERM");
+    },
+  });
+  runner.start("fixture.mjs");
+  const cleanup = runner.terminate(child);
+  await cleanup;
+  assert.equal(runner.waitForCleanup(child), cleanup);
+  assert.equal(terminations, 1);
+});
+
 test("实际嵌套 Node 进程在 runner 终止后一起退出", { timeout: 15_000 }, async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-protocol-runner-"));
   const parentScript = path.join(root, "parent.mjs");
@@ -114,7 +216,8 @@ test("实际嵌套 Node 进程在 runner 终止后一起退出", { timeout: 15_0
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       stdio: "ignore",
     });
-    await fs.writeFile(pidFile, String(child.pid), "utf8");
+    await fs.writeFile(pidFile + ".tmp", String(child.pid), "utf8");
+    await fs.rename(pidFile + ".tmp", pidFile);
     setInterval(() => {}, 1000);
   `, "utf8");
 

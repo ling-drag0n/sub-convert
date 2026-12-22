@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { assertReadableText } from "./helpers/ui-contrast.mjs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -11,6 +12,7 @@ import {
   createDatabaseFixture,
   installSessionCookie,
   seedAdminAccount,
+  seedAuthorizationProxy,
   seedPublicAccess,
   writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
@@ -22,6 +24,7 @@ const consolePort = await freePort();
 const baseUrl = `http://127.0.0.1:${consolePort}`;
 const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
 await seedPublicAccess(databaseFixture.pool);
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 await seedAdminAccount(databaseFixture.pool);
 await databaseFixture.releaseSetup();
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
@@ -362,7 +365,8 @@ try {
   await delay(1_350);
   assert.equal(logRequestCount, 1, "首个日志请求未完成时不得并发轮询");
   logGate.resolve();
-  await expect(page.locator(".log-panel pre")).toHaveText("fixture-log-1", { timeout: 1_000 });
+  await expect(page.locator(".job-logs__viewport pre")).toHaveText("fixture-log-1", { timeout: 1_000 });
+  await assertReadableText(page, [".job-logs__viewport pre", ".job-logs__title"]);
   await inputRow.getByRole("button", { name: "收起日志" }).click();
   const rowDownloadGate = deferred();
   let rowDownloadSeen = false;
@@ -532,32 +536,114 @@ try {
   const uploadPayloads = [];
   await page.route("**/api/sub2api/upload", async (route) => {
     const payload = route.request().postDataJSON();
-    assert.deepEqual(Object.keys(payload).sort(), ["ids"], "Sub2API 上传只允许提交任务 ID");
+    assert.deepEqual(Object.keys(payload).sort(), ["ids", "integrations"], "Sub2API 上传只提交任务 ID 和 Sub2API 配置");
+    assert.deepEqual(Object.keys(payload.integrations || {}), ["sub2api"], "Sub2API 上传不得携带其他集成配置");
     uploadPayloads.push(payload);
     if (uploadPayloads.length === 1) {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ uploaded: 199, result: { account_created: 199, account_failed: 1 } }),
+        body: JSON.stringify({
+          selected: payload.ids.length,
+          uploaded: 199,
+          skipped: 0,
+          groupIds: [7],
+          result: {
+            total: payload.ids.length,
+            created: 150,
+            updated: 49,
+            skipped: 0,
+            failed: 1,
+            items: payload.ids.map((jobId, index) => index === 199
+              ? { jobId, index: index + 1, action: "failed" }
+              : { jobId, index: index + 1, action: index < 150 ? "created" : "updated", account_id: 10_000 + index }).reverse(),
+            errors: [{ index: 200, message: "fixture 账号凭据无效" }],
+          },
+        }),
+      });
+      return;
+    }
+    if (uploadPayloads.length === 3) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          selected: payload.ids.length,
+          uploaded: 0,
+          skipped: 0,
+          groupIds: [7],
+          result: {
+            total: 1,
+            created: 0,
+            updated: 0,
+            skipped: 1,
+            failed: 0,
+            items: [{ jobId: payload.ids[0], index: 1, action: "skipped", message: "账号已存在，按幂等规则跳过" }],
+            warnings: [{ index: 1, message: "账号已存在，按幂等规则跳过" }],
+          },
+        }),
+      });
+      return;
+    }
+    if (uploadPayloads.length === 5 || uploadPayloads.length === 6) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          selected: 1,
+          uploaded: 0,
+          skipped: 0,
+          groupIds: [7],
+          result: uploadPayloads.length === 5 ? {
+            total: 1, created: 0, updated: 0, skipped: 0, failed: 1,
+            items: [{ jobId: payload.ids[0], index: 1, action: "failed", message: "fixture 全部导入失败" }],
+          } : { total: 1, created: null, updated: 0, skipped: 0, failed: 0, items: [] },
+        }),
       });
       return;
     }
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ uploaded: payload.ids.length, result: { account_created: payload.ids.length, account_failed: 0 } }),
+      body: JSON.stringify({
+        selected: payload.ids.length,
+        uploaded: payload.ids.length,
+        skipped: 0,
+        groupIds: [7],
+        result: {
+          total: payload.ids.length,
+          created: payload.ids.length,
+          updated: 0,
+          skipped: 0,
+          failed: 0,
+          items: payload.ids.map((jobId, index) => ({ jobId, index: index + 1, action: "created", account_id: 20_000 + index })),
+          warnings: uploadPayloads.length === 7 ? [
+            { index: 1, message: "fixture 上游提醒" },
+            { index: 1, source: "binding", message: "远端已导入，本地巡检绑定保存未确认" },
+          ] : [],
+        },
+      }),
     });
   });
   await selectionToolbar.getByRole("button", { name: "上传 Sub2API" }).click();
   await waitForCondition(() => uploadPayloads.length === 2, "Sub2API 部分失败后的后续分片未发出");
-  await expect(selectionToolbar).toContainText("跨页已选 200 条");
+  await expect(selectionToolbar).toContainText("跨页已选 1 条");
   assert.deepEqual(uploadPayloads.map(({ ids }) => ids.length), [200, 101]);
+  const uploadNotice = advancedDialog.getByRole("status").filter({ hasText: "已上传 300 条" });
+  await expect(uploadNotice).toHaveClass(/app-feedback--warning/);
+  await expect(uploadNotice).toContainText("新建 251，更新 49");
+  await expect(uploadNotice).toContainText("失败 1 条：fixture 账号凭据无效");
 
   const unrelatedUploadRow = page.locator("tr.job-row").filter({ hasText: "fixture-501@example.test" });
+  await unrelatedUploadRow.getByRole("checkbox").check();
+  await expect(selectionToolbar).toContainText("跨页已选 2 条");
   await unrelatedUploadRow.getByRole("button", { name: "上传", exact: true }).click();
   await waitForCondition(() => uploadPayloads.length === 3, "单行上传未发出");
   assert.deepEqual(uploadPayloads[2].ids, [sparseActionJobId]);
-  await expect(selectionToolbar).toContainText("跨页已选 200 条");
+  await expect(selectionToolbar).toContainText("跨页已选 2 条");
+  await expect(advancedDialog.getByRole("status").filter({ hasText: "上游跳过 1 条" })).toContainText("账号已存在");
+  await unrelatedUploadRow.getByRole("checkbox").uncheck();
+  await expect(selectionToolbar).toContainText("跨页已选 1 条");
   await expect(selectionToolbar.getByRole("button", { name: "上传 Sub2API" })).toBeEnabled();
 
   for (const item of selection) item.canDownload = item.id === sparseActionJobId;
@@ -574,13 +660,33 @@ try {
   }
   await expect(selectionToolbar.getByRole("button", { name: "上传 Sub2API" })).toBeDisabled();
   await unrelatedUploadRow.getByRole("checkbox").check();
-  await expect(selectionToolbar).toContainText("跨页已选 201 条");
+  await expect(selectionToolbar).toContainText("跨页已选 2 条");
   await selectionToolbar.getByRole("button", { name: "上传 Sub2API" }).click();
   await waitForCondition(() => uploadPayloads.length === 4, "稀疏资格上传未发出");
   assert.deepEqual(uploadPayloads[3].ids, [sparseActionJobId], "上传必须先过滤可下载任务再分片");
-  await expect(selectionToolbar).toContainText("跨页已选 200 条");
-  await expect(advancedDialog.getByRole("status")).toContainText("跳过未完成任务 200 条");
+  await expect(selectionToolbar).toContainText("跨页已选 1 条");
+  await expect(advancedDialog.getByRole("status").filter({ hasText: "跳过未完成任务 1 条" })).toBeVisible();
   console.log("authorization actions: partial, single-row and sparse uploads passed");
+
+  await unrelatedUploadRow.getByRole("checkbox").check();
+  await unrelatedUploadRow.getByRole("button", { name: "上传", exact: true }).click();
+  await waitForCondition(() => uploadPayloads.length === 5, "全失败导入请求未发出");
+  await expect(advancedDialog.getByRole("alert").filter({ hasText: "没有确认成功的上传" }))
+    .toContainText("失败 1 条：fixture 全部导入失败");
+  await expect(selectionToolbar).toContainText("跨页已选 2 条");
+  await unrelatedUploadRow.getByRole("button", { name: "上传", exact: true }).click();
+  await waitForCondition(() => uploadPayloads.length === 6, "异常导入响应请求未发出");
+  await expect(page.getByRole("alert")).toContainText("上传响应格式无效");
+  await expect(page.getByRole("alert")).toContainText("结果未确认 1 条");
+  await expect(selectionToolbar).toContainText("跨页已选 2 条");
+  await unrelatedUploadRow.getByRole("button", { name: "上传", exact: true }).click();
+  await waitForCondition(() => uploadPayloads.length === 7, "异常响应后的再次上传未发出");
+  await expect(selectionToolbar).toContainText("跨页已选 1 条");
+  const bindingNotice = advancedDialog.getByRole("status").filter({ hasText: "已上传 1 条" });
+  await expect(bindingNotice).toContainText("本地巡检绑定保存未确认");
+  await expect(bindingNotice).toContainText("fixture 上游提醒");
+  await expect(bindingNotice).toHaveClass(/app-feedback--warning/);
+  console.log("authorization actions: failed and invalid upload results retained selection");
 
   const unexpectedBrowserErrors = browserErrors.filter(
     (error) => !error.includes("status of 502 (Bad Gateway)"),

@@ -1,5 +1,4 @@
 import { readValidatedOutput } from "../../job-output.mjs";
-import { fileExists } from "../infrastructure/files.mjs";
 import { httpError } from "../domain/job-policy.mjs";
 
 export function downloadTimestamp(date = new Date()) {
@@ -8,38 +7,63 @@ export function downloadTimestamp(date = new Date()) {
 }
 
 export function createJobOutcomes({ resolve, persistence }) {
+  async function readJobOutput(job) {
+    if (!job.resultSaved) throw httpError(409, `${job.email} 的导入文件尚未就绪`);
+    const resultMode = job.resultAuthorizationMode || job.authorizationMode || "oauth";
+    // 模式切换期间 outputPath 会指向下一种模式的目标文件；只要尚未有
+    // 新运行成功发布，就始终优先读取上次已确认的不可变结果。
+    const resultPath = job.resultOutputPath || job.outputPath;
+    try {
+      return await readValidatedOutput(resultPath, job.email, {
+        requireComplete: false,
+        authorizationMode: resultMode,
+        // 切换空间期间仍允许读取上次成功发布的结果。
+        accountId: job.workspaceId,
+      });
+    } catch (error) {
+      const reason = error.code === "ENOENT" ? "不存在" : "格式或账号身份不正确";
+      throw httpError(409, `${job.email} 的导入文件${reason}`);
+    }
+  }
+
   async function buildUploadPayload(jobs) {
+    if (jobs.some((job) => (job.resultAuthorizationMode || job.authorizationMode) === "web")) {
+      throw httpError(409, "Web 授权结果不能作为 Sub2API OAuth 文件上传");
+    }
     const accounts = [];
     const proxies = new Map();
     for (const job of jobs) {
-      if (!(await fileExists(job.outputPath))) throw httpError(409, `${job.email} 的导入文件不存在`);
-      let data;
-      try {
-        data = (await readValidatedOutput(job.outputPath, job.email, { requireComplete: false })).data;
-      } catch {
-        throw httpError(409, `${job.email} 的导入文件格式不正确`);
-      }
-      accounts.push(...data.accounts);
+      const { account, data } = await readJobOutput(job);
+      accounts.push(account);
       for (const proxy of data.proxies || []) proxies.set(JSON.stringify(proxy), proxy);
     }
     return { type: "sub2api-data", version: 1, exported_at: new Date().toISOString(), proxies: [...proxies.values()], accounts };
   }
 
   async function single(job) {
-    if (!job.resultSaved || !(await fileExists(job.outputPath))) throw httpError(409, "The sub2api import file is not ready");
-    let validated;
-    try {
-      validated = await readValidatedOutput(job.outputPath, job.email, { requireComplete: false });
-    } catch (error) {
-      throw httpError(409, `The sub2api import file is invalid: ${error.message}`);
-    }
+    const validated = await readJobOutput(job);
     const email = job.email.replace(/[^a-zA-Z0-9@._+-]/g, "_");
-    return { body: validated.buffer, filename: `${email}-sub2api-import-oauth-${downloadTimestamp()}.json`, type: "application/json" };
+    const resultMode = job.resultAuthorizationMode || job.authorizationMode || "oauth";
+    const suffix = resultMode === "web" ? "chatgpt-web-session" : "sub2api-import-oauth";
+    return { body: validated.buffer, filename: `${email}-${suffix}-${downloadTimestamp()}.json`, type: "application/json" };
   }
 
   async function batch(ids, principal) {
     const downloadable = (await resolve(ids, principal)).filter((job) => job.resultSaved);
     if (!downloadable.length) throw httpError(409, "选中的任务里没有已完成的导入文件");
+    const validated = await Promise.all(downloadable.map((job) => readJobOutput(job)));
+    if (validated.some(({ data }) => data?.type === "chatgpt-web-session")) {
+      return {
+        body: Buffer.from(`${JSON.stringify({
+          type: "authorization-results",
+          version: 1,
+          exported_at: new Date().toISOString(),
+          results: validated.map(({ data }) => data),
+        }, null, 2)}\n`),
+        filename: `chatgpt-authorization-results-${validated.length}-accounts-${downloadTimestamp()}.json`,
+        type: "application/json",
+      };
+    }
     const payload = await buildUploadPayload(downloadable);
     return {
       body: Buffer.from(`${JSON.stringify(payload, null, 2)}\n`),
@@ -83,5 +107,5 @@ export function createJobOutcomes({ resolve, persistence }) {
     };
   }
 
-  return { single, batch, source, buildUploadPayload };
+  return { single, batch, source, buildUploadPayload, readValidated: readJobOutput };
 }

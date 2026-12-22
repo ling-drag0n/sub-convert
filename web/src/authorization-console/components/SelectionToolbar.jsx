@@ -1,5 +1,5 @@
 import React from "react";
-import { Ban, Download, FileText, KeyRound, LoaderCircle, LogIn, RefreshCw, Send, ShieldCheck, Trash2 } from "lucide-react";
+import { BadgePercent, Ban, Copy, Download, FileText, KeyRound, LoaderCircle, LogIn, RefreshCw, Send, ShieldCheck, Trash2 } from "lucide-react";
 
 export function SelectionToolbar({
   features,
@@ -14,6 +14,8 @@ export function SelectionToolbar({
   onClear,
   onCancelAll,
   onDownload,
+  onCopySession,
+  onCopyAt,
   onConvert,
   onUpload,
   onReauthorize,
@@ -22,6 +24,7 @@ export function SelectionToolbar({
   onForceRelogin,
   onExportSource,
   onDelete,
+  onCheckPromotions,
 }) {
   return (
     <div className="selection-toolbar">
@@ -33,7 +36,10 @@ export function SelectionToolbar({
       <div className="bulk-actions">
         {features.cancelAll && <button type="button" className="stop-all-button" onClick={onCancelAll} disabled={!(stats.active || stats.queued) || Boolean(batchAction)}>{batchAction === "cancel-all" ? <LoaderCircle className="spin" size={16} /> : <Ban size={16} />}停止全部</button>}
         <button type="button" className="download-button" onClick={onDownload} disabled={!capabilities.canDownload || Boolean(batchAction)}>{batchAction === "download" ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}批量下载</button>
-        <button type="button" className="secondary-button bulk-button" onClick={onConvert} disabled={!downloadableCount}><FileText size={16} />送到格式转换</button>
+        <button type="button" className="secondary-button bulk-button" onClick={onCopySession} disabled={!capabilities.canCopySession || Boolean(batchAction)} title="复制原始 Web Session JSON，每个账号一行">{batchAction === "copy-session" ? <LoaderCircle className="spin" size={16} /> : <Copy size={16} />}复制 Session</button>
+        <button type="button" className="secondary-button bulk-button" onClick={onCopyAt} disabled={!capabilities.canCopyAt || Boolean(batchAction)} title="复制纯 AT，每个账号一行">{batchAction === "copy-at" ? <LoaderCircle className="spin" size={16} /> : <Copy size={16} />}复制 AT</button>
+        {features.promotions !== false && <button type="button" className="secondary-button bulk-button" onClick={onCheckPromotions} disabled={!capabilities.canCheckPromotions || Boolean(batchAction)} title="使用当前 Web Session 检测所选账号的优惠和试用资格">{batchAction === "promotion-check" ? <LoaderCircle className="spin" size={16} /> : <BadgePercent size={16} />}检测所选优惠</button>}
+        <button type="button" className="secondary-button bulk-button" onClick={onConvert} disabled={!capabilities.canConvert}><FileText size={16} />送到格式转换</button>
         {features.sub2apiUpload && <button type="button" className="secondary-button bulk-button" onClick={onUpload} disabled={!capabilities.canUpload || Boolean(batchAction)}>{batchAction === "upload" ? <LoaderCircle className="spin" size={16} /> : <Send size={16} />}上传 Sub2API</button>}
         {(features.retry || features.regenerate) && <button type="button" className="regenerate-button bulk-button" onClick={onReauthorize} disabled={!capabilities.canReauthorize || Boolean(batchAction)}>{batchAction === "reauthorize" ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}批量重新授权</button>}
         {features.forceRelogin && <button type="button" className="relogin-button bulk-button" onClick={onForceRelogin} disabled={!capabilities.canForceRelogin || Boolean(batchAction)}>{batchAction === "relogin" ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}批量重新登录并授权</button>}

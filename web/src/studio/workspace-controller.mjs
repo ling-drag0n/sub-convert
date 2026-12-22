@@ -5,8 +5,9 @@ import { redactMessage } from "./lib/input-text.mjs";
 import { workspaceTemplate } from "./workspace-template.mjs";
 import { WORKSPACE_ICONS } from "./workspace-icons.mjs";
 import { collectWorkspaceElements } from "./workspace-elements.mjs";
+import { mountWorkspaceTheme } from "./workspace-theme.mjs";
 import { createWorkspaceLifecycle } from "./core/workspace-lifecycle.mjs";
-import { createWorkspaceNotifier } from "./core/workspace-notifications.mjs";
+import { createNotifier } from "../ui/notifications.mjs";
 import { createWorkspaceDownloads } from "./core/workspace-downloads.mjs";
 import { createWorkspaceOperations } from "./core/operations.mjs";
 import { createAccountsStore } from "./core/accounts.mjs";
@@ -15,11 +16,9 @@ import { createSplitController } from "./controllers/split-controller.mjs";
 import { createEmailTokenController } from "./controllers/email-token-controller.mjs";
 import { createMfaController } from "./controllers/mfa-controller.mjs";
 import { createReloginController } from "./controllers/relogin-controller.mjs";
-
 const VIEWS = new Set(["convert", "split", "email-token", "relogin", "twofa"]);
 const VIEW_CONTROLLER_KEYS = Object.freeze({ convert: "convert", split: "split", "email-token": "emailToken", relogin: "relogin", twofa: "mfa" });
-
-export function mountWorkspace(workspaceRoot) {
+export function mountWorkspace(workspaceRoot, { mountProxyInput } = {}) {
   if (!workspaceRoot?.ownerDocument) throw new Error("缺少工作区挂载节点");
 
   const documentRef = workspaceRoot.ownerDocument;
@@ -29,7 +28,12 @@ export function mountWorkspace(workspaceRoot) {
 
   workspaceRoot.innerHTML = workspaceTemplate();
   const elements = collectWorkspaceElements(workspaceRoot);
-
+  mountWorkspaceTheme({
+    documentRef,
+    windowRef,
+    button: elements.toggleTheme,
+    lifecycle,
+  });
   const renderIcons = () => {
     createIcons({
       icons: WORKSPACE_ICONS,
@@ -42,12 +46,10 @@ export function mountWorkspace(workspaceRoot) {
       }
     });
   };
-
-  const notifier = createWorkspaceNotifier({
+  const notifier = createNotifier({
     region: elements.toastRegion,
     redact: message => redactMessage(message),
-    renderIcons,
-    lifecycle
+    signal: lifecycle.signal
   });
   const notify = notifier.notify;
   const operations = createWorkspaceOperations({ notify });
@@ -56,12 +58,11 @@ export function mountWorkspace(workspaceRoot) {
     navigatorRef: windowRef.navigator,
     lifecycle
   });
-
   let controllers = {};
   let mfaSummary = { twoFaCount: 0, issueCount: 0 };
   let reloginSummary = { issueCount: 0 };
   let disposed = false;
-
+  const proxyInput = mountProxyInput?.(elements.reloginProxy);
   function syncSummary() {
     const state = accounts.get();
     const selected = accounts.selectedRecords().length;
@@ -75,7 +76,6 @@ export function mountWorkspace(workspaceRoot) {
     );
     elements.tabAccountCount.textContent = String(state.records.length);
   }
-
   function renderViews() {
     controllers.convert?.render();
     controllers.split?.render();
@@ -96,6 +96,7 @@ export function mountWorkspace(workspaceRoot) {
       panel.hidden = !active;
     }
     accounts.store.patch({ view });
+    proxyInput?.setActive(view === "relogin");
     controllers[VIEW_CONTROLLER_KEYS[view]]?.render();
     syncSummary();
     return view;
@@ -175,6 +176,7 @@ export function mountWorkspace(workspaceRoot) {
     notify,
     renderIcons,
     navigate,
+    proxyInput,
     onSummaryChange(summary) {
       reloginSummary = summary;
       syncSummary();

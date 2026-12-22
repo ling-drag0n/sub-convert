@@ -7,12 +7,15 @@ import {
   markAuthorizationRequirement, normalizeProxyUrl, requireStage,
 } from "../domain/job-policy.mjs";
 import { recordOperation, touchJob, transitionStage } from "../domain/job-state.mjs";
+import { updateJobMailIntegration } from "./integration-settings.mjs";
+import { selectOAuthWorkspace } from "../../oauth-workspaces.mjs";
 
 // 命令只接收工厂创建或持久层完整水合的任务；执行器回调共用该实体和邮箱锁。
 export function createJobCommands({ persistence, input, mail, sms, auxiliary, enqueue, withLock, stopExecution, assertAuthorization }) {
   if (typeof stopExecution !== "function") throw new TypeError("job commands require stopExecution");
 
   async function resetRun(job, { preserveEnvironment = false } = {}) {
+    job.autoRepairOperation = null;
     mail.stop(job);
     sms.release(job, "idle");
     job.queueRunId = null;
@@ -24,18 +27,20 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     job.runOutputSeedHash = null;
     Object.assign(job, {
       currentPhone: null, phoneError: null, lastError: null, parserTail: "",
-      securityCheckRequired: false, restartRequired: false,
+      securityCheckRequired: false, verificationFailure: null, restartRequired: false,
       proxyRiskRetryCount: 0, proxyConnectionFailureCount: 0,
-      proxyRiskRestarting: false, proxyAttemptParserTail: "",
+      proxyRiskRestarting: false,
       runMode: null, queuedMode: null, queuedStartPrompt: null,
     });
     if (!preserveEnvironment) {
+      await removePrivateFile(job.checkpointPath);
       Object.assign(job, {
         environmentAttemptId: null,
         environmentProfileId: null,
+        environmentProxyTemplate: null,
+        loginCheckpointAvailable: false,
       });
     }
-    job.proxySessionAttemptIds.clear();
   }
 
   async function updateProxy(job, proxyUrl) {
@@ -44,32 +49,37 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     await persistence.saveCredentials(job.email, job, job.scope);
     recordOperation(job, "proxy_update");
     appendJobLog(job, "[proxy] 账号代理配置已更新。\n");
-    await configurationChanged(job);
+    await configurationChanged(job, { proxyChanged: true });
   }
 
   async function updateCredentials(job, credentials, options = {}) {
-    const normalized = input.normalizeLoginCredentials(credentials.preserveExistingCredentials
+    const mailIntegration = options.mailIntegration || job.mailIntegration;
+    const mailChanged = JSON.stringify(mailIntegration) !== JSON.stringify(job.mailIntegration);
+    const values = credentials.preserveExistingCredentials
       ? { password: job.password, mailApiUrl: job.mailApiUrl, mailRequestBody: job.mailRequestBody, totpSecret: job.totpSecret }
-      : credentials);
+      : { ...credentials };
+    if (mailChanged && values.mailApiUrl === job.mailIntegration?.config.url) values.mailApiUrl = null;
+    const normalized = input.normalizeLoginCredentials(values, mailIntegration?.config);
     const proxyUrl = options.hasProxyUpdate ? normalizeProxyUrl(options.proxyUrl) : job.proxyUrl;
     await persistence.saveCredentials(job.email, { ...normalized, proxyUrl }, job.scope);
-    const changed = Object.entries(normalized).some(([key, value]) => job[key] !== value)
-      || job.proxyUrl !== proxyUrl;
+    const proxyChanged = job.proxyUrl !== proxyUrl;
+    const changed = Object.entries(normalized).some(([key, value]) => job[key] !== value) || proxyChanged || mailChanged;
     if (!changed) return;
     mail.stop(job);
     Object.assign(job, normalized, {
-      proxyUrl, hasPasswordCredential: Boolean(normalized.password),
+      proxyUrl, mailIntegration, hasPasswordCredential: Boolean(normalized.password),
       hasTotpCredential: Boolean(normalized.totpSecret),
+      autoEmailOtp: Boolean(normalized.mailApiUrl),
       mailStatus: normalized.mailApiUrl ? "baseline" : "manual", mailApiError: null,
     });
     job.mailSeenCandidateKeys.clear();
     job.mailCandidateCounts.clear();
     recordOperation(job, "account_update");
     appendJobLog(job, "[account] 登录方式与验证资料已按邮箱唯一键更新，敏感字段未写入日志。\n");
-    await configurationChanged(job);
+    await configurationChanged(job, { proxyChanged, mailChanged });
   }
 
-  async function configurationChanged(job) {
+  async function configurationChanged(job, { proxyChanged = false, mailChanged = false } = {}) {
     if (isActive(job.status) && job.status !== "queued") {
       await resetRun(job);
       job.attempt += 1;
@@ -78,24 +88,38 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       appendJobLog(job, "[account] 已停止使用旧配置的登录进程，并使用新配置重新排队。\n");
       enqueue(job, "full", "账号资料已更新，正在重新建立登录会话");
     } else {
+      if (proxyChanged || mailChanged) {
+        await removePrivateFile(job.checkpointPath);
+        Object.assign(job, {
+          environmentAttemptId: null, environmentProfileId: null, environmentProxyTemplate: null,
+          loginCheckpointAvailable: false,
+        });
+        if (job.status === "resume_available") {
+          job.status = "reauth_required";
+          job.prompt = "授权配置已更新，请重新授权以建立新环境";
+        }
+      }
       touchJob(job);
       await persistence.saveMetadata(job);
     }
   }
 
   async function applyProxy(job, options) {
-    if (!Object.hasOwn(options, "proxyUrl")) return;
-    job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (!Object.hasOwn(options, "proxyUrl")) return false;
+    const proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (job.proxyUrl === proxyUrl) return false;
+    job.proxyUrl = proxyUrl;
     await persistence.saveCredentials(job.email, job, job.scope);
+    return true;
   }
 
   async function retry(job, options = {}) {
     if (!["failed", "canceled", "reauth_required", "resume_available"].includes(job.status)) {
       throw httpError(409, "当前任务不需要重新授权");
     }
-    await applyProxy(job, options);
+    const proxyChanged = await applyProxy(job, options);
     const securityRetry = Boolean(job.securityCheckRequired);
-    const resume = job.status === "resume_available" || securityRetry && await fileExists(job.checkpointPath);
+    const resume = !proxyChanged && (job.status === "resume_available" || securityRetry && await fileExists(job.checkpointPath));
     const phone = resume ? job.currentPhone || job.smsNumber : null;
     // 恢复检查点时保留平台订单；旧进程与输出代次仍全部失效。
     if (resume) {
@@ -113,20 +137,20 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       job.runOutputSaved = false;
       job.runOutputSeedHash = null;
     } else {
+      await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
       await resetRun(job);
     }
     Object.assign(job, {
       lastError: null, parserTail: "", completedAt: null, currentPhone: phone,
-      phoneError: null, securityCheckRequired: false, restartRequired: false,
+      phoneError: null, securityCheckRequired: false, verificationFailure: null, restartRequired: false,
       proxyRiskRetryCount: 0, proxyConnectionFailureCount: 0,
-      proxyRiskRestarting: false, proxyAttemptParserTail: "",
+      proxyRiskRestarting: false,
     });
-    job.proxySessionAttemptIds.clear();
     job.mailCandidateCounts.clear();
     job.attempt += 1;
     job.operationId = crypto.randomUUID();
     clearAutoRepairBlock(job);
-    Object.assign(job, { autoRepairOperation: null, autoRepairPendingAccountIds: [], autoRepairPendingBackend: null });
+    job.autoRepairOperation = null;
     beginAuthorizationAutomationAttempt(job, "manual_retry");
     recordOperation(job, resume ? "resume" : "reauthorize");
     appendJobLog(job, securityRetry
@@ -136,9 +160,15 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
   }
 
   async function regenerate(job, options = {}) {
+    if (job.authorizationMode === "web" || job.resultAuthorizationMode === "web") {
+      throw httpError(409, "Web 授权结果不支持令牌刷新，请重新执行 Web 登录");
+    }
     if (job.status !== "completed" || !job.resultSaved) throw httpError(409, "只能为已经完成的任务重新生成授权");
     await applyProxy(job, options);
+    await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
     await resetRun(job);
+    // 刷新属于当前有效结果，不继承上次失败切换的待授权目标。
+    job.requestedWorkspaceId = job.workspaceId || null;
     job.completedAt = null;
     job.attempt += 1;
     job.operationId = crypto.randomUUID();
@@ -149,7 +179,14 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
 
   async function relogin(job, options = {}, context = {}) {
     if (!canForceRelogin(job)) throw httpError(409, "当前任务正在进行中，不能重新登录");
+    if (Object.hasOwn(options, "workspaceId") && options.workspaceId !== undefined) {
+      const workspaceId = String(options.workspaceId || "").trim();
+      if (!workspaceId) throw httpError(400, "workspaceId 不能为空");
+      selectOAuthWorkspace(job.workspaces, workspaceId);
+      job.requestedWorkspaceId = workspaceId;
+    }
     await applyProxy(job, options);
+    await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
     await resetRun(job);
     await Promise.all([removePrivateFile(job.checkpointPath), removePrivateFile(job.totpResultPath)]);
     Object.assign(job, {
@@ -161,19 +198,18 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     job.operationId = crypto.randomUUID();
     if (!context.autoRepair) {
       clearAutoRepairBlock(job);
-      job.autoRepairPendingAccountIds = [];
-      job.autoRepairPendingBackend = null;
     }
     job.autoRepairOperation = context.autoRepair || null;
     if (context.autoRepair) {
+      job.autoRepairOperation.jobOperationId = job.operationId;
       job.autoRepairLastAttemptAt = new Date().toISOString();
       job.autoRepairLastError = null;
-      job.autoRepairPendingAccountIds = [...new Set(context.autoRepair.accountIds || [])];
-      job.autoRepairPendingBackend = context.autoRepair.backend || null;
     }
     beginAuthorizationAutomationAttempt(job, context.autoRepair ? "sub2api_monitor" : "manual_relogin");
     recordOperation(job, context.autoRepair ? "automatic_relogin" : "relogin");
-    appendJobLog(job, `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录。\n`);
+    appendJobLog(job, `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录。${
+      job.requestedWorkspaceId ? `目标空间：${job.requestedWorkspaceId}。` : ""
+    }\n`);
     if (job.hasTotpCredential && !job.totpSecret) {
       appendJobLog(job, "[mfa] 本地未能读取已记录的 2FA 密钥，遇到 2FA 时需要手动输入验证码。\n");
     }
@@ -193,9 +229,9 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       const runId = job.runId;
       if (job.status === "canceled" || job.operationId !== operationId || job.runId !== runId) return;
       job.status = "starting";
-      job.prompt = "已有授权状态已过期，正在重新进行邮箱登录";
+      job.prompt = "已有授权状态已过期，正在按已保存的账号资料重新登录";
       beginAuthorizationAutomationAttempt(job, "refresh_fallback");
-      appendJobLog(job, "[refresh] 刷新令牌已失效，自动回退到邮箱验证码登录。\n");
+      appendJobLog(job, "[refresh] 刷新令牌已失效，回退完整登录；有密码时优先使用密码，再遵循上游验证要求。\n");
       enqueue(job, "full", "刷新令牌已失效，正在重新登录并授权");
       touchJob(job);
     } finally {
@@ -304,6 +340,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     const mode = job.status === "queued" ? job.queuedMode : job.runMode || job.queuedMode;
     mail.stop(job);
     sms.stop(job);
+    job.autoRepairOperation = null;
     job.runId = crypto.randomUUID();
     job.queueRunId = null;
     job.status = "canceling";
@@ -339,6 +376,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     if (job.status !== "resume_available") {
       job.environmentAttemptId = null;
       job.environmentProfileId = null;
+      job.environmentProxyTemplate = null;
     }
     touchJob(job);
     await persistence.saveMetadata(job);

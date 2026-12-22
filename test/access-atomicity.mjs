@@ -117,7 +117,7 @@ for (const backend of backends) {
 
     const beforeUpdateRow = await store.key(failureKey.id);
     const beforeUpdateSession = await store.sessionByTokenHash("failure-session");
-    const beforeUpdateAuditCount = (await store.listAudit()).length;
+    const beforeUpdateAuditCount = (await store.listAudit()).pagination.total;
     failAudit = true;
     await assert.rejects(store.createKey({
       id: "key-rollback", name: "must-rollback", tokenHash: "rollback-hash",
@@ -130,7 +130,7 @@ for (const backend of backends) {
     );
     assert.deepEqual(await store.key(failureKey.id), beforeUpdateRow);
     assert.deepEqual(await store.sessionByTokenHash("failure-session"), beforeUpdateSession);
-    assert.equal((await store.listAudit()).length, beforeUpdateAuditCount);
+    assert.equal((await store.listAudit()).pagination.total, beforeUpdateAuditCount);
 
     const beforeRotateRow = await store.key(failureKey.id);
     const beforeRotateSession = await store.sessionByTokenHash("failure-session");
@@ -150,6 +150,11 @@ for (const backend of backends) {
     assert.deepEqual(await store.key(failureKey.id), beforeRevokeRow);
     assert.deepEqual(await store.sessionByTokenHash("failure-session"), beforeRevokeSession);
 
+    await assert.rejects(store.deleteKey(failureKey.id), /fixture audit failure/);
+    assert.deepEqual(await store.key(failureKey.id), beforeRevokeRow);
+    assert.deepEqual(await store.sessionByTokenHash("failure-session"), beforeRevokeSession);
+    assert.equal((await store.listAudit()).pagination.total, beforeUpdateAuditCount);
+
     failAudit = false;
     await store.saveSettings({
       data: { policies: { authorization: "key" } },
@@ -158,7 +163,7 @@ for (const backend of backends) {
       auditDetail: { source: "fixture" },
     });
     const beforeSettings = await store.settings();
-    const beforeSettingsAuditCount = (await store.listAudit()).length;
+    const beforeSettingsAuditCount = (await store.listAudit()).pagination.total;
     failAudit = true;
     await assert.rejects(
       store.saveSettings({
@@ -170,7 +175,7 @@ for (const backend of backends) {
       /fixture audit failure/,
     );
     assert.deepEqual(await store.settings(), beforeSettings);
-    assert.equal((await store.listAudit()).length, beforeSettingsAuditCount);
+    assert.equal((await store.listAudit()).pagination.total, beforeSettingsAuditCount);
 
     const secrets = createSecretBox(fixture.masterKey);
     const access = createAccessService({

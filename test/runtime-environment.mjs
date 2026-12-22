@@ -16,9 +16,14 @@ test("installs one browser identity across navigator, screen, and Intl", async (
     platform: "Win32",
     locale: "en-US",
     languages: ["en-US", "en"],
-    secChUa: "\"Chromium\";v=\"116\", \"Google Chrome\";v=\"116\"",
-    secChUaMobile: "?0",
-    secChUaPlatform: "\"Windows\"",
+    userAgentData: {
+      brands: [
+        { brand: "Chromium", version: "116" },
+        { brand: "Google Chrome", version: "116" },
+      ],
+      mobile: false,
+      platform: "Windows",
+    },
     timezoneId: "America/New_York",
     screenWidth: 1536,
     screenHeight: 864,

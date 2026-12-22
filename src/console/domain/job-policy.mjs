@@ -1,5 +1,6 @@
 import { isActiveStatus, isTerminalStatus, touchJob } from "./job-state.mjs";
 import { redactSensitive } from "../../redact.mjs";
+import { normalizeProxyPoolText } from "../../../shared/proxy-pool.mjs";
 
 export { isActiveStatus as isActive, isTerminalStatus };
 
@@ -8,18 +9,7 @@ export function httpError(status, message) {
 }
 
 export function normalizeProxyUrl(value) {
-  const proxy = String(value || "").trim();
-  if (!proxy) return null;
-  let url;
-  try {
-    url = new URL(proxy);
-  } catch {
-    throw httpError(400, "账号代理必须是完整的 http://、https://、socks5:// 或 socks5h:// 地址");
-  }
-  if (!["http:", "https:", "socks5:", "socks5h:"].includes(url.protocol) || !url.hostname) {
-    throw httpError(400, "账号代理只支持 http、https、socks5 和 socks5h 协议");
-  }
-  return url.toString();
+  return normalizeProxyPoolText(value) || null;
 }
 
 export function canForceRelogin(job) {
@@ -27,6 +17,7 @@ export function canForceRelogin(job) {
 }
 
 export function canSetupTotp(job) {
+  if (job?.authorizationMode === "web") return false;
   if (job.totpSecret || job.hasTotpCredential || job.totpKnownEnabled) return false;
   return job.status === "completed" && job.resultSaved
     || Boolean(job.loginCheckpointAvailable)
@@ -34,6 +25,7 @@ export function canSetupTotp(job) {
 }
 
 export function canAddPassword(job) {
+  if (job?.authorizationMode === "web") return false;
   if (job.password || job.hasPasswordCredential) return false;
   return job.status === "completed" && job.resultSaved
     || Boolean(job.loginCheckpointAvailable)
@@ -49,7 +41,8 @@ export function requireStage(job, expected) {
 export function sanitizeJob(job, value) {
   if (value === null || value === undefined) return value;
   return redactSensitive(value, { sensitiveValues: [
-    job.password, job.totpSecret, job.pendingNewPassword, job.proxyUrl,
+    job.password, job.totpSecret, job.pendingNewPassword, job.proxyUrl, job.environmentProxyTemplate,
+    ...Object.values(job.mailIntegration?.config.headers || {}),
   ] });
 }
 
@@ -108,8 +101,6 @@ export function markAutoRepairBlocked(job, reason) {
   job.autoRepairBlockedReason = String(reason || "账号已被永久停用").slice(0, 500);
   job.autoRepairBlockedAt = new Date().toISOString();
   job.autoRepairLastError = job.autoRepairBlockedReason;
-  job.autoRepairPendingAccountIds = [];
-  job.autoRepairPendingBackend = null;
   job.autoRepairOperation = null;
   appendJobLog(job, "[monitor] 已确认账号被封禁、删除或永久停用，后续号池巡检将直接跳过。\n");
 }

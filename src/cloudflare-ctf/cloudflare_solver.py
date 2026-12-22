@@ -54,21 +54,10 @@ def _log(message: str) -> None:
     print(f"[cloudflare] {message}", file=sys.stderr, flush=True)
 
 
-def _browser_major(user_agent: str) -> str:
-    match = re.search(r"(?:Chrome|Chromium)/(\d+)", user_agent or "")
-    return match.group(1) if match else "146"
-
-
 def navigation_headers(user_agent: str, browser_identity: dict[str, Any] | None = None) -> dict[str, str]:
     identity = browser_identity or {}
-    major = _browser_major(user_agent)
     accept_language = str(identity.get("acceptLanguage") or "zh-CN,zh;q=0.9,en;q=0.8")
-    sec_ch_ua = str(identity.get("secChUa") or (
-        f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not.A/Brand";v="99"'
-    ))
-    sec_ch_ua_mobile = str(identity.get("secChUaMobile") or "?0")
-    sec_ch_ua_platform = str(identity.get("secChUaPlatform") or '"macOS"')
-    return {
+    headers = {
         "user-agent": user_agent,
         "accept": (
             "text/html,application/xhtml+xml,application/xml;q=0.9,"
@@ -76,15 +65,23 @@ def navigation_headers(user_agent: str, browser_identity: dict[str, Any] | None 
             "application/signed-exchange;v=b3;q=0.7"
         ),
         "accept-language": accept_language,
-        "sec-ch-ua": sec_ch_ua,
-        "sec-ch-ua-mobile": sec_ch_ua_mobile,
-        "sec-ch-ua-platform": sec_ch_ua_platform,
         "sec-fetch-dest": "document",
         "sec-fetch-mode": "navigate",
         "sec-fetch-site": "none",
         "sec-fetch-user": "?1",
         "upgrade-insecure-requests": "1",
     }
+    # Client Hints 只属于 Chromium。Safari、Firefox、Tor 的身份不能
+    # 被补成 Chrome，否则 TLS Profile 与浏览器运行时会跨族不一致。
+    for source, target in (
+        ("secChUa", "sec-ch-ua"),
+        ("secChUaMobile", "sec-ch-ua-mobile"),
+        ("secChUaPlatform", "sec-ch-ua-platform"),
+    ):
+        value = identity.get(source)
+        if value:
+            headers[target] = str(value)
+    return headers
 
 
 def performance_entry(url: str, entry_type: str, size: int, duration: float) -> dict[str, Any]:

@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import { redactSensitive } from "../../redact.mjs";
+
+export function monitorBackendIdentity(config) {
+  return createHash("sha256").update(String(config?.baseUrl || "")).digest("hex").slice(0, 24);
+}
+
 export function createSub2ApiClient({
   fetchImpl = globalThis.fetch,
   timeoutMs = 120_000,
@@ -21,12 +28,16 @@ export function createSub2ApiClient({
     return promise;
   }
 
-  async function performRequest(config, endpoint, options = {}) {
+  async function performRequest(config, endpoint, { sensitiveValues = [], ...options }) {
     const controller = new AbortController();
     controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+    const clean = (value) => redactSensitive(value, {
+      sensitiveValues: [config.adminApiKey, ...sensitiveValues],
+    }).slice(0, 500);
     try {
+      signal.throwIfAborted();
       const response = await fetchImpl(`${config.baseUrl}${endpoint}`, {
         ...options,
         redirect: "manual",
@@ -47,26 +58,27 @@ export function createSub2ApiClient({
         payload = null;
       }
       if (!response.ok) {
-        const message = redactSensitive(responseMessage(payload, text), {
-          sensitiveValues: [config.adminApiKey],
-        }).slice(0, 500);
+        const message = clean(responseMessage(payload));
         const error = clientError(
           502,
           `Sub2API 返回 HTTP ${response.status}${message ? `：${message}` : ""}`,
         );
         error.remoteStatus = response.status;
+        if ([400, 401, 403, 404, 405, 413, 422].includes(response.status)) {
+          error.code = "sub2api_rejected";
+        }
         throw error;
       }
       return payload;
     } catch (error) {
-      if (error?.status) throw error;
-      if (error?.name === "AbortError") {
+      if (error?.remoteStatus) throw error;
+      if (signal.aborted || error?.name === "AbortError") {
         throw clientError(
           closed || isClosing() ? 503 : 504,
           closed || isClosing() ? "Sub2API 请求已因服务关闭而取消" : "Sub2API 请求超时",
         );
       }
-      throw clientError(502, `无法连接 Sub2API 后端：${redactSensitive(error.message, { sensitiveValues: [config.adminApiKey] })}`);
+      throw clientError(502, `无法连接 Sub2API 后端：${clean(error.message)}`);
     } finally {
       clearTimeout(timeout);
       controllers.delete(controller);
@@ -93,17 +105,11 @@ export function createSub2ApiClient({
   });
 }
 
-function responseMessage(payload, text) {
+function responseMessage(payload) {
   const message = payload?.error?.message || payload?.message || payload?.error || "";
-  return typeof message === "string" && message.trim() ? message.trim() : extractMessage(text);
-}
-
-function extractMessage(text) {
-  const value = String(text || "").trim();
-  return value.length <= 500 ? value : value.slice(0, 500);
+  return typeof message === "string" ? message.trim() : "";
 }
 
 function clientError(status, message) {
   return Object.assign(new Error(message), { status });
 }
-import { redactSensitive } from "../../redact.mjs";

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Ban,
+  BadgePercent,
   ChevronDown,
   ChevronUp,
   CircleAlert,
@@ -25,8 +26,9 @@ import { localTimestamp, saveDownloadResponse } from "../adapters/downloads.mjs"
 import { formatDateTime } from "../model/formatting.mjs";
 import { operationLabel } from "../model/jobs.mjs";
 import { proxyOverride } from "../model/settings.mjs";
-import { JobLogs } from "./JobLogs.jsx";
-import { LoginMethodBadge, StatusBadge } from "./JobBadges.jsx";
+import { JobLogs } from "../../ui/JobLogs.jsx";
+import { LoginConfigBadges, StatusBadge } from "./JobBadges.jsx";
+import { PromotionResult } from "./PromotionResult.jsx";
 
 export function JobRow({
   job,
@@ -46,13 +48,23 @@ export function JobRow({
   retryAvailable,
   regenerateAvailable,
   accountProxyUrl,
+  integrations,
+  authorizationMode,
   onConvert,
+  onCheckPromotion,
+  promotionChecking,
+  promotionsAvailable = true,
 }) {
   const [value, setValue] = useState("");
   const [setupResult, setSetupResult] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const [workspaceChoice, setWorkspaceChoice] = useState(job.workspaceId || "");
   const requestRef = useRef(null);
   const sequenceRef = useRef(0);
+
+  useEffect(() => {
+    setWorkspaceChoice(job.workspaceId || "");
+  }, [job.id, job.workspaceId]);
 
   useEffect(() => {
     setValue("");
@@ -99,6 +111,10 @@ export function JobRow({
     return requestRef.current?.controller === controller
       && requestRef.current?.sequence === sequence
       && !controller.signal.aborted;
+  }
+
+  function authorizationOverride(mode = job.authorizationMode) {
+    return mode ? { authorizationMode: mode } : {};
   }
 
   async function sendInput(action, submittedValue = value) {
@@ -149,24 +165,36 @@ export function JobRow({
   }
 
   async function retry() {
-    await request("retry", { body: JSON.stringify(proxyOverride(accountProxyUrl)) });
+    await request("retry", { body: JSON.stringify({ integrations: { mail: integrations?.mail }, ...authorizationOverride(), ...proxyOverride(accountProxyUrl) }) });
   }
 
   async function regenerate() {
-    await request("regenerate", { body: JSON.stringify(proxyOverride(accountProxyUrl)) });
+    await request("regenerate", { body: JSON.stringify({ integrations: { mail: integrations?.mail }, ...authorizationOverride(), ...proxyOverride(accountProxyUrl) }) });
   }
 
   async function forceRelogin() {
-    await request("relogin", { body: JSON.stringify(proxyOverride(accountProxyUrl)) });
+    await request("relogin", { body: JSON.stringify({ integrations: { mail: integrations?.mail }, ...authorizationOverride(authorizationMode), ...proxyOverride(accountProxyUrl) }) });
+  }
+
+  async function switchWorkspace() {
+    if (!workspaceChoice || workspaceChoice === job.workspaceId || !job.canForceRelogin) return;
+    await request("relogin", {
+      body: JSON.stringify({
+        workspaceId: workspaceChoice,
+        integrations: { mail: integrations?.mail },
+        ...authorizationOverride(authorizationMode),
+        ...proxyOverride(accountProxyUrl),
+      }),
+    });
   }
 
   async function setupTotp() {
-    await request("setup-2fa", { body: JSON.stringify(proxyOverride(accountProxyUrl)) });
+    await request("setup-2fa", { body: JSON.stringify({ integrations: { mail: integrations?.mail }, ...proxyOverride(accountProxyUrl) }) });
   }
 
   async function addPassword() {
     if (!globalThis.confirm("确定为该账号生成并添加随机强密码吗？成功后会自动更新账号原始信息。")) return;
-    await request("add-password", { body: JSON.stringify(proxyOverride(accountProxyUrl)) });
+    await request("add-password", { body: JSON.stringify({ integrations: { mail: integrations?.mail }, ...proxyOverride(accountProxyUrl) }) });
   }
 
   async function copyTotpSecret() {
@@ -181,7 +209,7 @@ export function JobRow({
   async function requestSmsNumber() {
     if (!smsProvider.ready) return;
     await request("sms-number", {
-      body: "{}",
+      body: JSON.stringify({ integrations: { sms: integrations?.sms } }),
     });
   }
 
@@ -192,7 +220,10 @@ export function JobRow({
       const response = await consoleFetch(`/api/jobs/${job.id}/download`, { signal: controller.signal });
       if (!response.ok) throw new Error((await response.json()).error || "下载失败");
       if (!isCurrent(controller, sequence)) return;
-      await saveDownloadResponse(response, `${job.email}-sub2api-import-oauth-${localTimestamp()}.json`);
+      const suffix = (job.resultAuthorizationMode || job.authorizationMode) === "web"
+        ? "chatgpt-web-session"
+        : "sub2api-import-oauth";
+      await saveDownloadResponse(response, `${job.email}-${suffix}-${localTimestamp()}.json`);
       if (isCurrent(controller, sequence)) onError("");
     } catch (error) {
       if (isCurrent(controller, sequence)) onError(error.message);
@@ -222,8 +253,39 @@ export function JobRow({
           <div className="account-avatar">{job.email.slice(0, 1).toUpperCase()}</div>
           <div className="account-details">
             <strong>{job.email}</strong>
-            <span>任务 {job.id.slice(0, 8)}</span>
-            <LoginMethodBadge job={job} />
+            {(job.promotion || (promotionsAvailable && job.canCheckPromotions)) && (
+              <PromotionResult job={job} checking={promotionChecking} />
+            )}
+            <div className="job-account-meta">
+              <LoginConfigBadges job={job} />
+              <span className="job-account-ref" title={`任务 ${job.id.slice(0, 8)}`}>任务 {job.id.slice(0, 8)}</span>
+            </div>
+            {job.workspaces?.length > 1 && (
+              <div className="job-workspace-picker">
+                <label>
+                  <span>授权空间</span>
+                  <select
+                    aria-label={`${job.email} 授权空间`}
+                    value={workspaceChoice}
+                    onChange={(event) => setWorkspaceChoice(event.target.value)}
+                    disabled={submitting || !forceReloginAvailable || !job.canForceRelogin}
+                  >
+                    {job.workspaces.map((workspace) => (
+                      <option key={workspace.id} value={workspace.id}>
+                        {workspace.name || `${workspace.kind === "personal" ? "个人空间" : "团队空间"} · ${workspace.id}`}
+                        {workspace.id === job.workspaceId ? "（当前）" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="text-action"
+                  onClick={() => void switchWorkspace()}
+                  disabled={submitting || !forceReloginAvailable || !job.canForceRelogin || !workspaceChoice || workspaceChoice === job.workspaceId}
+                >获取授权</button>
+              </div>
+            )}
           </div>
         </div>
       </td>
@@ -313,9 +375,21 @@ export function JobRow({
       <td>
         <div className="row-actions">
           {job.canDownload && <button type="button" className="download-button" onClick={() => void download()} disabled={submitting}><Download size={16} />下载</button>}
-          {job.canDownload && <button type="button" className="secondary-button" onClick={onConvert} title="将授权凭据送入格式转换"><FileText size={15} />转格式</button>}
-          {sub2apiUploadAvailable && job.canDownload && <button type="button" className="secondary-button" onClick={onUpload} disabled={submitting} title="上传到已配置的 Sub2API 号池"><Send size={16} />上传</button>}
-          {regenerateAvailable && job.canRegenerate && <button type="button" className="regenerate-button" onClick={() => void regenerate()} disabled={submitting} title="重新授权：优先使用刷新令牌，失效后自动重新登录">{submitting ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}刷新授权</button>}
+          {promotionsAvailable && job.canCheckPromotions && (
+            <button
+              type="button"
+              className="promotion-button"
+              onClick={() => onCheckPromotion?.(job)}
+              disabled={submitting || promotionChecking}
+              title="使用当前 Web Session 查询账号优惠和试用资格"
+            >
+              {promotionChecking ? <LoaderCircle className="spin" size={15} /> : <BadgePercent size={15} />}
+              {promotionChecking ? "检测中" : "检测优惠/试用"}
+            </button>
+          )}
+          {job.canDownload && (job.resultAuthorizationMode || job.authorizationMode) !== "web" && <button type="button" className="secondary-button" onClick={onConvert} title="将授权凭据送入格式转换"><FileText size={15} />转格式</button>}
+          {sub2apiUploadAvailable && job.canDownload && (job.resultAuthorizationMode || job.authorizationMode) !== "web" && <button type="button" className="secondary-button" onClick={onUpload} disabled={submitting} title="上传到已配置的 Sub2API 号池"><Send size={16} />上传</button>}
+          {regenerateAvailable && job.canRegenerate && authorizationMode !== "web" && job.authorizationMode !== "web" && job.resultAuthorizationMode !== "web" && <button type="button" className="regenerate-button" onClick={() => void regenerate()} disabled={submitting} title="重新授权：优先使用刷新令牌，失效后自动重新登录">{submitting ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}刷新授权</button>}
           {forceReloginAvailable && job.canForceRelogin && <button type="button" className="relogin-button" onClick={() => void forceRelogin()} disabled={submitting} title="跳过刷新令牌和旧检查点，完整重新登录后自动授权">{submitting ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}重新登录</button>}
           {totpSetupAvailable && job.canSetupTotp && <button type="button" className="icon-button" onClick={() => void setupTotp()} disabled={submitting} title="设置 2FA"><ShieldCheck size={16} /></button>}
           {passwordAddAvailable && job.canAddPassword && <button type="button" className="icon-button" onClick={() => void addPassword()} disabled={submitting} title="添加密码"><KeyRound size={16} /></button>}
@@ -332,7 +406,7 @@ export function JobRowWithLogs(props) {
   return (
     <>
       <JobRow {...props} />
-      {props.expanded && <tr className="log-row"><td colSpan="7"><JobLogs jobId={props.job.id} /></td></tr>}
+      {props.expanded && <tr className="log-row"><td colSpan="7"><JobLogs jobId={props.job.id} active={!TERMINAL_JOB_STATUSES.includes(props.job.status)} /></td></tr>}
     </>
   );
 }

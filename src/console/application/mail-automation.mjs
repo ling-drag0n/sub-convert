@@ -2,16 +2,20 @@ import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fetchMailboxOtpCandidates, filterMailboxOtpCandidatesByRequestTime } from "../../mail-otp.mjs";
 import { normalizeMailRequestConfig, validMailUrl } from "../domain/mail-config.mjs";
-import { appendJobLog, httpError } from "../domain/job-policy.mjs";
+import { appendJobLog } from "../domain/job-policy.mjs";
 import { touchJob } from "../domain/job-state.mjs";
+import { assertJobMailIntegration } from "../domain/integration-policy.mjs";
 
-function safeMailError(error) {
-  return String(error?.message || "读取收码接口失败")
-    .replace(/https?:\/\/\S+/gi, "<已隐藏接口地址>").slice(0, 180);
+function safeMailError(error, headers = {}) {
+  let message = String(error?.message || "读取收码接口失败");
+  for (const rawValue of Object.values(headers)) {
+    const value = String(rawValue || "");
+    if (value) message = message.split(value).join("<已隐藏请求头>");
+  }
+  return message.replace(/https?:\/\/\S+/gi, "<已隐藏接口地址>").slice(0, 180);
 }
 
-export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeoutMs = 600_000, fetchForJob = () => globalThis.fetch }) {
-  let config = { method: "GET", url: null, headers: {} };
+export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeoutMs = 600_000, fetchForRequest = () => globalThis.fetch }) {
   let closed = false;
   const requests = new Map();
   const pending = new Set();
@@ -22,28 +26,34 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     return promise;
   }
 
-  function configure(value) {
-    if (closed) throw httpError(503, "控制台正在关闭");
-    config = normalizeMailRequestConfig(value);
-    for (const job of requests.keys()) stop(job);
-    return { method: config.method, urlConfigured: Boolean(config.url), headerCount: Object.keys(config.headers).length };
+  function contextFor(job) {
+    const integration = job?.mailIntegration;
+    assertJobMailIntegration(job);
+    const source = integration?.source || "personal";
+    const config = normalizeMailRequestConfig(integration?.config);
+    const configured = validMailUrl(config.url) && (
+      (config.method === "POST" && Boolean(job.mailRequestBody))
+      || job.mailApiUrl === config.url
+    );
+    const personalAccountTarget = source === "personal"
+      && config.method === "GET" && !config.url && validMailUrl(job.mailApiUrl);
+    const useConfiguredHeaders = configured || personalAccountTarget;
+    return Object.freeze({
+      source,
+      method: configured ? config.method : "GET",
+      url: configured ? config.url : validMailUrl(job.mailApiUrl) ? job.mailApiUrl : null,
+      headers: useConfiguredHeaders ? Object.freeze({ ...config.headers }) : Object.freeze({}),
+      body: configured && config.method === "POST" ? job.mailRequestBody || "" : "",
+      configured,
+    });
   }
 
-  function requestFor(job) {
-    if (!usesConfiguredTarget(job)) return { method: "GET", headers: {}, body: "" };
+  function requestFor(context) {
     return {
-      method: config.method, headers: config.headers,
-      body: config.method === "POST" ? job.mailRequestBody || "" : "",
+      method: context.method,
+      headers: context.headers,
+      body: context.body,
     };
-  }
-
-  function urlFor(job) {
-    return usesConfiguredTarget(job) ? config.url : job.mailApiUrl;
-  }
-
-  function usesConfiguredTarget(job) {
-    return validMailUrl(config.url) && (config.method === "POST" && Boolean(job.mailRequestBody)
-      || job.mailApiUrl === config.url);
   }
 
   function stop(job) {
@@ -56,13 +66,15 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
 
   function baseline(job) {
     if (closed) return Promise.resolve();
+    const context = contextFor(job);
     const controller = new AbortController();
     requests.get(job)?.abort();
     requests.set(job, controller);
     return track((async () => {
       try {
-        const candidates = await fetchMailboxOtpCandidates(urlFor(job), {
-          request: requestFor(job), signal: controller.signal, fetchImpl: fetchForJob(job, usesConfiguredTarget(job)),
+        const candidates = await fetchMailboxOtpCandidates(context.url, {
+          request: requestFor(context), signal: controller.signal,
+          fetchImpl: fetchForRequest(context),
         });
         if (controller.signal.aborted) return;
         candidates.forEach((candidate) => job.mailSeenCandidateKeys.add(candidate.key));
@@ -72,7 +84,7 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
       } catch (error) {
         if (controller.signal.aborted) return;
         job.mailStatus = "error";
-        job.mailApiError = safeMailError(error);
+        job.mailApiError = safeMailError(error, context.headers);
         appendJobLog(job, `[mail] 首次读取收码接口失败：${job.mailApiError}\n`);
       } finally {
         if (requests.get(job) === controller) requests.delete(job);
@@ -82,13 +94,14 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
   }
 
   function poll(job) {
-    if (closed || !urlFor(job) || job.mailPollRunning || job.status !== "email_otp") return Promise.resolve();
+    const context = contextFor(job);
+    if (closed || !context.url || job.mailPollRunning || job.status !== "email_otp") return Promise.resolve();
     const controller = new AbortController();
     requests.set(job, controller);
-    return track(runPoll(job, controller));
+    return track(runPoll(job, controller, context));
   }
 
-  async function runPoll(job, controller) {
+  async function runPoll(job, controller, context) {
     const token = crypto.randomUUID();
     const startedAt = Date.now();
     const current = () => !controller.signal.aborted && job.mailPollToken === token
@@ -102,8 +115,9 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
       while (current() && Date.now() - startedAt < timeoutMs) {
         try {
           const candidates = filterMailboxOtpCandidatesByRequestTime(
-            await fetchMailboxOtpCandidates(urlFor(job), {
-              request: requestFor(job), signal: controller.signal, fetchImpl: fetchForJob(job, usesConfiguredTarget(job)),
+            await fetchMailboxOtpCandidates(context.url, {
+              request: requestFor(context), signal: controller.signal,
+              fetchImpl: fetchForRequest(context),
             }), job.mailOtpRequestedAt,
           );
           if (!current()) return;
@@ -123,7 +137,7 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
         } catch (error) {
           if (!current()) return;
           job.mailStatus = "error";
-          job.mailApiError = safeMailError(error);
+          job.mailApiError = safeMailError(error, context.headers);
           touchJob(job);
         }
         await delay(pollIntervalMs, undefined, { signal: controller.signal });
@@ -152,5 +166,5 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     while (pending.size) await Promise.allSettled([...pending]);
   }
 
-  return { configure, getConfig: () => config, baseline, poll, stop, close };
+  return { baseline, poll, stop, close };
 }

@@ -54,12 +54,12 @@ try {
   assert.equal(login.code, 0, processFailure(login));
   assert.match(login.output, /\[ok\] Password accepted/);
   assert.match(login.output, /\[ok\] 2FA verification accepted/);
-  assert.match(login.output, /\[web\] Select ChatGPT login workspace/);
+  assert.match(login.output, /\[5\/5\] Select workspace/);
   assert.match(login.output, /Saved sub2api import/);
 
   const state = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
   assert.equal(state.chatgptWorkspaceSelected, true);
-  assert.equal(state.workspaceSelectionCount, 2);
+  assert.equal(state.workspaceSelectionCount, 1);
   assert.equal(state.passwordVerifySentinelCount, 0, "test tokens should not call the legacy requirements endpoint");
 
   const exported = JSON.parse(await fs.readFile(outputPath, "utf8"));
@@ -82,11 +82,11 @@ try {
   assert.equal(emailLogin.code, 0, processFailure(emailLogin));
   assert.match(emailLogin.output, /Email OTP page reached/);
   assert.match(emailLogin.output, /\[ok\] 2FA verification accepted/);
-  assert.match(emailLogin.output, /\[web\] Select ChatGPT login workspace/);
+  assert.match(emailLogin.output, /\[5\/5\] Select workspace/);
 
   const stateAfterEmailLogin = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
   assert.equal(stateAfterEmailLogin.chatgptWorkspaceSelected, true);
-  assert.equal(stateAfterEmailLogin.workspaceSelectionCount, 4);
+  assert.equal(stateAfterEmailLogin.workspaceSelectionCount, 2);
 
   const emailExport = JSON.parse(await fs.readFile(emailOutputPath, "utf8"));
   assert.equal(emailExport.accounts?.[0]?.credentials?.email, "email-mfa@example.com");
@@ -106,13 +106,13 @@ try {
   });
 
   assert.equal(skipWorkspaceLogin.code, 0, processFailure(skipWorkspaceLogin));
-  assert.match(skipWorkspaceLogin.output, /\[web\] Workspace page did not include a selectable workspace; skipping selection\./);
-  assert.match(skipWorkspaceLogin.output, /\[ok\] ChatGPT web session cookie received/);
+  assert.doesNotMatch(skipWorkspaceLogin.output, /\[web\]/);
+  assert.doesNotMatch(skipWorkspaceLogin.output, /\[ok\] ChatGPT web session cookie received/);
 
   const stateAfterSkipWorkspace = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
-  assert.equal(stateAfterSkipWorkspace.chatgptLoginComplete, true);
+  assert.equal(stateAfterSkipWorkspace.chatgptLoginComplete, false);
   assert.equal(stateAfterSkipWorkspace.chatgptWorkspaceSelected, false);
-  assert.equal(stateAfterSkipWorkspace.workspaceSelectionCount, 5);
+  assert.equal(stateAfterSkipWorkspace.workspaceSelectionCount, 2);
 
   const skipExport = JSON.parse(await fs.readFile(skipOutputPath, "utf8"));
   assert.equal(skipExport.accounts?.[0]?.credentials?.email, "skip-workspace@example.com");
@@ -132,12 +132,13 @@ try {
   });
 
   assert.equal(directCodexCallback.code, 0, processFailure(directCodexCallback));
-  assert.match(directCodexCallback.output, /phone binding and workspace selection were not requested/);
+  assert.match(directCodexCallback.output, /\[ok\] Codex callback URL:/);
   assert.doesNotMatch(directCodexCallback.output, /\[5\/5\] Select workspace/);
 
   const stateAfterDirectCallback = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
-  assert.equal(stateAfterDirectCallback.chatgptWorkspaceSelected, true);
-  assert.equal(stateAfterDirectCallback.workspaceSelectionCount, 6);
+  assert.equal(stateAfterDirectCallback.chatgptLoginComplete, false);
+  assert.equal(stateAfterDirectCallback.chatgptWorkspaceSelected, false);
+  assert.equal(stateAfterDirectCallback.workspaceSelectionCount, 2);
 
   const directExport = JSON.parse(await fs.readFile(directOutputPath, "utf8"));
   assert.equal(directExport.accounts?.[0]?.credentials?.email, "direct-codex-callback@example.com");

@@ -1,7 +1,23 @@
-const MAX_RELOGIN_CONCURRENCY = 2;
+export function parseReloginConcurrency(value) {
+  const numeric = typeof value === "number"
+    ? value
+    : Number(String(value ?? "").trim());
+  return Number.isSafeInteger(numeric) && numeric >= 1 ? numeric : null;
+}
 
 export function normalizeReloginConcurrency(value) {
-  return Number(value) === MAX_RELOGIN_CONCURRENCY ? MAX_RELOGIN_CONCURRENCY : 1;
+  const parsed = parseReloginConcurrency(value);
+  if (parsed !== null) return parsed;
+  throw new TypeError("并发数必须是大于等于 1 的整数");
+}
+
+export function resolveConcurrencyLimit(access, operation) {
+  const globalLimit = access.limits?.[operation === "relogin" ? "protocol" : "network"];
+  const workspaceLimit = access.identity?.kind === "visitor"
+    ? access.limits?.guestConcurrency
+    : access.identity?.maxConcurrency;
+  const limits = [globalLimit, workspaceLimit].map(parseReloginConcurrency).filter((value) => value !== null);
+  return limits.length ? Math.min(...limits) : undefined;
 }
 
 const createAbortError = () => new DOMException("Aborted", "AbortError");

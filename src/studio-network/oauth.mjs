@@ -3,6 +3,7 @@ import {
   jsonObject,
   text,
 } from "./errors.mjs";
+import { withOAuthRefreshLock } from "../oauth-refresh-lock.mjs";
 
 const DEFAULT_OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const DEFAULT_OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -36,6 +37,7 @@ function normalizeRefreshBody(body) {
 
 export function createOAuthService({ env, postJson }) {
   async function refresh(body, { signal } = {}) {
+    signal?.throwIfAborted();
     const input = normalizeRefreshBody(body);
     const endpoint = input.provider === "openai"
       ? text(env.STUDIO_OPENAI_TOKEN_URL) || DEFAULT_OPENAI_TOKEN_URL
@@ -63,27 +65,43 @@ export function createOAuthService({ env, postJson }) {
       refresh_token: input.refreshToken,
     });
     if (input.scopes.length) params.set("scope", input.scopes.join(" "));
-    const payload = await postJson(endpoint, {
-      body: params,
-      contentType: "application/x-www-form-urlencoded",
-      timeoutMs: Number(env.STUDIO_REFRESH_TIMEOUT_MS) >= 1
-        ? Math.trunc(Number(env.STUDIO_REFRESH_TIMEOUT_MS))
-        : 30_000,
-      headers: { Accept: "application/json" },
-      signal,
+    return withOAuthRefreshLock({
+      endpoint,
+      clientId,
+      refreshToken: input.refreshToken,
+      ...(env.SUB_CONVERT_OAUTH_LOCK_ROOT ? { directory: env.SUB_CONVERT_OAUTH_LOCK_ROOT } : {}),
+    }, async ({ markRequestStarted, markRejected }) => {
+      let payload;
+      signal?.throwIfAborted();
+      markRequestStarted();
+      try {
+        payload = await postJson(endpoint, {
+          body: params,
+          contentType: "application/x-www-form-urlencoded",
+          timeoutMs: Number(env.STUDIO_REFRESH_TIMEOUT_MS) >= 1
+            ? Math.trunc(Number(env.STUDIO_REFRESH_TIMEOUT_MS))
+            : 30_000,
+          headers: { Accept: "application/json" },
+          signal,
+        });
+      } catch (error) {
+        if (error?.status >= 400 && error.status < 500 && error.status !== 408) markRejected();
+        throw error;
+      }
+      if (!text(payload?.access_token)) {
+        throw errorFrom("刷新响应缺少 access_token", {
+          status: 200,
+          code: "invalid_response",
+          retryable: true,
+        });
+      }
+      return payload;
     });
-    if (!text(payload?.access_token)) {
-      throw errorFrom("刷新响应缺少 access_token", {
-        status: 200,
-        code: "invalid_response",
-        retryable: true,
-      });
-    }
-    return payload;
   }
 
   return { refresh };
 }
+
 
 export {
   DEFAULT_OPENAI_CLIENT_ID,

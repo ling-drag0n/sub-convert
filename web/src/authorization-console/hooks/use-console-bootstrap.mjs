@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { bootstrapConsole, subscribeAccess } from "../../api/console-client.mjs";
+import { ensureConsoleSession, subscribeAccess } from "../../api/console-client.mjs";
 
 function visibleFeatures(data) {
   const features = { ...(data?.features || {}) };
@@ -8,6 +8,7 @@ function visibleFeatures(data) {
   if (!enabled("authorization")) {
     features.retry = false;
     features.forceRelogin = false;
+    features.promotions = false;
   }
   if (!enabled("token_refresh")) features.regenerate = false;
   if (!enabled("probe")) features.probe = false;
@@ -38,7 +39,7 @@ export function useConsoleBootstrap() {
   useEffect(() => {
     const controller = new AbortController();
     setState((current) => ({ ...current, loading: true, error: "" }));
-    bootstrapConsole({ signal: controller.signal })
+    ensureConsoleSession({ signal: controller.signal })
       .then((data) => {
         if (controller.signal.aborted) return;
         setState({

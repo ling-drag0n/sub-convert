@@ -1,5 +1,6 @@
 import { escapeHtml } from "../lib/html.mjs";
 import { setDisabled, setHidden, setPressed, setText } from "../core/view-utils.mjs";
+import { summarizePromotion } from "../../lib/promotion-summary.mjs";
 
 function renderFailure(failure) {
   if (!failure) return "";
@@ -78,6 +79,21 @@ function renderProbe(probe) {
     </div>`;
 }
 
+function renderPromotion(promotion, checking = false) {
+  const summary = summarizePromotion(promotion, checking);
+  if (!summary) return "";
+  const { status, label, names, remaining, title } = summary;
+  const content = names.length
+    ? `${names.map(name =>
+         `<span class="relogin-promotion-offer">${escapeHtml(name)}</span>`
+       ).join('<span aria-hidden="true">·</span>')}
+       ${remaining ? `<span class="relogin-promotion-more">+${escapeHtml(remaining)}</span>` : ""}`
+    : `<span class="relogin-promotion-state">${escapeHtml(label)}</span>`;
+  return `
+    <span class="relogin-promotion-result" data-promotion-status="${escapeHtml(status)}"
+      role="group" aria-label="优惠" title="${escapeHtml(title)}">${content}</span>`;
+}
+
 function renderCodeEditor(row) {
   if (row.readinessMode === "conflict") {
     return `<small class="relogin-code-hint">同时发现多种登录字段，请修正输入或手动选择登录方式。</small>`;
@@ -111,18 +127,61 @@ function renderCodeEditor(row) {
     <small class="relogin-code-hint">可留空，默认按 MFA / 2FA 密钥生成</small>`;
 }
 
+function workspaceKindLabel(kind) {
+  if (kind === "organization") return "组织空间";
+  if (kind === "personal") return "个人空间";
+  return "工作区";
+}
+
+function workspaceDisplayLabel(workspace) {
+  if (!workspace) return "未知工作区";
+  return workspace.name || `${workspaceKindLabel(workspace.kind)} · ${workspace.id}`;
+}
+
+function renderWorkspaceSelector(row) {
+  if (!row.result || row.workspaces?.length < 2) return "";
+  const selectedId = row.selectedWorkspaceId || row.workspaceId || "";
+  const currentLabel = row.workspaceLabel || "未知工作区";
+  const sameAsCurrent = selectedId === row.workspaceId;
+  return `
+    <div class="relogin-workspace-control">
+      <p class="relogin-workspace-current" title="${escapeHtml(currentLabel)}">
+        当前生效：<strong>${escapeHtml(currentLabel)}</strong>
+      </p>
+      <label class="relogin-workspace-field">
+        <span>选择空间</span>
+        <select data-relogin-workspace="${escapeHtml(row.uid)}"
+          aria-label="${escapeHtml(`${row.email} 选择工作区`)}"
+          ${row.operationBusy ? "disabled" : ""}>
+          ${row.workspaces.map(workspace => `
+            <option value="${escapeHtml(workspace.id)}"
+              ${workspace.id === selectedId ? "selected" : ""}>
+              ${escapeHtml(workspaceDisplayLabel(workspace))}
+            </option>`).join("")}
+        </select>
+      </label>
+      <button class="button button-secondary relogin-workspace-button" type="button"
+        data-relogin-action="workspace" data-uid="${escapeHtml(row.uid)}"
+        data-workspace-id="${escapeHtml(selectedId)}"
+        ${row.operationBusy || row.workspaceSwitchBusy || sameAsCurrent ? "disabled" : ""}>
+        获取授权
+      </button>
+    </div>`;
+}
+
 function renderRow(row) {
   const readinessText = row.result
     ? " · 登录资料已从内存清理"
     : row.ready
-      ? " · 已就绪"
+      ? " · 资料就绪"
       : ` · 缺少 ${escapeHtml(row.missing.join("、"))}`;
   const actionButtons = `
     ${
       row.canCancel
         ? `<button class="icon-button small danger-action" type="button"
              data-relogin-action="cancel" data-uid="${escapeHtml(row.uid)}"
-             title="取消当前任务" aria-label="取消当前任务">×</button>`
+             title="${escapeHtml(row.cancelLabel || "取消当前任务")}"
+             aria-label="${escapeHtml(row.cancelLabel || "取消当前任务")}">×</button>`
         : ""
     }
     <button class="icon-button small" type="button" data-relogin-action="run"
@@ -135,12 +194,16 @@ function renderRow(row) {
       )}" aria-label="下载重登结果" ${row.canExport && !row.operationBusy ? "" : "disabled"}>↓</button>
     ${
       row.result
-        ? `<button class="icon-button small" type="button" data-relogin-action="probe"
+        ? `${row.canCheckPromotion
+          ? `<button class="icon-button small" type="button" data-relogin-action="promotions"
+             data-uid="${escapeHtml(row.uid)}" title="检测优惠 / 试用" aria-label="检测优惠 / 试用"
+             ${row.operationBusy || row.promotionChecking ? "disabled" : ""}>🎁</button>`
+          : ""}
+          ${row.authorizationMode !== "web"
+          ? `<button class="icon-button small" type="button" data-relogin-action="probe"
              data-uid="${escapeHtml(row.uid)}" title="测活" aria-label="测活此账号"
-             ${row.operationBusy ? "disabled" : ""}>◉</button>
-           <button class="icon-button small" type="button" data-relogin-action="open-security-settings"
-             data-uid="${escapeHtml(row.uid)}" title="打开官方远端会话管理"
-             aria-label="打开官方远端会话管理" ${row.operationBusy ? "disabled" : ""}>⚿</button>`
+             ${row.operationBusy ? "disabled" : ""}>◉</button>`
+          : ""}`
         : ""
     }
     <button class="icon-button small danger-action" type="button" data-relogin-action="remove"
@@ -150,20 +213,29 @@ function renderRow(row) {
     <tr>
       <td><div class="account-cell">
         ${
-          row.result
-            ? `<input class="relogin-probe-row-selection" type="checkbox"
-                 data-probe-select="${escapeHtml(row.uid)}"
-                 aria-label="${escapeHtml(`选择 ${row.email} 测活`)}"
-                 ${row.selected ? "checked" : ""}
-                 ${row.operationBusy ? "disabled" : ""} />`
+          row.selectable
+            ? `<label class="relogin-row-selection"
+                 title="${row.authorizationMode === "web" ? "选择后可复制 Session / AT 或检测优惠" : "选择后可复制 AT 或测活"}">
+                 <input type="checkbox"
+                   data-relogin-select="${escapeHtml(row.uid)}"
+                   aria-label="${escapeHtml(`选择 ${row.email}`)}"
+                   ${row.selected ? "checked" : ""}
+                   ${row.operationBusy ? "disabled" : ""} />
+                 <span aria-hidden="true">选择</span>
+               </label>`
             : ""
         }
         <span class="account-avatar">${escapeHtml(row.email.slice(0, 1).toUpperCase())}</span>
         <span class="account-copy"><strong title="${escapeHtml(row.email)}">${escapeHtml(row.email)}</strong>
-          <small>${escapeHtml(row.accountId || "未指定上下文")}</small></span>
+          ${renderPromotion(row.promotion, row.promotionChecking)}
+          <span class="relogin-account-meta">
+            ${row.result ? `<small class="source-badge">${escapeHtml(row.authorizationLabel || "完整 OAuth")}</small>` : ""}
+            <small class="relogin-account-context" title="${escapeHtml(row.accountId)}">${escapeHtml(row.accountId || (row.result ? "" : "未指定上下文"))}</small>
+          </span>
+        </span>
       </div></td>
       <td><span class="source-badge" title="${escapeHtml(row.sourcePath)}">${escapeHtml(row.sourceName)}</span></td>
-      <td><span class="relogin-readiness"><strong>${escapeHtml(row.modeLabel)}</strong>${readinessText}</span>${renderCodeEditor(row)}</td>
+      <td><span class="relogin-readiness"><strong>${escapeHtml(row.modeLabel)}</strong>${readinessText}</span>${renderCodeEditor(row)}${renderWorkspaceSelector(row)}</td>
       <td><div class="credential-status">
         <span class="status-badge status-${row.tone}" title="${escapeHtml(
           row.failure?.reason || row.message || row.statusLabel
@@ -199,6 +271,22 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
     if (elements.reloginModeHint) elements.reloginModeHint.dataset.tone = model.modeHintTone || "ok";
   }
 
+  function renderAuthorizationModeControls(model = {}) {
+    for (const button of query("[data-authorization-mode]")) {
+      const active = button.dataset.authorizationMode === model.authorizationMode;
+      button.classList.toggle("is-active", active);
+      setPressed(button, active);
+      button.setAttribute("aria-checked", String(active));
+      button.tabIndex = active ? 0 : -1;
+      setDisabled(button, model.controlsDisabled);
+    }
+    setText(
+      elements.reloginAuthorizationHint,
+      model.authorizationModes?.[model.authorizationMode]?.hint ||
+        "选择授权目标"
+    );
+  }
+
   function renderExportControls(model = {}) {
     for (const option of query("#relogin-export-format option")) {
       option.disabled = Boolean(model.disabledFormats?.includes(option.value));
@@ -212,6 +300,45 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
       elements.reloginExportFormat.value = model.exportFormat;
     }
     setDisabled(elements.downloadReloginResults, model.downloadDisabled);
+    setDisabled(elements.copyReloginSession, model.copySessionDisabled);
+    setDisabled(elements.copyReloginAccessToken, model.copyAccessTokenDisabled);
+    setText(
+      elements.copyReloginSession?.querySelector("span"),
+      model.copySessionCount ? `复制 Session (${model.copySessionCount})` : "复制 Session"
+    );
+    setText(
+      elements.copyReloginAccessToken?.querySelector("span"),
+      model.copyAccessTokenCount ? `复制 AT (${model.copyAccessTokenCount})` : "复制 AT"
+    );
+  }
+
+  function renderPromotionControls(model = {}) {
+    if (elements.reloginPromotionStatus) {
+      elements.reloginPromotionStatus.value = model.promotionStatus || "";
+      setDisabled(elements.reloginPromotionStatus, model.controlsDisabled);
+    }
+    if (elements.reloginPromotionOffer) {
+      const current = model.promotionOffer || "";
+      const offers = (model.promotionOffers || []).filter((offer) => offer?.value);
+      elements.reloginPromotionOffer.innerHTML = [
+        `<option value="">全部活动</option>`,
+        ...(current && !offers.some(({ value }) => value === current)
+          ? [`<option value="${escapeHtml(current)}" disabled>所选活动暂无匹配</option>`] : []),
+        ...offers.map((offer) =>
+          `<option value="${escapeHtml(offer.value)}">${escapeHtml(offer.label)}</option>`
+        ),
+      ].join("");
+      elements.reloginPromotionOffer.value = current;
+      setDisabled(
+        elements.reloginPromotionOffer,
+        Boolean(model.controlsDisabled) || (!offers.length && !current)
+      );
+    }
+    setDisabled(elements.checkReloginPromotions, Boolean(model.promotionCheckDisabled));
+    setText(
+      elements.checkReloginPromotions?.querySelector("span"),
+      model.promotionSelectedCount ? `检测优惠 (${model.promotionSelectedCount})` : "检测优惠"
+    );
   }
 
   function render(model = {}) {
@@ -225,6 +352,11 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
     setDisabled(elements.stopProbeRelogin, !model.probing);
     setHidden(elements.stopProbeRelogin, !model.probing);
     setHidden(elements.stopRelogin, !model.running || model.probing);
+    if (elements.stopRelogin) {
+      const label = model.promotionChecking ? "停止优惠检测" : "取消当前重登";
+      elements.stopRelogin.setAttribute("aria-label", label);
+      elements.stopRelogin.title = label;
+    }
     setHidden(elements.importCurrentRelogin, Boolean(model.controlsDisabled));
     if (elements.reloginRows) {
       elements.reloginRows.innerHTML = (model.rows || []).map(renderRow).join("");
@@ -233,8 +365,12 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
       elements.reloginInput.value = model.inputValue;
     }
     renderModeControls(model);
+    renderAuthorizationModeControls(model);
     renderExportControls(model);
+    renderPromotionControls(model);
     setHidden(elements.reloginEmpty, Boolean(model.candidateCount));
+    setText(elements.reloginEmpty?.querySelector("span"),
+      model.promotionFiltered ? "当前优惠筛选没有匹配结果" : "等待重登账号");
     setDisabled(elements.reloginConcurrency, model.controlsDisabled);
     setDisabled(elements.reloginProbeModel, model.controlsDisabled);
     setDisabled(elements.reloginProbeConcurrency, model.controlsDisabled);
@@ -244,10 +380,22 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
     if (elements.reloginProbeConcurrency && model.probeConcurrency != null) {
       elements.reloginProbeConcurrency.value = String(model.probeConcurrency);
     }
-    if (elements.reloginProbeSelectAll) {
-      setDisabled(elements.reloginProbeSelectAll, model.selectAllDisabled);
-      elements.reloginProbeSelectAll.checked = Boolean(model.selectAllChecked);
-      elements.reloginProbeSelectAll.indeterminate = Boolean(model.selectAllIndeterminate);
+    for (const [control, hint, limit] of [
+      [elements.reloginConcurrency, elements.reloginConcurrencyLimit, model.concurrencyLimit],
+      [elements.reloginProbeConcurrency, elements.reloginProbeConcurrencyLimit, model.probeConcurrencyLimit],
+    ]) {
+      if (!control) continue;
+      if (limit) control.max = String(limit);
+      else control.removeAttribute("max");
+      control.title = limit
+        ? `当前工作区最多同时执行 ${limit} 个；共享名额由服务器最终调度`
+        : "填写正整数；实际执行受服务端队列约束";
+      setText(hint, limit ? `当前工作区上限 ${limit}` : "上限由服务端队列决定");
+    }
+    if (elements.reloginSelectAll) {
+      setDisabled(elements.reloginSelectAll, model.selectAllDisabled);
+      elements.reloginSelectAll.checked = Boolean(model.selectAllChecked);
+      elements.reloginSelectAll.indeterminate = Boolean(model.selectAllIndeterminate);
     }
     for (const element of [
       elements.pickReloginFiles,
@@ -262,7 +410,7 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
     }
     setText(
       elements.probeReloginSelected?.querySelector("span"),
-      model.selectedCount ? `测活所选 (${model.selectedCount})` : "测活所选"
+      model.selectedProbeCount ? `测活所选 (${model.selectedProbeCount})` : "测活所选"
     );
     setText(elements.startRelogin?.querySelector("span"), model.startLabel || "开始重登");
   }

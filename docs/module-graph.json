@@ -1,19 +1,19 @@
 {
   "status": "passed",
-  "modules": 155,
-  "localDependencies": 287,
+  "modules": 177,
+  "localDependencies": 379,
   "entries": {
-    "src/console/application.mjs": 293,
-    "src/console-server.mjs": 17,
-    "web/src/AuthorizationConsole.jsx": 250,
-    "web/src/studio/workspace-controller.mjs": 248
+    "src/console/application.mjs": 290,
+    "src/console-server.mjs": 40,
+    "web/src/AuthorizationConsole.jsx": 247,
+    "web/src/studio/workspace-controller.mjs": 250
   },
   "cycles": 0,
   "unresolvedImports": 0,
   "invalidNamedImports": 0,
   "domainBoundaryViolations": 0,
   "unreachableProductModules": 0,
-  "generatedAt": "2026-12-06T22:56:32.433Z",
+  "generatedAt": "2026-12-08T15:42:14.521Z",
   "entryPoints": [
     "src/console-server.mjs",
     "web/src/main.jsx",
@@ -59,7 +59,7 @@
     },
     {
       "file": "shared/access-contract.mjs",
-      "lines": 29,
+      "lines": 32,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -83,6 +83,20 @@
       ]
     },
     {
+      "file": "shared/proxy-pool.mjs",
+      "lines": 84,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "MAX_PROXY_POOL_SIZE",
+        "normalizeProxyPoolText",
+        "parseProxyPool",
+        "proxyHasSid",
+        "proxyLabel",
+        "resolveAuthorizationProxyPool"
+      ]
+    },
+    {
       "file": "src/access/network-admission.mjs",
       "lines": 201,
       "reachable": true,
@@ -93,11 +107,12 @@
     },
     {
       "file": "src/access/service.mjs",
-      "lines": 1062,
+      "lines": 1096,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",
-        "src/console/domain/job-policy.mjs",
+        "shared/proxy-pool.mjs",
+        "src/browser-profile.mjs",
         "src/console/domain/mail-config.mjs",
         "src/console/domain/sub2api-config.mjs",
         "src/fingerprint-profiles.mjs",
@@ -109,8 +124,21 @@
       ]
     },
     {
+      "file": "src/browser-profile.mjs",
+      "lines": 85,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "canonicalBrowserProfile",
+        "compareBrowserProfiles",
+        "isConcreteBrowserProfile",
+        "latestProfilesByFamily",
+        "parseBrowserProfile"
+      ]
+    },
+    {
       "file": "src/console-server.mjs",
-      "lines": 17,
+      "lines": 40,
       "reachable": true,
       "dependencies": [
         "src/console/application.mjs",
@@ -120,17 +148,19 @@
     },
     {
       "file": "src/console/application.mjs",
-      "lines": 293,
+      "lines": 290,
       "reachable": true,
       "dependencies": [
         "shared/auth-contract.mjs",
         "src/access/network-admission.mjs",
         "src/access/service.mjs",
         "src/console/application/input-parser.mjs",
+        "src/console/application/integration-settings.mjs",
         "src/console/application/job-locks.mjs",
         "src/console/application/job-outcomes.mjs",
         "src/console/application/job-service.mjs",
         "src/console/application/mail-automation.mjs",
+        "src/console/application/proxy-pool-probe.mjs",
         "src/console/application/sms-automation.mjs",
         "src/console/application/sub2api-service.mjs",
         "src/console/config.mjs",
@@ -145,9 +175,9 @@
         "src/console/infrastructure/database-monitor-store.mjs",
         "src/console/infrastructure/database.mjs",
         "src/console/infrastructure/http-server.mjs",
+        "src/console/infrastructure/integration-fetch.mjs",
         "src/console/infrastructure/job-record-store.mjs",
         "src/console/infrastructure/job-repository.mjs",
-        "src/console/infrastructure/mailbox-fetch.mjs",
         "src/console/infrastructure/protocol-runner.mjs",
         "src/console/infrastructure/secret-box.mjs",
         "src/redact.mjs",
@@ -162,9 +192,10 @@
     },
     {
       "file": "src/console/application/auxiliary-jobs.mjs",
-      "lines": 347,
+      "lines": 354,
       "reachable": true,
       "dependencies": [
+        "src/console/application/integration-settings.mjs",
         "src/console/domain/job-policy.mjs",
         "src/console/domain/job-state.mjs",
         "src/console/infrastructure/files.mjs"
@@ -175,7 +206,7 @@
     },
     {
       "file": "src/console/application/input-parser.mjs",
-      "lines": 390,
+      "lines": 388,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -184,10 +215,26 @@
       ]
     },
     {
-      "file": "src/console/application/job-commands.mjs",
-      "lines": 348,
+      "file": "src/console/application/integration-settings.mjs",
+      "lines": 65,
       "reachable": true,
       "dependencies": [
+        "src/console/domain/job-policy.mjs",
+        "src/console/domain/mail-config.mjs",
+        "src/console/domain/sub2api-config.mjs",
+        "src/sms-providers.mjs"
+      ],
+      "exports": [
+        "createIntegrationSettings",
+        "updateJobMailIntegration"
+      ]
+    },
+    {
+      "file": "src/console/application/job-commands.mjs",
+      "lines": 373,
+      "reachable": true,
+      "dependencies": [
+        "src/console/application/integration-settings.mjs",
         "src/console/domain/job-policy.mjs",
         "src/console/domain/job-state.mjs",
         "src/console/infrastructure/files.mjs",
@@ -199,15 +246,16 @@
     },
     {
       "file": "src/console/application/job-execution.mjs",
-      "lines": 923,
+      "lines": 926,
       "reachable": true,
       "dependencies": [
+        "shared/proxy-pool.mjs",
         "src/console/application/protocol-observer.mjs",
         "src/console/domain/job-policy.mjs",
         "src/console/domain/job-state.mjs",
         "src/console/infrastructure/files.mjs",
         "src/job-output.mjs",
-        "src/tls-transport.mjs"
+        "src/proxy-pool.mjs"
       ],
       "exports": [
         "createJobExecution"
@@ -215,7 +263,7 @@
     },
     {
       "file": "src/console/application/job-factory.mjs",
-      "lines": 185,
+      "lines": 187,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs"
@@ -260,19 +308,22 @@
     },
     {
       "file": "src/console/application/job-service.mjs",
-      "lines": 446,
+      "lines": 547,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",
+        "shared/proxy-pool.mjs",
         "src/console/application/auxiliary-jobs.mjs",
         "src/console/application/input-parser.mjs",
+        "src/console/application/integration-settings.mjs",
         "src/console/application/job-commands.mjs",
         "src/console/application/job-execution.mjs",
         "src/console/application/job-factory.mjs",
         "src/console/application/job-queue.mjs",
         "src/console/domain/job-policy.mjs",
         "src/console/domain/job-state.mjs",
-        "src/console/domain/job-view.mjs"
+        "src/console/domain/job-view.mjs",
+        "src/console/domain/mail-config.mjs"
       ],
       "exports": [
         "createJobService"
@@ -280,7 +331,7 @@
     },
     {
       "file": "src/console/application/mail-automation.mjs",
-      "lines": 156,
+      "lines": 168,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -294,7 +345,7 @@
     },
     {
       "file": "src/console/application/protocol-observer.mjs",
-      "lines": 257,
+      "lines": 245,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -305,12 +356,26 @@
       ]
     },
     {
+      "file": "src/console/application/proxy-pool-probe.mjs",
+      "lines": 285,
+      "reachable": true,
+      "dependencies": [
+        "shared/proxy-pool.mjs",
+        "src/proxy-pool.mjs",
+        "src/tls-transport.mjs"
+      ],
+      "exports": [
+        "createProxyPoolProbe"
+      ]
+    },
+    {
       "file": "src/console/application/sms-automation.mjs",
-      "lines": 260,
+      "lines": 264,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
         "src/console/domain/job-state.mjs",
+        "src/console/infrastructure/integration-fetch.mjs",
         "src/sms-providers.mjs"
       ],
       "exports": [
@@ -320,11 +385,12 @@
     },
     {
       "file": "src/console/application/sub2api-service.mjs",
-      "lines": 630,
+      "lines": 642,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
         "src/console/domain/sub2api-config.mjs",
+        "src/console/infrastructure/integration-fetch.mjs",
         "src/console/infrastructure/sub2api-client.mjs"
       ],
       "exports": [
@@ -343,9 +409,10 @@
     },
     {
       "file": "src/console/domain/job-policy.mjs",
-      "lines": 151,
+      "lines": 142,
       "reachable": true,
       "dependencies": [
+        "shared/proxy-pool.mjs",
         "src/console/domain/job-state.mjs",
         "src/redact.mjs"
       ],
@@ -394,7 +461,7 @@
     },
     {
       "file": "src/console/domain/job-view.mjs",
-      "lines": 42,
+      "lines": 46,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs",
@@ -407,7 +474,7 @@
     },
     {
       "file": "src/console/domain/mail-config.mjs",
-      "lines": 46,
+      "lines": 49,
       "reachable": true,
       "dependencies": [
         "src/console/domain/job-policy.mjs"
@@ -419,7 +486,7 @@
     },
     {
       "file": "src/console/domain/sub2api-config.mjs",
-      "lines": 141,
+      "lines": 144,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -432,9 +499,10 @@
     },
     {
       "file": "src/console/http/console-api.mjs",
-      "lines": 159,
+      "lines": 208,
       "reachable": true,
       "dependencies": [
+        "src/console/application/integration-settings.mjs",
         "src/console/http/responses.mjs",
         "src/sms-providers.mjs"
       ],
@@ -467,7 +535,7 @@
     },
     {
       "file": "src/console/infrastructure/access-store.mjs",
-      "lines": 289,
+      "lines": 304,
       "reachable": true,
       "dependencies": [
         "src/console/infrastructure/database-values.mjs"
@@ -577,6 +645,16 @@
       ]
     },
     {
+      "file": "src/console/infrastructure/integration-fetch.mjs",
+      "lines": 76,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "createIntegrationFetch",
+        "isPublicAddress"
+      ]
+    },
+    {
       "file": "src/console/infrastructure/job-record-store.mjs",
       "lines": 290,
       "reachable": true,
@@ -594,16 +672,6 @@
       "dependencies": [],
       "exports": [
         "createJobRepository"
-      ]
-    },
-    {
-      "file": "src/console/infrastructure/mailbox-fetch.mjs",
-      "lines": 74,
-      "reachable": true,
-      "dependencies": [],
-      "exports": [
-        "createMailboxFetch",
-        "isPublicAddress"
       ]
     },
     {
@@ -691,18 +759,23 @@
     },
     {
       "file": "src/environment-identity.mjs",
-      "lines": 257,
+      "lines": 330,
       "reachable": true,
-      "dependencies": [],
+      "dependencies": [
+        "src/browser-profile.mjs"
+      ],
       "exports": [
+        "browserHeadersForIdentity",
         "createAttemptIdentity"
       ]
     },
     {
       "file": "src/fingerprint-profiles.mjs",
-      "lines": 122,
+      "lines": 112,
       "reachable": true,
-      "dependencies": [],
+      "dependencies": [
+        "src/browser-profile.mjs"
+      ],
       "exports": [
         "DEFAULT_FINGERPRINT_SETTINGS",
         "buildFingerprintProfileRows",
@@ -763,13 +836,28 @@
     },
     {
       "file": "src/protocol-login.mjs",
-      "lines": 2578,
+      "lines": 2788,
       "reachable": false,
       "dependencies": [
+        "shared/proxy-pool.mjs",
         "src/environment-identity.mjs",
         "src/tls-transport.mjs"
       ],
       "exports": []
+    },
+    {
+      "file": "src/proxy-pool.mjs",
+      "lines": 64,
+      "reachable": true,
+      "dependencies": [
+        "shared/proxy-pool.mjs"
+      ],
+      "exports": [
+        "createProxyPoolAllocator",
+        "materializeProxy",
+        "proxySupportsSessionRotation",
+        "rotateProxySession"
+      ]
     },
     {
       "file": "src/redact.mjs",
@@ -814,7 +902,7 @@
     },
     {
       "file": "src/studio-compat.mjs",
-      "lines": 348,
+      "lines": 350,
       "reachable": true,
       "dependencies": [
         "shared/auth-contract.mjs",
@@ -913,10 +1001,12 @@
     },
     {
       "file": "src/tls-transport.mjs",
-      "lines": 774,
+      "lines": 680,
       "reachable": true,
       "dependencies": [
-        "src/environment-identity.mjs"
+        "src/browser-profile.mjs",
+        "src/environment-identity.mjs",
+        "src/proxy-pool.mjs"
       ],
       "exports": [
         "DirectTlsProfileCatalog",
@@ -939,10 +1029,12 @@
     },
     {
       "file": "web/src/access-launcher.mjs",
-      "lines": 105,
+      "lines": 272,
       "reachable": true,
       "dependencies": [
-        "web/src/api/console-client.mjs"
+        "shared/access-contract.mjs",
+        "web/src/api/console-client.mjs",
+        "web/src/ui/feedback-dom.mjs"
       ],
       "exports": [
         "mountAccessLauncher"
@@ -950,16 +1042,135 @@
     },
     {
       "file": "web/src/admin-console.jsx",
-      "lines": 646,
+      "lines": 1148,
       "reachable": true,
       "dependencies": [
         "shared/access-contract.mjs",
-        "web/src/api/console-client.mjs"
+        "web/src/admin/admin-keys.jsx",
+        "web/src/admin/admin-model.mjs",
+        "web/src/admin/admin-operations.jsx",
+        "web/src/admin/admin-settings.jsx",
+        "web/src/admin/admin-ui.jsx",
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/model/jobs.mjs",
+        "web/src/ui/Feedback.jsx",
+        "web/src/ui/use-theme.mjs"
       ],
       "exports": [
         "AdminConsole",
         "default",
         "mountAdminConsole"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-job-editor.jsx",
+      "lines": 154,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/hooks/use-request-registry.mjs",
+        "web/src/ui/Feedback.jsx",
+        "web/src/ui/ProxyPoolInput.jsx"
+      ],
+      "exports": [
+        "AdminJobEditor"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-jobs.jsx",
+      "lines": 162,
+      "reachable": true,
+      "dependencies": [
+        "web/src/admin/admin-job-editor.jsx",
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/adapters/downloads.mjs",
+        "web/src/authorization-console/components/JobBadges.jsx",
+        "web/src/authorization-console/hooks/use-request-registry.mjs",
+        "web/src/authorization-console/model/formatting.mjs",
+        "web/src/authorization-console/model/jobs.mjs",
+        "web/src/ui/Feedback.jsx",
+        "web/src/ui/JobLogs.jsx"
+      ],
+      "exports": [
+        "AdminJobsPanel"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-keys.jsx",
+      "lines": 341,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs",
+        "web/src/admin/admin-model.mjs",
+        "web/src/ui/Feedback.jsx"
+      ],
+      "exports": [
+        "CreateKeyPanel",
+        "KeyEditor",
+        "KeyListPanel"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-model.mjs",
+      "lines": 201,
+      "reachable": true,
+      "dependencies": [
+        "shared/proxy-pool.mjs"
+      ],
+      "exports": [
+        "ADMIN_VIEWS",
+        "LIMIT_FIELDS",
+        "SETTINGS_SECTIONS",
+        "buildSettingsPayload",
+        "countConfiguredSecrets",
+        "defaultKeyExpiry",
+        "isConfigured",
+        "isoToLocal",
+        "localToIso",
+        "makeSettingsDraft",
+        "settingsDraftSignature",
+        "settingsSectionById"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-operations.jsx",
+      "lines": 52,
+      "reachable": true,
+      "dependencies": [
+        "web/src/admin/admin-jobs.jsx"
+      ],
+      "exports": [
+        "OperationsPanel"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-settings.jsx",
+      "lines": 572,
+      "reachable": true,
+      "dependencies": [
+        "shared/access-contract.mjs",
+        "shared/proxy-pool.mjs",
+        "web/src/admin/admin-model.mjs",
+        "web/src/ui/ProxyPoolInput.jsx"
+      ],
+      "exports": [
+        "AccessPolicyPanel",
+        "SETTINGS_SECTIONS",
+        "SettingsContext",
+        "SettingsForm",
+        "SettingsSaveBar",
+        "SettingsSection"
+      ]
+    },
+    {
+      "file": "web/src/admin/admin-ui.jsx",
+      "lines": 48,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "InlineLoading",
+        "PageHeading",
+        "ThemeToggle"
       ]
     },
     {
@@ -977,7 +1188,7 @@
     },
     {
       "file": "web/src/api/console-client.mjs",
-      "lines": 494,
+      "lines": 509,
       "reachable": true,
       "dependencies": [
         "web/src/lib/job-batches.mjs"
@@ -1022,13 +1233,14 @@
     },
     {
       "file": "web/src/authorization-console/components/AuthorizationDialogs.jsx",
-      "lines": 106,
+      "lines": 111,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/components/BatchDialogs.jsx",
         "web/src/authorization-console/components/MailRequestDialog.jsx",
         "web/src/authorization-console/components/SmsProviderDialog.jsx",
-        "web/src/authorization-console/components/Sub2ApiDialog.jsx"
+        "web/src/authorization-console/components/Sub2ApiDialog.jsx",
+        "web/src/authorization-console/model/formatting.mjs"
       ],
       "exports": [
         "AuthorizationDialogs"
@@ -1055,10 +1267,11 @@
     },
     {
       "file": "web/src/authorization-console/components/ConfigurationPanel.jsx",
-      "lines": 70,
+      "lines": 72,
       "reachable": true,
       "dependencies": [
-        "web/src/authorization-console/model/formatting.mjs"
+        "web/src/authorization-console/model/formatting.mjs",
+        "web/src/ui/AuthorizationProxyInput.jsx"
       ],
       "exports": [
         "ConfigurationPanel"
@@ -1066,7 +1279,7 @@
     },
     {
       "file": "web/src/authorization-console/components/JobBadges.jsx",
-      "lines": 63,
+      "lines": 65,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -1075,28 +1288,17 @@
       ]
     },
     {
-      "file": "web/src/authorization-console/components/JobLogs.jsx",
-      "lines": 45,
-      "reachable": true,
-      "dependencies": [
-        "web/src/api/console-client.mjs"
-      ],
-      "exports": [
-        "JobLogs"
-      ]
-    },
-    {
       "file": "web/src/authorization-console/components/JobRow.jsx",
-      "lines": 338,
+      "lines": 339,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
         "web/src/authorization-console/adapters/downloads.mjs",
         "web/src/authorization-console/components/JobBadges.jsx",
-        "web/src/authorization-console/components/JobLogs.jsx",
         "web/src/authorization-console/model/formatting.mjs",
         "web/src/authorization-console/model/jobs.mjs",
-        "web/src/authorization-console/model/settings.mjs"
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/ui/JobLogs.jsx"
       ],
       "exports": [
         "JobRow",
@@ -1105,7 +1307,7 @@
     },
     {
       "file": "web/src/authorization-console/components/JobTable.jsx",
-      "lines": 86,
+      "lines": 88,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/components/JobRow.jsx"
@@ -1116,7 +1318,7 @@
     },
     {
       "file": "web/src/authorization-console/components/MailRequestDialog.jsx",
-      "lines": 40,
+      "lines": 63,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -1143,7 +1345,7 @@
     },
     {
       "file": "web/src/authorization-console/components/SmsProviderDialog.jsx",
-      "lines": 86,
+      "lines": 101,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/model/settings.mjs",
@@ -1155,7 +1357,7 @@
     },
     {
       "file": "web/src/authorization-console/components/Sub2ApiDialog.jsx",
-      "lines": 109,
+      "lines": 124,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/model/settings.mjs"
@@ -1189,7 +1391,7 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-job-actions.mjs",
-      "lines": 40,
+      "lines": 42,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/hooks/use-job-bulk-actions.mjs",
@@ -1214,7 +1416,7 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-job-command-actions.mjs",
-      "lines": 223,
+      "lines": 232,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
@@ -1227,7 +1429,7 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-job-creation.mjs",
-      "lines": 99,
+      "lines": 110,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
@@ -1275,11 +1477,11 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-mail-settings.mjs",
-      "lines": 150,
+      "lines": 122,
       "reachable": true,
       "dependencies": [
-        "web/src/api/console-client.mjs",
-        "web/src/authorization-console/model/settings.mjs"
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/personal-settings.mjs"
       ],
       "exports": [
         "useMailSettings"
@@ -1287,7 +1489,7 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-monitor-polling.mjs",
-      "lines": 77,
+      "lines": 84,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
@@ -1308,12 +1510,13 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-settings-controller.mjs",
-      "lines": 26,
+      "lines": 39,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/hooks/use-mail-settings.mjs",
         "web/src/authorization-console/hooks/use-sms-settings.mjs",
-        "web/src/authorization-console/hooks/use-sub2api-settings.mjs"
+        "web/src/authorization-console/hooks/use-sub2api-settings.mjs",
+        "web/src/personal-settings.mjs"
       ],
       "exports": [
         "useSettingsController"
@@ -1321,12 +1524,13 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-sms-settings.mjs",
-      "lines": 224,
+      "lines": 237,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
         "web/src/authorization-console/model/settings.mjs",
-        "web/src/authorization-console/model/sms.mjs"
+        "web/src/authorization-console/model/sms.mjs",
+        "web/src/personal-settings.mjs"
       ],
       "exports": [
         "useSmsSettings"
@@ -1334,12 +1538,14 @@
     },
     {
       "file": "web/src/authorization-console/hooks/use-sub2api-settings.mjs",
-      "lines": 269,
+      "lines": 219,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
         "web/src/authorization-console/hooks/use-monitor-polling.mjs",
-        "web/src/authorization-console/model/settings.mjs"
+        "web/src/authorization-console/model/formatting.mjs",
+        "web/src/authorization-console/model/settings.mjs",
+        "web/src/personal-settings.mjs"
       ],
       "exports": [
         "useSub2ApiSettings"
@@ -1347,11 +1553,12 @@
     },
     {
       "file": "web/src/authorization-console/model/formatting.mjs",
-      "lines": 23,
+      "lines": 36,
       "reachable": true,
       "dependencies": [],
       "exports": [
         "formatDateTime",
+        "formatMonitorResult",
         "formatRelativeMonitorTime"
       ]
     },
@@ -1374,9 +1581,11 @@
     },
     {
       "file": "web/src/authorization-console/model/settings.mjs",
-      "lines": 189,
+      "lines": 186,
       "reachable": true,
-      "dependencies": [],
+      "dependencies": [
+        "shared/proxy-pool.mjs"
+      ],
       "exports": [
         "DEFAULT_MONITOR_STATUS",
         "SMS_PROVIDER_EXTERNAL_LINKS",
@@ -1404,7 +1613,7 @@
     },
     {
       "file": "web/src/AuthorizationConsole.jsx",
-      "lines": 250,
+      "lines": 247,
       "reachable": true,
       "dependencies": [
         "web/src/authorization-console/components/AuthorizationDialogs.jsx",
@@ -1420,7 +1629,9 @@
         "web/src/authorization-console/hooks/use-job-selection.mjs",
         "web/src/authorization-console/hooks/use-settings-controller.mjs",
         "web/src/authorization-console/model/jobs.mjs",
-        "web/src/hooks/use-modal-focus.js"
+        "web/src/hooks/use-modal-focus.js",
+        "web/src/personal-settings.mjs",
+        "web/src/ui/Feedback.jsx"
       ],
       "exports": [
         "default"
@@ -1449,15 +1660,32 @@
     },
     {
       "file": "web/src/main.jsx",
-      "lines": 27,
+      "lines": 33,
       "reachable": true,
       "dependencies": [
         "web/src/access-launcher.mjs",
         "web/src/admin-console.jsx",
         "web/src/studio/advanced-launcher.mjs",
-        "web/src/studio/workspace-controller.mjs"
+        "web/src/studio/views/relogin-proxy.jsx",
+        "web/src/studio/workspace-controller.mjs",
+        "web/src/theme.mjs"
       ],
       "exports": []
+    },
+    {
+      "file": "web/src/personal-settings.mjs",
+      "lines": 121,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "clearPersonalSettings",
+        "personalIntegration",
+        "personalSettingsKey",
+        "readPersonalSettings",
+        "subscribePersonalSettings",
+        "usePersonalSettings",
+        "writePersonalSettings"
+      ]
     },
     {
       "file": "web/src/studio/advanced-launcher.mjs",
@@ -1527,7 +1755,7 @@
     },
     {
       "file": "web/src/studio/api/relogin.mjs",
-      "lines": 218,
+      "lines": 220,
       "reachable": true,
       "dependencies": [
         "web/src/api/studio-client.mjs",
@@ -1592,9 +1820,12 @@
     },
     {
       "file": "web/src/studio/controllers/relogin-controller.mjs",
-      "lines": 1360,
+      "lines": 1413,
       "reachable": true,
       "dependencies": [
+        "shared/proxy-pool.mjs",
+        "web/src/api/console-client.mjs",
+        "web/src/personal-settings.mjs",
         "web/src/studio/api/probe.mjs",
         "web/src/studio/api/relogin.mjs",
         "web/src/studio/controllers/relogin-dialogs.mjs",
@@ -1613,7 +1844,7 @@
     },
     {
       "file": "web/src/studio/controllers/relogin-dialogs.mjs",
-      "lines": 694,
+      "lines": 696,
       "reachable": true,
       "dependencies": [
         "web/src/studio/domain/relogin-input.mjs"
@@ -1686,15 +1917,6 @@
       "dependencies": [],
       "exports": [
         "createWorkspaceLifecycle"
-      ]
-    },
-    {
-      "file": "web/src/studio/core/workspace-notifications.mjs",
-      "lines": 59,
-      "reachable": true,
-      "dependencies": [],
-      "exports": [
-        "createWorkspaceNotifier"
       ]
     },
     {
@@ -1815,7 +2037,7 @@
     },
     {
       "file": "web/src/studio/domain/relogin-input.mjs",
-      "lines": 1004,
+      "lines": 1034,
       "reachable": true,
       "dependencies": [
         "shared/auth-contract.mjs",
@@ -1861,13 +2083,15 @@
     },
     {
       "file": "web/src/studio/lib/concurrency.mjs",
-      "lines": 115,
+      "lines": 131,
       "reachable": true,
       "dependencies": [],
       "exports": [
         "createChallengeExpiredError",
         "createChallengeQueue",
         "normalizeReloginConcurrency",
+        "parseReloginConcurrency",
+        "resolveConcurrencyLimit",
         "runEmailQueue"
       ]
     },
@@ -1925,8 +2149,22 @@
       ]
     },
     {
+      "file": "web/src/studio/views/relogin-proxy.jsx",
+      "lines": 111,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/personal-settings.mjs",
+        "web/src/ui/AuthorizationProxyInput.jsx",
+        "web/src/ui/Feedback.jsx"
+      ],
+      "exports": [
+        "mountReloginProxy"
+      ]
+    },
+    {
       "file": "web/src/studio/views/relogin-view.mjs",
-      "lines": 276,
+      "lines": 288,
       "reachable": true,
       "dependencies": [
         "web/src/studio/core/view-utils.mjs",
@@ -1938,7 +2176,7 @@
     },
     {
       "file": "web/src/studio/workspace-controller.mjs",
-      "lines": 248,
+      "lines": 250,
       "reachable": true,
       "dependencies": [
         "web/src/api/console-client.mjs",
@@ -1952,11 +2190,12 @@
         "web/src/studio/core/operations.mjs",
         "web/src/studio/core/workspace-downloads.mjs",
         "web/src/studio/core/workspace-lifecycle.mjs",
-        "web/src/studio/core/workspace-notifications.mjs",
         "web/src/studio/lib/input-text.mjs",
         "web/src/studio/workspace-elements.mjs",
         "web/src/studio/workspace-icons.mjs",
         "web/src/studio/workspace-template.mjs",
+        "web/src/studio/workspace-theme.mjs",
+        "web/src/ui/notifications.mjs",
         "web/src/vendor/icons.mjs"
       ],
       "exports": [
@@ -1965,7 +2204,7 @@
     },
     {
       "file": "web/src/studio/workspace-elements.mjs",
-      "lines": 186,
+      "lines": 190,
       "reachable": true,
       "dependencies": [],
       "exports": [
@@ -1985,7 +2224,7 @@
     },
     {
       "file": "web/src/studio/workspace-template.mjs",
-      "lines": 869,
+      "lines": 875,
       "reachable": true,
       "dependencies": [
         "web/src/studio/api/probe.mjs",
@@ -1995,6 +2234,126 @@
       ],
       "exports": [
         "workspaceTemplate"
+      ]
+    },
+    {
+      "file": "web/src/studio/workspace-theme.mjs",
+      "lines": 32,
+      "reachable": true,
+      "dependencies": [
+        "web/src/theme.mjs"
+      ],
+      "exports": [
+        "mountWorkspaceTheme"
+      ]
+    },
+    {
+      "file": "web/src/theme.mjs",
+      "lines": 46,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "THEME_STORAGE_KEY",
+        "chooseTheme",
+        "readTheme",
+        "subscribeTheme",
+        "syncTheme"
+      ]
+    },
+    {
+      "file": "web/src/ui/AuthorizationProxyInput.jsx",
+      "lines": 76,
+      "reachable": true,
+      "dependencies": [
+        "shared/proxy-pool.mjs",
+        "web/src/ui/Feedback.jsx",
+        "web/src/ui/ProxyPoolInput.jsx"
+      ],
+      "exports": [
+        "AuthorizationProxyInput"
+      ]
+    },
+    {
+      "file": "web/src/ui/feedback-dom.mjs",
+      "lines": 58,
+      "reachable": true,
+      "dependencies": [
+        "web/src/ui/feedback-model.mjs"
+      ],
+      "exports": [
+        "createFeedbackElement",
+        "renderFeedback"
+      ]
+    },
+    {
+      "file": "web/src/ui/feedback-model.mjs",
+      "lines": 11,
+      "reachable": true,
+      "dependencies": [],
+      "exports": [
+        "FEEDBACK_TONES",
+        "feedbackRole"
+      ]
+    },
+    {
+      "file": "web/src/ui/Feedback.jsx",
+      "lines": 45,
+      "reachable": true,
+      "dependencies": [
+        "web/src/ui/feedback-model.mjs",
+        "web/src/ui/notifications.mjs"
+      ],
+      "exports": [
+        "Feedback",
+        "useNotifications"
+      ]
+    },
+    {
+      "file": "web/src/ui/JobLogs.jsx",
+      "lines": 294,
+      "reachable": true,
+      "dependencies": [
+        "web/src/api/console-client.mjs",
+        "web/src/authorization-console/adapters/downloads.mjs",
+        "web/src/ui/Feedback.jsx"
+      ],
+      "exports": [
+        "JobLogs"
+      ]
+    },
+    {
+      "file": "web/src/ui/notifications.mjs",
+      "lines": 51,
+      "reachable": true,
+      "dependencies": [
+        "web/src/ui/feedback-dom.mjs"
+      ],
+      "exports": [
+        "createNotifier"
+      ]
+    },
+    {
+      "file": "web/src/ui/ProxyPoolInput.jsx",
+      "lines": 214,
+      "reachable": true,
+      "dependencies": [
+        "shared/proxy-pool.mjs",
+        "web/src/api/console-client.mjs",
+        "web/src/ui/Feedback.jsx"
+      ],
+      "exports": [
+        "ProxyPoolInput"
+      ]
+    },
+    {
+      "file": "web/src/ui/use-theme.mjs",
+      "lines": 8,
+      "reachable": true,
+      "dependencies": [
+        "web/src/theme.mjs"
+      ],
+      "exports": [
+        "useTheme"
       ]
     },
     {

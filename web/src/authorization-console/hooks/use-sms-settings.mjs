@@ -1,99 +1,129 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { bootstrapConsole, consoleJson } from "../../api/console-client.mjs";
+import { consoleJson } from "../../api/console-client.mjs";
+import {
+  hasPersonalConfig,
+  personalIntegration,
+  usePersonalSettings,
+  writePersonalSettings,
+} from "../../personal-settings.mjs";
 import { resolveSmsProvider, withSmsProviderDefaults } from "../model/settings.mjs";
 import { formatSmsCountryName } from "../model/sms.mjs";
+
 const defaultSmsSettings = () => ({ selectedProviderId: "luban", configs: { luban: {} } });
-function fromAdminSettings(data) {
-  const sms = data.integrations.sms || {};
-  const providerId = sms.providerId || "";
-  const config = {}, configured = {};
-  for (const [key, value] of Object.entries(sms.config || {})) {
-    if (value?.configured === true) { configured[key] = true; config[key] = ""; }
-    else config[key] = value;
-  }
+
+function defaultProvider(definitions, features) {
+  const providerId = features.smsProviderId || definitions[0]?.id || "";
+  const definition = definitions.find((item) => item.id === providerId);
   return {
-    selectedProviderId: providerId,
-    configs: { [providerId]: config },
-    configuredFields: { [providerId]: configured },
+    id: providerId,
+    name: definition?.name || providerId,
+    definition,
+    config: {},
+    ready: features.smsConfigured === true,
+    summary: features.smsConfigured ? "管理员后台默认" : "",
+    customEntries: null,
   };
 }
 
-export function useSmsSettings({ features, isAdmin = false }) {
-  const [settings, setSettings] = useState(defaultSmsSettings);
-  const [draft, setDraft] = useState(defaultSmsSettings);
-  const [open, setOpen] = useState(false);
-  const [error, setError] = useState("");
-  const [options, setOptions] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const requestRef = useRef({ id: 0, controller: null });
+export function useSmsSettings({ features = {}, scope, isAdmin = false }) {
+  const allowDefault = isAdmin === true;
   const definitions = useMemo(
     () => (Array.isArray(features.smsProviders) ? features.smsProviders : []),
     [features.smsProviders],
   );
-  const activeProvider = useMemo(() => {
-    const provider = resolveSmsProvider(definitions, settings);
-    return isAdmin ? provider : {
-      ...provider, id: features.smsProviderId || "",
-      ready: features.smsConfigured === true,
-    };
-  }, [definitions, settings, isAdmin, features.smsProviderId, features.smsConfigured]);
-  const draftProvider = useMemo(() => resolveSmsProvider(definitions, draft), [definitions, draft]);
-  const withDefaults = useCallback((value) => ({
-    ...withSmsProviderDefaults(definitions, value),
-    configuredFields: value?.configuredFields || {},
-  }), [definitions]);
-
-  useEffect(() => {
-    if (!isAdmin) return undefined;
-    const controller = new AbortController();
-    void consoleJson("/api/admin/settings", {
-      signal: controller.signal,
-      ensureSession: false,
-    }).then((data) => {
-      if (!controller.signal.aborted) setSettings(fromAdminSettings(data));
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [isAdmin]);
-  useEffect(() => () => requestRef.current.controller?.abort(), []);
-
-  const invalidateRequest = useCallback(() => {
-    requestRef.current.controller?.abort();
-    requestRef.current = {
-      id: requestRef.current.id + 1,
-      controller: null,
-    };
+  const personal = usePersonalSettings(scope);
+  const integration = useMemo(
+    () => personalIntegration(personal, "sms", { allowDefault }),
+    [allowDefault, personal],
+  );
+  const storedSettings = useMemo(() => withSmsProviderDefaults(
+    definitions,
+    personal?.sms?.config
+      && typeof personal.sms.config === "object"
+      && (allowDefault || personal.sms.source === "personal")
+      ? personal.sms.config
+      : defaultSmsSettings(),
+  ), [allowDefault, definitions, personal?.sms?.config, personal?.sms?.source]);
+  const persistedSource = integration.source;
+  const [draft, setDraft] = useState(storedSettings);
+  const [draftSource, setDraftSource] = useState(persistedSource);
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState("");
+  const [options, setOptions] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const optionsRequest = useRef(null);
+  const invalidateOptions = useCallback(() => {
+    optionsRequest.current?.abort();
+    optionsRequest.current = null;
     setLoading(false);
+    setOptions([]);
   }, []);
 
-  const openSettings = useCallback(() => {
-    invalidateRequest();
-      setDraft(withDefaults(settings));
+  useEffect(() => {
+    if (!open) {
+      setDraft(storedSettings);
+      setDraftSource(persistedSource);
+    }
+  }, [open, persistedSource, storedSettings]);
+  useEffect(() => {
+    setOpen(false);
+    optionsRequest.current?.abort();
+    optionsRequest.current = null;
+    setDraft(storedSettings);
+    setDraftSource(persistedSource);
     setOptions([]);
+    setLoading(false);
+    setError("");
+    return () => optionsRequest.current?.abort();
+  }, [allowDefault, scope]);
+
+  const source = allowDefault
+    ? (open ? draftSource : persistedSource)
+    : "personal";
+  const activeProvider = persistedSource === "personal"
+    ? resolveSmsProvider(definitions, storedSettings)
+    : defaultProvider(definitions, features);
+  const draftProvider = useMemo(() => resolveSmsProvider(definitions, draft), [definitions, draft]);
+
+  const openSettings = useCallback(() => {
+    invalidateOptions();
+    setDraft(storedSettings);
+    setDraftSource(persistedSource);
     setError("");
     setOpen(true);
-  }, [invalidateRequest, settings, withDefaults]);
-
+  }, [invalidateOptions, persistedSource, storedSettings]);
   const closeSettings = useCallback(() => {
-    invalidateRequest();
-    setOptions([]);
+    invalidateOptions();
     setError("");
     setOpen(false);
-  }, [invalidateRequest]);
-
+  }, [invalidateOptions]);
   const setSmsOpen = useCallback((nextOpen) => {
     if (nextOpen) openSettings();
     else closeSettings();
   }, [closeSettings, openSettings]);
-
-  const updateProvider = useCallback((providerId) => {
-    invalidateRequest();
-    setDraft((current) => withDefaults({ ...current, selectedProviderId: providerId }));
-    setOptions([]);
+  const setSource = useCallback((nextSource) => {
+    invalidateOptions();
+    setDraftSource(allowDefault && nextSource === "default" ? "default" : "personal");
     setError("");
-  }, [invalidateRequest, withDefaults]);
-
+  }, [allowDefault, invalidateOptions]);
+  const clearPersonal = useCallback(() => {
+    try {
+      invalidateOptions();
+      writePersonalSettings(scope, { sms: { source: "personal", config: {} } });
+      setDraft(defaultSmsSettings());
+      setDraftSource("personal");
+      setError("");
+    } catch (clearError) {
+      setError(clearError.message);
+    }
+  }, [invalidateOptions, scope]);
+  const updateProvider = useCallback((providerId) => {
+    invalidateOptions();
+    setDraft((current) => withSmsProviderDefaults(definitions, { ...current, selectedProviderId: providerId }));
+    setError("");
+  }, [definitions, invalidateOptions]);
   const updateField = useCallback((values) => {
-    invalidateRequest();
+    invalidateOptions();
     const providerId = draftProvider.id;
     setDraft((current) => ({
       ...current,
@@ -102,122 +132,124 @@ export function useSmsSettings({ features, isAdmin = false }) {
         [providerId]: { ...(current.configs?.[providerId] || {}), ...values },
       },
     }));
-    setOptions([]);
-  }, [draftProvider.id, invalidateRequest]);
+  }, [draftProvider.id, invalidateOptions]);
+  const selectPriceOption = useCallback((option) => {
+    const providerId = draftProvider.id;
+    setDraft((current) => ({
+      ...current,
+      configs: {
+        ...current.configs,
+        [providerId]: {
+          ...current.configs[providerId],
+          country: option.country,
+          maxPrice: String(option.price),
+          countryLabel: formatSmsCountryName(option),
+        },
+      },
+    }));
+  }, [draftProvider.id]);
 
   const loadOptions = useCallback(async () => {
-    const provider = resolveSmsProvider(definitions, draft);
-    if (!provider.definition?.optionsEndpoint) return;
-    if (provider.id !== settings.selectedProviderId || !settings.configuredFields?.[provider.id]?.apiKey) {
-      setError("请先保存当前平台的 API Key，再查询已保存集成的价格");
-      return;
-    }
-    requestRef.current.controller?.abort();
-    const requestId = requestRef.current.id + 1;
-    const controller = new AbortController();
-    requestRef.current = { id: requestId, controller };
+    const activeSource = allowDefault
+      ? (open ? draftSource : persistedSource)
+      : "personal";
+    const providerId = activeSource === "personal" ? draftProvider.id : features.smsProviderId;
+    const provider = definitions.find((item) => item.id === providerId);
+    if (!provider?.optionsEndpoint) return;
+    const config = activeSource === "personal"
+      ? draftProvider.config
+      : {};
     setLoading(true);
     setError("");
+    optionsRequest.current?.abort();
+    const controller = new AbortController();
+    optionsRequest.current = controller;
     try {
-      const data = await consoleJson(provider.definition.optionsEndpoint, {
+      const data = await consoleJson(provider.optionsEndpoint, {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify({
+          integrations: {
+            sms: activeSource === "personal"
+              ? { source: "personal", config: { providerId, config } }
+              : { source: "default" },
+          },
+        }),
         signal: controller.signal,
       });
-      if (controller.signal.aborted || requestRef.current.id !== requestId) return;
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
       const nextOptions = Array.isArray(data.options) ? data.options : [];
       setOptions(nextOptions);
-      const current = provider.config.maxPrice
-        ? nextOptions.find((option) => option.country === provider.config.country) || nextOptions[0]
+      const current = draftProvider.config.maxPrice
+        ? nextOptions.find((option) => option.country === draftProvider.config.country) || nextOptions[0]
         : nextOptions[0];
-      if (!current) throw new Error("当前没有可购买的国家号码");
-      setDraft((currentDraft) => ({
-        ...currentDraft,
-        configs: {
-          ...currentDraft.configs,
-          [provider.id]: {
-            ...currentDraft.configs?.[provider.id],
-            country: current.country,
-            maxPrice: String(current.price),
-            countryLabel: formatSmsCountryName(current),
-          },
-        },
-      }));
+      if (current) selectPriceOption(current);
     } catch (requestError) {
-      if (controller.signal.aborted || requestRef.current.id !== requestId) return;
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
       setOptions([]);
       setError(requestError.message);
     } finally {
-      if (requestRef.current.id === requestId) {
-        requestRef.current.controller = null;
+      if (optionsRequest.current === controller) {
+        optionsRequest.current = null;
         setLoading(false);
       }
     }
-  }, [definitions, draft, settings]);
+  }, [allowDefault, definitions, draftProvider.config, draftSource, features.smsProviderId, open, persistedSource, selectPriceOption]);
 
-  const save = useCallback(async (event) => {
+  const save = useCallback((event) => {
     event.preventDefault();
-    if (!isAdmin) {
-      setError("短信平台配置由管理员统一管理");
-      return;
-    }
-    const provider = resolveSmsProvider(definitions, draft);
-    if (!provider.definition) return setError("请选择接码平台");
-    const configured = draft.configuredFields?.[provider.id] || {};
-    const missing = (provider.definition.fields || []).find(
-      (field) => field.required !== false
-        && !String(provider.config[field.key] || "").trim()
-        && configured[field.key] !== true,
-    );
-    if (missing) return setError(`请填写${missing.label}`);
-    if (provider.customEntries?.error) return setError(provider.customEntries.error);
-    const secretConfig = Object.fromEntries(
-      Object.entries(provider.config).filter(([key, value]) => String(value || "").trim()),
-    );
-    requestRef.current.controller?.abort();
-    const controller = new AbortController();
-    const requestId = requestRef.current.id + 1;
-    requestRef.current = { id: requestId, controller };
-    setLoading(true);
     try {
-      const saved = await consoleJson("/api/admin/settings", {
-        method: "PATCH",
-        ensureSession: false,
-        signal: controller.signal,
-        body: JSON.stringify({
-          integrations: {
-            sms: {
-              providerId: provider.id,
-              config: secretConfig,
-            },
-          },
-        }),
+      if (allowDefault && draftSource === "default") {
+        writePersonalSettings(scope, { sms: { source: "default", config: storedSettings } });
+        closeSettings();
+        return;
+      }
+      const provider = resolveSmsProvider(definitions, draft);
+      if (!provider.definition) return setError("请选择接码平台");
+      const missing = (provider.definition.fields || []).find(
+        (field) => field.required !== false && !String(provider.config[field.key] || "").trim(),
+      );
+      if (missing) return setError(`请填写${missing.label}`);
+      if (provider.customEntries?.error) return setError(provider.customEntries.error);
+      writePersonalSettings(scope, {
+        sms: { source: "personal", config: withSmsProviderDefaults(definitions, draft) },
       });
-      if (controller.signal.aborted || requestRef.current.id !== requestId) return;
-      setSettings(fromAdminSettings(saved));
-      await bootstrapConsole({ force: true, signal: controller.signal });
       closeSettings();
-    } catch (requestError) {
-      if (!controller.signal.aborted && requestRef.current.id === requestId) setError(requestError.message);
-    } finally {
-      if (requestRef.current.id === requestId) setLoading(false);
+    } catch (saveError) {
+      setError(saveError.message);
     }
-    return undefined;
-  }, [closeSettings, definitions, draft, isAdmin]);
+  }, [allowDefault, closeSettings, definitions, draft, draftSource, scope, storedSettings]);
 
+  const selectedIntegration = useMemo(() => {
+    const selected = integration;
+    return selected.source === "personal" ? {
+      source: "personal",
+      config: {
+        providerId: storedSettings.selectedProviderId,
+        config: storedSettings.configs?.[storedSettings.selectedProviderId] || {},
+      },
+    } : selected;
+  }, [integration, storedSettings]);
+  const personalConfigured = hasPersonalConfig(personal, "sms", { allowDefault });
   return {
     smsDefinitions: definitions,
-    smsSettings: settings,
+    smsSettings: source === "personal" ? storedSettings : { selectedProviderId: activeProvider.id, configs: {} },
     activeSmsProvider: activeProvider,
     draftSmsProvider: draftProvider,
     smsOptions: options,
     smsLoading: loading,
-    smsOpen: open,
-    setSmsOpen,
     smsError: error,
+    smsOpen: open,
+    smsSource: source,
+    smsDefaultConfigured: allowDefault && features.smsConfigured === true,
+    smsPersonalConfigured: personalConfigured,
+    smsIntegration: selectedIntegration,
+    setSmsOpen,
+    setSmsSource: setSource,
+    clearSmsPersonal: clearPersonal,
     openSms: openSettings,
     updateSmsProvider: updateProvider,
     updateSmsField: updateField,
+    selectSmsPriceOption: selectPriceOption,
     loadSmsOptions: loadOptions,
     saveSms: save,
   };

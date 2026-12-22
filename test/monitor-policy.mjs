@@ -26,6 +26,7 @@ for (const driver of drivers) {
   }, async () => {
     const calls = [];
     const fixture = await createAdminFixture({
+      authorizationProxy: true,
       databaseDriver: driver,
       env: { SUB2API_MONITOR_INTERVAL_MS: "1000" },
       fetchImpl: async (url, options = {}) => {

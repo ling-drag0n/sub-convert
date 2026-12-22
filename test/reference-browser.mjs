@@ -11,10 +11,12 @@ import { chromium, expect } from "@playwright/test";
 import {
   createDatabaseFixture,
   installSessionCookie,
+  seedAuthorizationProxy,
   seedPublicAccess,
   writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
+import { assertReadableText } from "./helpers/ui-contrast.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const screenshots = path.join(root, "docs", "screenshots");
@@ -197,11 +199,26 @@ async function captureVisual(page, view, prefix) {
   return { viewport: await page.evaluate(() => ({ width: innerWidth, height: innerHeight })), view, result };
 }
 
+function visualGeometry(result) {
+  return Object.fromEntries(
+    Object.entries(result).map(([key, value]) => [
+      key,
+      value
+        ? {
+            selector: value.selector,
+            boundingBox: value.boundingBox,
+          }
+        : null,
+    ]),
+  );
+}
+
 const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-reference-browser-"));
 const appPort = await freePort();
 const base = `http://127.0.0.1:${appPort}`;
 const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
 await seedPublicAccess(databaseFixture.pool);
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 await databaseFixture.releaseSetup();
 const masterKeyFile = await writeMasterKeyFile(dataRoot, databaseFixture.masterKey);
 const guestClient = createSessionClient(() => base);
@@ -320,6 +337,75 @@ try {
   assert.equal(appRequests.has("/src/advanced-console.jsx"), false, "高级 React 面板进入了首屏");
   assert.equal(appRequests.has("/src/AuthorizationConsole.jsx"), false, "授权控制台进入了首屏");
   addAssertion(state, 3);
+
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const userContrastSelectors = [".brand-copy small", ".privacy-state", ".access-admin-link", ".nav-button", ".eyebrow", ".pane-kicker", ".text-button", ".control-label", ".json-input"];
+  await assertReadableText(page, userContrastSelectors);
+  await page.screenshot({ path: path.join(screenshots, "user-theme-light.png"), fullPage: true });
+  await expect(page.locator("#toggle-theme")).toBeVisible();
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem("sub-convert-theme")),
+    null,
+    "新会话不应带入旧主题偏好",
+  );
+  await page.locator("#toggle-theme").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await assertReadableText(page, userContrastSelectors);
+  await page.screenshot({ path: path.join(screenshots, "user-theme-dark.png"), fullPage: true });
+  await expect(page.locator("meta[name='theme-color']")).toHaveAttribute("content", "#141413");
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem("sub-convert-theme")),
+    "dark",
+  );
+  const darkThemeStyles = await page.evaluate(() => {
+    const read = (selector) => {
+      const element = document.querySelector(selector);
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, color: style.color };
+    };
+    return {
+      body: read("body"),
+      header: read(".app-header"),
+      pane: read(".tool-pane"),
+    };
+  });
+  assert.ok(darkThemeStyles.body?.background);
+  assert.notEqual(darkThemeStyles.pane?.background, "rgb(255, 255, 255)");
+
+  await pageView(page, "relogin");
+  await page.locator(".studio-advanced-launcher").click();
+  await expect(page.locator(".studio-advanced-dialog")).toBeVisible();
+  await expect(page.locator(".studio-advanced-dialog .authorization-console")).toBeVisible();
+  const darkAdvancedStyles = await page.evaluate(() => {
+    const read = (selector) => {
+      const element = document.querySelector(selector);
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return { background: style.backgroundColor, color: style.color };
+    };
+    return {
+      dialog: read(".studio-advanced-dialog"),
+      console: read(".studio-advanced-dialog .authorization-console"),
+      topbar: read(".studio-advanced-dialog .authorization-console .topbar"),
+    };
+  });
+  assert.notEqual(darkAdvancedStyles.dialog?.background, "rgb(255, 255, 255)");
+  assert.notEqual(darkAdvancedStyles.console?.background, "rgb(255, 255, 255)");
+  assert.notEqual(darkAdvancedStyles.console?.color, "rgb(32, 53, 44)");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".studio-advanced-dialog")).toBeHidden();
+  await page.locator("#toggle-theme").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator("meta[name='theme-color']")).toHaveAttribute("content", "#faf9f5");
+  assert.equal(
+    await page.evaluate(() => localStorage.getItem("sub-convert-theme")),
+    "light",
+  );
+  await pageView(page, "convert");
+  await page.reload({ waitUntil: "networkidle" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  addAssertion(state, 15);
 
   const formats = await page.locator("[data-format]").evaluateAll((buttons) => [
     ...new Set(buttons.map((button) => button.dataset.format).filter(Boolean)),
@@ -637,24 +723,59 @@ try {
     }
     const currentEvidence = await captureVisual(page, view, "reference-current");
     const sourceEvidence = await captureVisual(referencePage, view, "reference-source");
-    assert.deepEqual(currentEvidence.result, sourceEvidence.result, `${view} 页面几何尺寸或计算样式与参考不一致`);
+    // 用户端现在使用与管理端统一的 B 主题，颜色、边框和排版不再复制
+    // 原始 Session Studio；这里只校验结构尺寸，避免把主题差异误报为布局回归。
+    assert.deepEqual(
+      visualGeometry(currentEvidence.result),
+      visualGeometry(sourceEvidence.result),
+      `${view} 页面几何尺寸与参考不一致`,
+    );
+    for (const [name, element] of Object.entries(currentEvidence.result)) {
+      if (!element) continue;
+      assert.equal(element.fontSize, "14px", `${view}/${name} 未遵循共享正文尺寸`);
+      assert.equal(element.lineHeight, "22.4px", `${view}/${name} 未遵循共享正文行高`);
+      addAssertion(state, 2);
+    }
+    const controls = `[data-view-panel="${view}"] :is(textarea, input:not([type="checkbox"]):not([type="file"]), select, button:not(:disabled), label, p, small)`;
+    await assertReadableText(page, [controls]);
+    await page.locator("#toggle-theme").click();
+    await assertReadableText(page, [controls]);
+    await page.locator("#toggle-theme").click();
+    addAssertion(state, 2);
     state.visualEvidence.push({
       view,
       current: currentEvidence,
       source: sourceEvidence,
-      allowedDifferences: ["brand text", "relogin advanced launcher"],
+      allowedDifferences: ["brand text", "shared B theme and typography", "relogin advanced launcher"],
     });
   }
   addAssertion(state, 15);
 
   for (const width of [1440, 1024, 768, 320]) {
     await page.setViewportSize({ width, height: 900 });
+    await expect(page.locator("#toggle-theme")).toBeVisible();
     for (const view of ["convert", "split", "email-token", "relogin", "twofa"]) {
       await page.goto(base, { waitUntil: "domcontentloaded" });
       await pageView(page, view);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
       assert.equal(overflow, false, `${width}px 的 ${view} 页面出现横向溢出`);
       addAssertion(state);
+      if (view === "twofa") {
+        for (const [formSelector, emptySelector] of [
+          [".mfa-online-source", "#mfa-online-empty"],
+          [".mfa-account-form", "#mfa-local-empty"],
+        ]) {
+          const formBox = await page.locator(formSelector).boundingBox();
+          const emptyBox = await page.locator(emptySelector).boundingBox();
+          assert.ok(formBox && emptyBox);
+          assert.ok(
+            emptyBox.y >= formBox.y + formBox.height - 1,
+            `${width}px 的 MFA 空态覆盖输入表单`,
+          );
+          assert.ok(emptyBox.height >= 120, `${width}px 的 MFA 结果区被压缩`);
+          addAssertion(state, 2);
+        }
+      }
     }
     if (width === 320) await safeScreenshot(page, path.join(screenshots, "reference-mobile.png"));
   }

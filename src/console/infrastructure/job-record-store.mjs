@@ -1,4 +1,5 @@
 import { dateValue, jsonValue, listParameters } from "./database-values.mjs";
+import { LEGACY_PROMOTION_COVERAGE, normalizePromotionFilters } from "../../../shared/promotion-contract.mjs";
 
 const TERMINAL_STATUSES = [
   "completed",
@@ -16,6 +17,25 @@ export function createJobRecordStore({
   if (!database || typeof database.query !== "function"
     || typeof database.transaction !== "function") {
     throw new TypeError("job record store requires database");
+  }
+
+  const sortColumns = new Map([
+    ["email", "email"],
+    ["status", "status"],
+    ["prompt", "COALESCE(view ->> 'prompt', '')"],
+    ["createdAt", "created_at"],
+    ["lastOperationAt", database.kind === "sqlite"
+      ? "COALESCE(NULLIF(view ->> 'lastOperationAt', ''), created_at)"
+      : "COALESCE(NULLIF(view ->> 'lastOperationAt', '')::timestamptz, created_at)"],
+  ]);
+
+  function orderClause({ sortBy, sortDir }) {
+    if (sortBy === undefined && sortDir === undefined) return "updated_at DESC, id DESC";
+    const column = sortColumns.get(sortBy);
+    if (!column || !["asc", "desc"].includes(sortDir)) {
+      throw Object.assign(new Error("任务排序字段或方向无效"), { status: 400 });
+    }
+    return `${column} ${sortDir === "asc" ? "ASC" : "DESC"}, id DESC`;
   }
 
   async function saveMetadata({
@@ -100,6 +120,16 @@ export function createJobRecordStore({
     return normalizeRow(result.rows[0]);
   }
 
+  async function snapshots(scope, ids) {
+    const params = [scope];
+    const result = await database.query(
+      `SELECT id,scope,email,payload FROM app_jobs
+        WHERE scope=$1 AND id IN (${listParameters(ids, params)})`,
+      params,
+    );
+    return result.rows;
+  }
+
   async function find(scope, email) {
     const result = await database.query(
       `SELECT * FROM app_jobs
@@ -110,21 +140,134 @@ export function createJobRecordStore({
     return normalizeRow(result.rows[0]);
   }
 
-  function filterClause(scope, emails) {
+  function baseFilterClause(scope, emails, options = {}) {
     const params = [];
     const filters = [];
     if (scope !== "*") {
       params.push(String(scope));
       filters.push("scope=$1");
     }
+    if (scope === "*" && options.scope) {
+      params.push(String(options.scope));
+      filters.push(`scope=$${params.length}`);
+    } else if (scope !== "*" && options.scope && String(options.scope) !== String(scope)) {
+      filters.push("1=0");
+    }
     if (emails?.length) {
       const placeholders = listParameters(emails, params);
       filters.push(`email IN (${placeholders})`);
+    }
+    if (options.search) {
+      const search = String(options.search).replace(/[\\%_]/g, (value) => `\\${value}`);
+      params.push(`%${search}%`);
+      filters.push(`email LIKE $${params.length} ESCAPE '\\'`);
+    }
+    if (options.status === "active") {
+      filters.push(`status NOT IN (${ACTIVE_EXCLUDED_STATUSES.map((status) => `'${status}'`).join(",")})`);
+    } else if (options.status) {
+      params.push(String(options.status));
+      filters.push(`status=$${params.length}`);
+    }
+    if (options.scopeType === "admin") {
+      filters.push("scope LIKE 'admin:%'");
+    } else if (options.scopeType === "key") {
+      filters.push("scope LIKE 'key:%'");
+    } else if (options.scopeType === "guest") {
+      filters.push("scope LIKE 'guest:%'");
+    }
+    if (options.createdFrom) {
+      params.push(String(options.createdFrom));
+      filters.push(`created_at >= $${params.length}`);
+    }
+    if (options.createdTo) {
+      params.push(String(options.createdTo));
+      filters.push(`created_at < $${params.length}`);
     }
     return {
       where: filters.length ? filters.join(" AND ") : "1=1",
       params,
     };
+  }
+
+  function promotionStatusExpression() {
+    const status = "view->'promotion'->>'status'";
+    const stale = `view->'promotion'->>'stale'=${database.kind === "sqlite" ? "1" : "'true'"}`;
+    const saved = database.kind === "sqlite"
+      ? "(view->>'canDownload'=1 OR view->>'resultSaved'=1)"
+      : "(view->>'canDownload'='true' OR view->>'resultSaved'='true')";
+    const mode = "COALESCE(NULLIF(view->>'resultAuthorizationMode', ''), NULLIF(view->>'authorizationMode', ''), 'oauth')";
+    return `CASE
+      WHEN ${status}='checking' THEN 'checking'
+      WHEN view->'promotion'->>'coverage'='${LEGACY_PROMOTION_COVERAGE}' THEN 'not_checked'
+      WHEN ${stale} AND ${status} IN ('eligible', 'none') THEN 'not_checked'
+      ELSE COALESCE(NULLIF(${status}, ''), CASE WHEN ${saved} AND ${mode}<>'web'
+        THEN 'unsupported' ELSE 'not_checked' END)
+    END`;
+  }
+
+  function promotionOffersExpression() {
+    return database.kind === "sqlite"
+      ? "CASE WHEN json_type(view, '$.promotion.offers')='array' THEN json_extract(view, '$.promotion.offers') ELSE '[]' END"
+      : "CASE WHEN jsonb_typeof(view->'promotion'->'offers')='array' THEN view->'promotion'->'offers' ELSE '[]'::jsonb END";
+  }
+
+  function promotionOfferField(name) {
+    // json_each 的字符串条目是原始文本，不应再次按 JSON 解析。
+    return database.kind === "sqlite"
+      ? `CASE WHEN offer.type='object' THEN json_extract(offer.value, '$.${name}') END`
+      : `(offer->>'${name}')`;
+  }
+
+  function promotionOfferRows() {
+    return database.kind === "sqlite"
+      ? `json_each(${promotionOffersExpression()}) AS offer`
+      : `jsonb_array_elements(${promotionOffersExpression()}) AS offer`;
+  }
+
+  function filterClause(scope, emails, options = {}, { includePromotion = true } = {}) {
+    const base = baseFilterClause(scope, emails, options);
+    if (!includePromotion) return base;
+    const filters = [base.where];
+    const params = [...base.params];
+    const { promotionStatus, promotionOffer } = normalizePromotionFilters(options);
+    if (promotionStatus) {
+      params.push(promotionStatus);
+      filters.push(`${promotionStatusExpression()}=$${params.length}`);
+    }
+    if (promotionOffer) {
+      if (promotionStatus !== "eligible") filters.push(`${promotionStatusExpression()}='eligible'`);
+      params.push(promotionOffer);
+      filters.push(`EXISTS (SELECT 1 FROM ${promotionOfferRows()} WHERE ${promotionOfferField("key")}=$${params.length})`);
+    }
+    return { where: filters.join(" AND "), params };
+  }
+
+  async function promotionOptions(where, params) {
+    // 轻量单元测试替身可能没有数据库 kind；真实 SQLite/PostgreSQL 才读取 JSON 投影。
+    if (!["sqlite", "postgres"].includes(database.kind)) {
+      return { offers: [] };
+    }
+
+    // 只传回聚合项，不为筛选下拉框把全量账号 view 加载进应用内存。
+    const facets = await database.query(
+      `WITH eligible AS (
+         SELECT id,view FROM app_jobs
+          WHERE ${where} AND ${promotionStatusExpression()}='eligible'
+       ), offers AS (
+         SELECT eligible.id, ${promotionOfferField("key")} AS key,
+                ${promotionOfferField("id")} AS campaign_id,
+                NULLIF(${promotionOfferField("label")}, '') AS label
+           FROM eligible CROSS JOIN ${promotionOfferRows()}
+       )
+       SELECT key AS value, COALESCE(MIN(NULLIF(label, campaign_id)), MIN(label), MIN(campaign_id)) AS label,
+              COUNT(DISTINCT id) AS count
+         FROM offers WHERE key IS NOT NULL AND key<>'' GROUP BY key`,
+      [...params],
+    );
+    const offers = facets.rows
+      .map(({ value, label, count }) => ({ value: String(value), label: String(label || value), count: Number(count) }))
+      .sort((left, right) => left.label.localeCompare(right.label, "zh-CN"));
+    return { offers };
   }
 
   async function summary(where, params) {
@@ -147,44 +290,36 @@ export function createJobRecordStore({
     };
   }
 
-  async function pageRows(where, params, page, pageSize) {
+  async function pageRows(where, params, page, pageSize, order) {
     const offset = (page - 1) * pageSize;
     const limitIndex = params.length + 1;
     const offsetIndex = params.length + 2;
     const result = await database.query(
-      `SELECT id,scope,email,status,created_at,updated_at,view,
-         COUNT(*) OVER () AS total_count,
-         COUNT(*) FILTER (
-           WHERE status NOT IN (${ACTIVE_EXCLUDED_STATUSES.map((status) => `'${status}'`).join(",")})
-         ) OVER () AS active_count,
-         COUNT(*) FILTER (WHERE status='queued') OVER () AS queued_count,
-         COUNT(*) FILTER (WHERE status='completed') OVER () AS completed_count
+      `SELECT id,scope,email,status,created_at,updated_at,view
          FROM app_jobs
         WHERE ${where}
-        ORDER BY updated_at DESC, id DESC
+        ORDER BY ${order}
         LIMIT $${limitIndex} OFFSET $${offsetIndex}`,
       [...params, pageSize, offset],
     );
     return result.rows.map(normalizeRow);
   }
 
-  async function query(scope, requestedPage = 1, emails = null) {
-    const pageSize = 20;
+  async function query(scope, requestedPage = 1, emails = null, options = {}) {
+    const pageSize = [20, 50, 100].includes(Number(options.pageSize))
+      ? Number(options.pageSize) : 20;
     const requested = Math.max(1, Number.parseInt(requestedPage, 10) || 1);
     const normalizedEmails = emails?.length ? [...new Set(emails.map(String))] : null;
-    const { where, params } = filterClause(scope, normalizedEmails);
-    let rows = await pageRows(where, params, requested, pageSize);
-    const stats = rows[0] ? {
-      total: Number(rows[0].total_count || 0),
-      active: Number(rows[0].active_count || 0),
-      queued: Number(rows[0].queued_count || 0),
-      completed: Number(rows[0].completed_count || 0),
-    } : await summary(where, params);
+    const base = filterClause(scope, normalizedEmails, options, { includePromotion: false });
+    const { where, params } = filterClause(scope, normalizedEmails, options);
+    const order = orderClause(options);
+    const stats = await summary(where, params);
     const totalPages = Math.max(1, Math.ceil(stats.total / pageSize));
     const page = Math.min(requested, totalPages);
-    if (!rows.length && page !== requested) {
-      rows = await pageRows(where, params, page, pageSize);
-    }
+    const rows = await pageRows(where, params, page, pageSize, order);
+    const facets = options.includePromotionOptions
+      ? await promotionOptions(base.where, base.params)
+      : { offers: [] };
     return {
       rows,
       pagination: { page, pageSize, total: stats.total, totalPages },
@@ -193,13 +328,14 @@ export function createJobRecordStore({
         queued: stats.queued,
         completed: stats.completed,
       },
+      promotionOptions: facets,
     };
   }
 
-  async function selection(scope, cursor = null, emails = null) {
+  async function selection(scope, cursor = null, emails = null, options = {}) {
     const offset = decodeCursor(cursor);
     const normalizedEmails = emails?.length ? [...new Set(emails.map(String))] : null;
-    const { where, params } = filterClause(scope, normalizedEmails);
+    const { where, params } = filterClause(scope, normalizedEmails, options);
     const limitIndex = params.length + 1;
     const offsetIndex = params.length + 2;
     const result = await database.query(
@@ -213,6 +349,16 @@ export function createJobRecordStore({
       rows: result.rows.map(normalizeRow),
       nextCursor: result.rowCount === 200 ? encodeCursor(offset + 200) : null,
     };
+  }
+
+  async function scanIds(scope, afterId = "") {
+    // 后台扫描按不可变主键前进，任务更新时间变化不会造成 OFFSET 分页漂移。
+    const result = await database.query(
+      `SELECT id,email FROM app_jobs
+        WHERE scope=$1 AND id>$2 ORDER BY id ASC LIMIT 200`,
+      [String(scope), String(afterId)],
+    );
+    return result.rows;
   }
 
   async function remove(ids, scope) {
@@ -255,9 +401,11 @@ export function createJobRecordStore({
     saveCredentials,
     deleteCredentials,
     get,
+    snapshots,
     find,
     query,
     selection,
+    scanIds,
     remove,
     restore,
   });

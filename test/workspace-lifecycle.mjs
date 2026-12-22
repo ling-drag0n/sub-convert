@@ -5,7 +5,7 @@ import { createReloginController } from "../web/src/studio/controllers/relogin-c
 import { createAccountsStore } from "../web/src/studio/core/accounts.mjs";
 import { createWorkspaceDownloads } from "../web/src/studio/core/workspace-downloads.mjs";
 import { createWorkspaceLifecycle } from "../web/src/studio/core/workspace-lifecycle.mjs";
-import { createWorkspaceNotifier } from "../web/src/studio/core/workspace-notifications.mjs";
+import { createNotifier } from "../web/src/ui/notifications.mjs";
 import { collectWorkspaceElements } from "../web/src/studio/workspace-elements.mjs";
 import { workspaceTemplate } from "../web/src/studio/workspace-template.mjs";
 import { WORKSPACE_ICONS } from "../web/src/studio/workspace-icons.mjs";
@@ -287,10 +287,9 @@ test("notifier ignores late notifications after lifecycle disposal", () => {
   const dom = new JSDOM("<!doctype html><body><div id='toast'></div></body>");
   const region = dom.window.document.querySelector("#toast");
   const lifecycle = createWorkspaceLifecycle();
-  const notifier = createWorkspaceNotifier({
+  const notifier = createNotifier({
     region,
-    lifecycle,
-    renderIcons: () => {}
+    signal: lifecycle.signal,
   });
 
   lifecycle.dispose();

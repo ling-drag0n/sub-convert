@@ -71,7 +71,45 @@ test("profile and Attempt ID are explicit inputs", () => {
     (error) => error.code === "ENVIRONMENT_PROFILE_REQUIRED",
   );
   assert.throws(
-    () => createAttemptIdentity({ attemptId: "attempt-001", profile: "firefox147" }),
+    () => createAttemptIdentity({ attemptId: "attempt-001", profile: "firefox" }),
     (error) => error.code === "ENVIRONMENT_PROFILE_REQUIRED",
   );
+});
+
+test("Safari desktop and iOS identities use Safari facts without Chromium hints", () => {
+  const desktop = createAttemptIdentity({ attemptId: "safari-desktop", profile: "safari153" });
+  assert.equal(desktop.browser, "safari");
+  assert.equal(desktop.browserMajorVersion, 15);
+  assert.equal(desktop.platform, "MacIntel");
+  assert.equal(desktop.os, "macos");
+  assert.match(desktop.userAgent, /Version\/15\.3 Safari\/605\.1\.15/);
+  assert.equal(desktop.secChUa, undefined);
+  assert.equal(desktop.secChUaMobile, undefined);
+  assert.equal(desktop.secChUaPlatform, undefined);
+  assert.equal(desktop.userAgentData, null);
+
+  const latest = createAttemptIdentity({ attemptId: "safari-latest", profile: "safari2601" });
+  assert.match(latest.userAgent, /Version\/26\.0\.1 Safari\/605\.1\.15/);
+  assert.equal(latest.platform, "MacIntel");
+
+  const ios = createAttemptIdentity({ attemptId: "safari-ios", profile: "safari260_ios" });
+  assert.equal(ios.platform, "iPhone");
+  assert.equal(ios.os, "ios");
+  assert.match(ios.userAgent, /iPhone OS 26_0.*Mobile\/15E148 Safari\/604\.1/);
+  assert.equal(ios.secChUa, undefined);
+  assert.equal(ios.screen.width, 390);
+  assert.equal(ios.osVersion, "26.0.0");
+});
+
+test("Chrome Android identity includes mobile UA and Chromium mobile hints", () => {
+  const android = createAttemptIdentity({
+    attemptId: "chrome-android",
+    profile: "chrome145_android",
+  });
+  assert.equal(android.platform, "Linux armv8l");
+  assert.equal(android.os, "android");
+  assert.match(android.userAgent, /Android 13; Pixel 7.*Chrome\/145\.0\.0\.0 Mobile Safari\/537\.36/);
+  assert.equal(android.secChUaMobile, "?1");
+  assert.equal(android.secChUaPlatform, '"Android"');
+  assert.equal(android.userAgentData.mobile, true);
 });

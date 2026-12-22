@@ -48,6 +48,7 @@ const RELOGIN_ERROR_ALIASES = Object.freeze({
   account_suspended: "account_suspended",
   account_not_found: "account_not_found",
   security_challenge_required: "security_challenge",
+  security_verification_incomplete: "security_verification_incomplete",
   rate_limited: "rate_limited",
   local_rate_limited: "local_rate_limited",
   local_verification_rate_limited: "local_verification_rate_limited",
@@ -479,6 +480,11 @@ const RELOGIN_ERROR_MESSAGES = Object.freeze({
     label: "需要安全验证",
     reason: "上游要求先完成额外的账号安全验证。",
     suggestion: "请在官方登录页面完成安全验证，再重新执行重登。"
+  },
+  security_verification_incomplete: {
+    label: "登录安全校验未完成",
+    reason: "安全校验结果不完整，本次登录已停止。",
+    suggestion: "请在官方登录页检查是否需要额外验证。"
   },
   human_verification: {
     label: "需要人机验证",

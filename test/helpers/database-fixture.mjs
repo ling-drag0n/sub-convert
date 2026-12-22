@@ -8,6 +8,27 @@ import pg from "pg";
 import { createDatabase } from "../../src/console/infrastructure/database.mjs";
 import { migrateDatabase } from "../../src/console/infrastructure/database-migrations.mjs";
 import { MODULE_IDS } from "../../shared/access-contract.mjs";
+import { createSecretBox } from "../../src/console/infrastructure/secret-box.mjs";
+
+export const FIXTURE_PROXY = "http://fixture-{sid}:fixture-pass@proxy.fixture:8080";
+
+export async function seedAuthorizationProxy(pool, masterKey) {
+  const { rows } = await pool.query("SELECT secret FROM app_settings WHERE id = $1", [1]);
+  const box = createSecretBox(masterKey);
+  const stored = rows[0]?.secret;
+  const secret = stored ? box.open(typeof stored === "string" ? JSON.parse(stored) : stored, "app-settings") : {};
+  const sealed = box.seal({
+    ...secret,
+    integrations: {
+      ...secret.integrations, proxyEnabled: true, proxyUrl: FIXTURE_PROXY,
+    },
+  }, "app-settings");
+  await pool.query(
+    `INSERT INTO app_settings(id, data, secret, version) VALUES (1, $1, $2, 1)
+     ON CONFLICT (id) DO UPDATE SET secret = EXCLUDED.secret`,
+    [JSON.stringify({}), JSON.stringify(sealed)],
+  );
+}
 
 const migrationRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),

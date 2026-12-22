@@ -98,6 +98,7 @@ test("JobService 组合根向辅助流程转发环境保留选项", async (t) =>
     child: null,
     environmentAttemptId: "environment-attempt-service",
     environmentProfileId: "chrome146",
+    environmentProxyTemplate: "http://proxy.fixture:8080",
   });
   const jobs = new Map([[job.id, job]]);
   const principal = {
@@ -179,7 +180,7 @@ test("JobService 组合根向辅助流程转发环境保留选项", async (t) =>
           guestQueue: 5,
           guestConcurrency: 1,
         },
-        integrations: { proxyUrl: null },
+        integrations: { proxyEnabled: false, proxyUrl: "" },
       }),
     },
     fingerprints: { select: async () => "chrome146" },

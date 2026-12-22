@@ -10,12 +10,15 @@ export function useMonitorPolling({ ready, enabled, intervalMs = 5_000 }) {
 
   const load = useCallback(async ({ signal } = {}) => {
     const data = await consoleJson("/api/sub2api/monitor", { signal });
-    if (!signal?.aborted) setStatus(normalizeMonitorStatus(data));
+    if (!signal?.aborted) {
+      setStatus(normalizeMonitorStatus(data));
+      setError("");
+    }
     return data;
   }, []);
 
   const checkNow = useCallback(async () => {
-    if (!status.enabled || checking || checkRequestRef.current.controller) return null;
+    if (!ready || !enabled || !status.enabled || checking || checkRequestRef.current.controller) return null;
     const requestId = checkRequestRef.current.id + 1;
     const controller = new AbortController();
     checkRequestRef.current = { id: requestId, controller };
@@ -28,6 +31,7 @@ export function useMonitorPolling({ ready, enabled, intervalMs = 5_000 }) {
       });
       if (controller.signal.aborted || checkRequestRef.current.id !== requestId) return null;
       setStatus(normalizeMonitorStatus(data));
+      setError("");
       return data;
     } catch (error) {
       if (controller.signal.aborted || checkRequestRef.current.id !== requestId) return null;
@@ -39,7 +43,7 @@ export function useMonitorPolling({ ready, enabled, intervalMs = 5_000 }) {
         setChecking(false);
       }
     }
-  }, [checking, status.enabled]);
+  }, [checking, enabled, ready, status.enabled]);
 
   useEffect(() => () => {
     checkRequestRef.current.controller?.abort();
@@ -50,7 +54,14 @@ export function useMonitorPolling({ ready, enabled, intervalMs = 5_000 }) {
   }, []);
 
   useEffect(() => {
-    if (!ready || !enabled) return undefined;
+    if (!ready || !enabled) {
+      checkRequestRef.current.controller?.abort();
+      checkRequestRef.current = { id: checkRequestRef.current.id + 1, controller: null };
+      setStatus(DEFAULT_MONITOR_STATUS);
+      setChecking(false);
+      setError("");
+      return undefined;
+    }
     const controller = new AbortController();
     let stopped = false;
     let timer = null;

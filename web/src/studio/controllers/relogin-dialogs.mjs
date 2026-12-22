@@ -34,8 +34,7 @@ export function createReloginDialogs({
   lifecycle,
   parseRecoveryCandidate = () => undefined,
   onChallengeCancel = () => {},
-  onDialogOwnerChange = () => {},
-  onLogoutAction = () => {}
+  onDialogOwnerChange = () => {}
 } = {}) {
   if (!elements || !lifecycle) {
     throw new TypeError("重登 dialogs 参数不完整");
@@ -53,9 +52,8 @@ export function createReloginDialogs({
   let recoveryDialogTimer;
   let phoneChallengePending = false;
   let dialogOwnerUid = "";
-  let phoneChannel = "sms";
+  let phoneChannel;
   let recoveryDialogState;
-  let logoutCandidateUid = "";
 
   function assertActive() {
     if (disposed || scope.disposed) throw new Error("重登对话框已销毁");
@@ -104,10 +102,12 @@ export function createReloginDialogs({
       elements.reloginDialogMode.textContent = modeLabel || "自动识别";
     }
     if (elements.reloginDialogConcurrency) {
-      elements.reloginDialogConcurrency.textContent =
-        concurrency === 2
-          ? "多账号并发 · 同时 2 个，验证弹窗依次处理"
-          : "顺序登录 · 1 个账号";
+      const count = Number.isInteger(Number(concurrency)) && Number(concurrency) >= 1
+        ? Number(concurrency)
+        : 1;
+      elements.reloginDialogConcurrency.textContent = count > 1
+        ? `多账号并发 · 同时 ${count} 个，验证弹窗依次处理`
+        : "顺序登录 · 1 个账号";
     }
     return new Promise(resolve => {
       resolveReloginConfirmation = resolve;
@@ -136,6 +136,7 @@ export function createReloginDialogs({
 
   function showEmailCodeDialog(candidate, challenge) {
     assertActive();
+    if (phoneChallengePending) closePhoneDialog(null);
     closeEmailCodeDialog(null);
     setDialogOwner(candidate?.uid);
     const expiresIn = Math.max(1, Number(challenge?.expires_in) || 180);
@@ -190,13 +191,10 @@ export function createReloginDialogs({
     phoneChallengePending = false;
     elements.reloginPhoneDialog?.removeAttribute("aria-busy");
     closeDialog(elements.reloginPhoneDialog);
-    if (elements.reloginPhoneNumberInput) {
-      elements.reloginPhoneNumberInput.value = "";
-      elements.reloginPhoneNumberInput.disabled = false;
-    }
-    if (elements.reloginPhoneCodeInput) {
-      elements.reloginPhoneCodeInput.value = "";
-      elements.reloginPhoneCodeInput.disabled = false;
+    for (const input of [elements.reloginPhoneNumberInput, elements.reloginPhoneCodeInput]) {
+      input.value = "";
+      input.disabled = false;
+      input.removeAttribute("aria-invalid");
     }
     if (elements.reloginPhoneChannels) {
       for (const button of elements.reloginPhoneChannels.querySelectorAll(
@@ -227,6 +225,8 @@ export function createReloginDialogs({
     if (!resolve || phoneChallengePending) return;
     phoneChallengePending = true;
     resolvePhoneChallenge = undefined;
+    clearPhoneCodeClock();
+    elements.reloginPhoneExpiry.textContent = "提交中";
     elements.reloginPhoneDialog?.setAttribute("aria-busy", "true");
     if (elements.reloginPhoneNumberInput) {
       elements.reloginPhoneNumberInput.disabled = true;
@@ -254,23 +254,23 @@ export function createReloginDialogs({
 
   function showPhoneDialog(candidate, challenge) {
     assertActive();
+    const continuing = phoneChallengePending && dialogOwnerUid === candidate?.uid;
+    const wasNumberStep = !elements.reloginPhoneNumberField.hidden;
     closePhoneDialog(null);
     setDialogOwner(candidate?.uid);
-    phoneChallengePending = false;
     const type = String(challenge?.type || "phone_number").toLowerCase();
     const expiresIn = Math.max(1, Number(challenge?.expires_in) || 180);
     const deadline = Date.now() + expiresIn * 1000;
     const numberStep = type === "phone_number";
     const channels = Array.isArray(challenge?.channels)
-      ? challenge.channels
-          .map(value => String(value || "").toLowerCase())
-          .filter(value => PHONE_CHANNELS.includes(value))
-      : [];
-    phoneChannel = numberStep
-      ? channels[0] || "sms"
-      : PHONE_CHANNELS.includes(phoneChannel)
-        ? phoneChannel
-        : "sms";
+      ? challenge.channels.map(value => String(value).toLowerCase()).filter(value => PHONE_CHANNELS.includes(value))
+      : PHONE_CHANNELS;
+    const challengeChannel = String(challenge?.channel || "").toLowerCase();
+    if (numberStep) phoneChannel = channels.includes(challengeChannel) ? challengeChannel : channels[0];
+    else if (PHONE_CHANNELS.includes(challengeChannel)) phoneChannel = challengeChannel;
+    else if (!continuing) phoneChannel = undefined;
+    elements.reloginPhoneNumberInput.disabled = !numberStep;
+    elements.reloginPhoneCodeInput.disabled = numberStep;
     if (elements.reloginPhoneAccount) {
       elements.reloginPhoneAccount.textContent = candidate?.email || "当前账号";
     }
@@ -285,26 +285,27 @@ export function createReloginDialogs({
       for (const button of elements.reloginPhoneChannels.querySelectorAll(
         "[data-phone-channel]"
       )) {
-        button.disabled = false;
+        button.disabled = !channels.includes(button.dataset.phoneChannel);
         button.setAttribute(
           "aria-checked",
           String(button.dataset.phoneChannel === phoneChannel)
         );
       }
     }
-    const selectedChannel = PHONE_CHANNELS.includes(challenge?.channel)
-      ? challenge.channel
-      : phoneChannel;
-    if (!numberStep) phoneChannel = selectedChannel;
     if (elements.reloginPhoneChannelLabel) {
-      elements.reloginPhoneChannelLabel.textContent =
-        phoneChannelLabel(selectedChannel);
+      elements.reloginPhoneChannelLabel.textContent = phoneChannel
+        ? phoneChannelLabel(phoneChannel) : numberStep ? "暂无可用方式" : "以实际接收方式为准";
     }
     if (elements.reloginPhoneError) {
-      elements.reloginPhoneError.textContent = phoneChallengeMessage(challenge);
+      // 服务端再次要求同一步骤时不一定附带具体错误码，避免看上去像点击无效。
+      const repeatMessage = continuing && wasNumberStep === numberStep
+        ? (numberStep ? "请核对手机号后重新提交" : "请核对手机验证码后重新提交") : "";
+      elements.reloginPhoneError.textContent = numberStep && !phoneChannel
+        ? "当前没有可用的验证码发送方式" : phoneChallengeMessage(challenge) || repeatMessage;
     }
     if (elements.submitReloginPhone) {
-      elements.submitReloginPhone.disabled = true;
+      // 空值和格式错误由表单明确提示，不静默禁用按钮或依赖某次 input 事件。
+      elements.submitReloginPhone.disabled = numberStep && !phoneChannel;
       setButtonLabel(
         elements.submitReloginPhone,
         numberStep ? "发送验证码" : "提交验证码"
@@ -429,23 +430,6 @@ export function createReloginDialogs({
     });
   }
 
-  function showLogoutDialog(candidate) {
-    assertActive();
-    if (!candidate?.uid) return;
-    logoutCandidateUid = candidate.uid;
-    if (elements.sessionLogoutAccount) {
-      elements.sessionLogoutAccount.textContent = candidate.email || "当前账号";
-    }
-    openDialog(elements.sessionLogoutDialog);
-  }
-
-  function resolveLogout(action) {
-    const candidateUid = logoutCandidateUid;
-    logoutCandidateUid = "";
-    closeDialog(elements.sessionLogoutDialog);
-    if (action !== "cancel") onLogoutAction(action, candidateUid);
-  }
-
   function handleEmailCodeInput(event) {
     const value = String(event.target.value || "").replace(/\D/g, "").slice(0, 6);
     event.target.value = value;
@@ -456,19 +440,28 @@ export function createReloginDialogs({
   }
 
   function handlePhoneInput(event) {
-    if (phoneChallengePending) return;
-    if (event.target === elements.reloginPhoneNumberInput) {
-      const value = normalizePhoneNumber(event.target.value);
-      if (elements.submitReloginPhone) elements.submitReloginPhone.disabled = !value;
-    } else {
-      const value = String(event.target.value || "").replace(/\D/g, "").slice(0, 8);
-      event.target.value = value;
-      if (elements.submitReloginPhone) {
-        elements.submitReloginPhone.disabled =
-          !normalizePhoneVerificationCode(value);
-      }
+    if (phoneChallengePending || !resolvePhoneChallenge) return;
+    if (!elements.reloginPhoneNumberField.hidden && !phoneChannel) return;
+    event.target.removeAttribute("aria-invalid");
+    elements.reloginPhoneError.textContent = "";
+  }
+
+  function handlePhoneSubmit(event) {
+    event.preventDefault();
+    if (!resolvePhoneChallenge || phoneChallengePending) return;
+    const numberStep = !elements.reloginPhoneNumberField.hidden;
+    if (numberStep && !phoneChannel) return;
+    const input = numberStep ? elements.reloginPhoneNumberInput : elements.reloginPhoneCodeInput;
+    const value = numberStep ? normalizePhoneNumber(input.value) : normalizePhoneVerificationCode(input.value);
+    if (!value) {
+      input.setAttribute("aria-invalid", "true");
+      elements.reloginPhoneError.textContent = numberStep
+        ? "请输入以 + 开头、含国家或地区代码的 7–15 位国际手机号"
+        : "请输入 4–8 位数字验证码";
+      input.focus();
+      return;
     }
-    if (elements.reloginPhoneError) elements.reloginPhoneError.textContent = "";
+    submitPhoneChallenge(numberStep ? { phone_number: value, channel: phoneChannel } : { phone_code: value });
   }
 
   function handleRecoveryModeChange() {
@@ -550,12 +543,14 @@ export function createReloginDialogs({
       closeEmailCodeDialog(null);
     });
 
-    scope.listen(elements.reloginPhoneNumberInput, "input", handlePhoneInput);
-    scope.listen(elements.reloginPhoneCodeInput, "input", handlePhoneInput);
+    for (const input of [elements.reloginPhoneNumberInput, elements.reloginPhoneCodeInput]) {
+      scope.listen(input, "input", handlePhoneInput);
+      scope.listen(input, "change", handlePhoneInput);
+    }
     scope.listen(elements.reloginPhoneChannels, "click", event => {
       if (phoneChallengePending) return;
       const button = event.target.closest("[data-phone-channel]");
-      if (!button || !PHONE_CHANNELS.includes(button.dataset.phoneChannel)) return;
+      if (!button || button.disabled || !PHONE_CHANNELS.includes(button.dataset.phoneChannel)) return;
       phoneChannel = button.dataset.phoneChannel;
       for (const item of elements.reloginPhoneChannels.querySelectorAll(
         "[data-phone-channel]"
@@ -567,33 +562,7 @@ export function createReloginDialogs({
           phoneChannelLabel(phoneChannel);
       }
     });
-    scope.listen(elements.submitReloginPhone, "click", () => {
-      if (phoneChallengePending) return;
-      if (!elements.reloginPhoneNumberField?.hidden) {
-        const number = normalizePhoneNumber(
-          elements.reloginPhoneNumberInput?.value
-        );
-        if (!number) {
-          if (elements.reloginPhoneError) {
-            elements.reloginPhoneError.textContent =
-              "请输入有效的 E.164 国际手机号";
-          }
-          return;
-        }
-        submitPhoneChallenge({ phone_number: number, channel: phoneChannel });
-        return;
-      }
-      const code = normalizePhoneVerificationCode(
-        elements.reloginPhoneCodeInput?.value
-      );
-      if (!code) {
-        if (elements.reloginPhoneError) {
-          elements.reloginPhoneError.textContent = "请输入 4–8 位手机号验证码";
-        }
-        return;
-      }
-      submitPhoneChallenge({ phone_code: code });
-    });
+    scope.listen(elements.submitReloginPhone.form, "submit", handlePhoneSubmit);
     scope.listen(elements.cancelReloginPhone, "click", cancelPhoneDialog);
     scope.listen(elements.reloginPhoneDialog, "cancel", event => {
       event.preventDefault();
@@ -620,20 +589,6 @@ export function createReloginDialogs({
     });
     scope.listen(elements.probeRecoveryMode, "change", handleRecoveryModeChange);
     scope.listen(elements.probeRecoveryForm, "submit", handleRecoverySubmit);
-
-    scope.listen(elements.cancelSessionLogout, "click", () =>
-      resolveLogout("cancel")
-    );
-    scope.listen(elements.confirmSessionLogout, "click", () =>
-      resolveLogout("security")
-    );
-    scope.listen(elements.openSessionLogoutHelp, "click", () =>
-      resolveLogout("help")
-    );
-    scope.listen(elements.sessionLogoutDialog, "cancel", event => {
-      event.preventDefault();
-      resolveLogout("cancel");
-    });
   }
 
   function cancelAll() {
@@ -643,7 +598,6 @@ export function createReloginDialogs({
     closeEmailCodeDialog(null);
     closePhoneDialog(null);
     closeRecoveryDialog(null);
-    resolveLogout("cancel");
     clearDialogOwner();
   }
 
@@ -655,7 +609,6 @@ export function createReloginDialogs({
     closeEmailCodeDialog(null);
     closePhoneDialog(null);
     closeRecoveryDialog(null);
-    resolveLogout("cancel");
     clearDialogOwner();
     clearEmailCodeClock();
     clearPhoneCodeClock();
@@ -678,8 +631,6 @@ export function createReloginDialogs({
     closeRecoveryDialog,
     getRecoveryState: () =>
       recoveryDialogState ? { ...recoveryDialogState } : undefined,
-    showLogoutDialog,
-    resolveLogout,
     setDialogOwner,
     clearDialogOwner,
     cancelAll,

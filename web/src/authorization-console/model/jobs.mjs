@@ -1,3 +1,16 @@
+import {
+  canCheckPromotions,
+  promotionForJob as projectPromotion,
+  promotionStatusLabel,
+} from "../../../../shared/promotion-contract.mjs";
+
+export { canCheckPromotions, promotionStatusLabel };
+
+export function promotionForJob(job) {
+  // API 已按授权版本投影并移除内部 resultKey，前端直接展示公开事实。
+  return job?.promotion || projectPromotion(job);
+}
+
 export const TERMINAL_JOB_STATUSES = Object.freeze([
   "completed",
   "failed",
@@ -37,18 +50,28 @@ export function selectionCapabilities(jobs, selectedIds) {
   const selected = (jobs || []).filter((job) => selectedIds.has(job.id));
   const allSelected = selected.length > 0 && selected.length === selectedIds.size;
   const downloadable = selected.filter((job) => job.canDownload).length;
+  const convertible = selected.filter((job) => job.canDownload
+    && (job.resultAuthorizationMode || job.authorizationMode) !== "web").length;
   const totp = selected.filter((job) => job.canSetupTotp).length;
   const password = selected.filter((job) => job.canAddPassword).length;
   const forceRelogin = selected.filter((job) => job.canForceRelogin).length;
+  const promotionCheckable = selected.filter((job) => canCheckPromotions(job)).length;
+  const canCopyAt = allSelected && selected.every((job) => job.canDownload);
   return {
     selected,
     downloadable,
+    canConvert: allSelected && convertible > 0,
+    canCopyAt,
+    canCopySession: canCopyAt && selected.every((job) =>
+      (job.resultAuthorizationMode || job.authorizationMode) === "web"),
     allSelected,
     canDownload: allSelected && downloadable > 0,
     canReauthorize: allSelected && selected.every((job) => job.canRegenerate || job.canRetry),
     canForceRelogin: allSelected && forceRelogin > 0,
     forceRelogin,
-    canUpload: selected.length > 0 && downloadable > 0,
+    canUpload: selected.length > 0 && convertible > 0,
+    canCheckPromotions: allSelected && selected.length > 0 && promotionCheckable === selected.length,
+    promotionCheckable,
     canSetupTotp: allSelected && totp > 0,
     totp,
     canAddPassword: allSelected && password > 0,

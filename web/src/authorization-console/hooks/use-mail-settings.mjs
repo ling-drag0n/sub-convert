@@ -1,149 +1,132 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { bootstrapConsole, consoleJson } from "../../api/console-client.mjs";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { buildMailRequestConfig, formatMailRequestSummary, normalizeMailRequestSettings } from "../model/settings.mjs";
+import {
+  hasPersonalConfig,
+  personalIntegration,
+  usePersonalSettings,
+  writePersonalSettings,
+} from "../../personal-settings.mjs";
 
-function fromAdminSettings(value) {
-  const mail = value?.integrations?.mail && typeof value.integrations.mail === "object"
-    ? value.integrations.mail
+export function useMailSettings({ features = {}, scope, isAdmin = false }) {
+  const allowDefault = isAdmin === true;
+  const personal = usePersonalSettings(scope);
+  const integration = useMemo(
+    () => personalIntegration(personal, "mail", { allowDefault }),
+    [allowDefault, personal],
+  );
+  const storedPersonalConfig = personal?.mail?.config
+    && typeof personal.mail.config === "object"
+    && (allowDefault || personal.mail.source === "personal")
+    ? personal.mail.config
     : {};
-  const headersConfigured = mail.headers?.configured === true;
-  const normalized = normalizeMailRequestSettings({
-    method: mail.method,
-    url: mail.url,
-    headersText: headersConfigured ? "" : "{}",
-  });
-  return {
-    ...normalized,
-    headersText: headersConfigured ? "" : normalized.headersText,
-    headersConfigured,
-  };
-}
-
-function adminSettingsPayload(settings) {
-  const config = buildMailRequestConfig(settings);
-  return {
-    integrations: {
-      mail: {
-        method: config.method,
-        url: config.url,
-        ...(settings.headersText.trim() ? { headers: config.headers } : {}),
-      },
-    },
-  };
-}
-
-export function useMailSettings({ ready, isAdmin = false, setError }) {
-  const [settings, setSettings] = useState(() => normalizeMailRequestSettings({}));
-  const [draft, setDraft] = useState(() => normalizeMailRequestSettings({}));
+  const storedConfig = normalizeMailRequestSettings(storedPersonalConfig);
+  const defaultSettings = useMemo(() => normalizeMailRequestSettings({
+    method: features.mailMethod || "GET",
+  }), [features.mailMethod]);
+  const persistedSource = integration.source;
+  const [draft, setDraft] = useState(storedConfig);
+  const [draftSource, setDraftSource] = useState(persistedSource);
   const [open, setOpen] = useState(false);
   const [localError, setLocalError] = useState("");
   const [saving, setSaving] = useState(false);
-  const saveRequestRef = useRef({ id: 0, controller: null });
 
   useEffect(() => {
-    if (!ready || !isAdmin) return undefined;
-    const controller = new AbortController();
-    void consoleJson("/api/admin/settings", { signal: controller.signal, ensureSession: false })
-      .then((data) => {
-        if (!controller.signal.aborted) setSettings(fromAdminSettings(data));
-      })
-      .catch((requestError) => {
-        if (!controller.signal.aborted) setError(requestError.message);
-      });
-    return () => {
-      controller.abort();
-    };
-  }, [isAdmin, ready, setError]);
+    if (!open) {
+      setDraft(storedConfig);
+      setDraftSource(persistedSource);
+    }
+  }, [open, persistedSource, storedConfig.method, storedConfig.url, storedConfig.headersText]);
+  useEffect(() => {
+    setOpen(false);
+    setDraft(storedConfig);
+    setDraftSource(persistedSource);
+    setLocalError("");
+  }, [allowDefault, scope]);
 
-  const invalidateSaveRequest = useCallback(() => {
-    saveRequestRef.current.controller?.abort();
-    saveRequestRef.current = {
-      id: saveRequestRef.current.id + 1,
-      controller: null,
-    };
-    setSaving(false);
-  }, []);
-
+  const source = allowDefault
+    ? (open ? draftSource : persistedSource)
+    : "personal";
+  const effective = persistedSource === "personal" ? storedConfig : defaultSettings;
   const openSettings = useCallback(() => {
-    invalidateSaveRequest();
-    setDraft({ ...settings });
+    setDraft(storedConfig);
+    setDraftSource(persistedSource);
     setLocalError("");
     setOpen(true);
-  }, [invalidateSaveRequest, settings]);
-
+  }, [persistedSource, storedConfig]);
   const closeSettings = useCallback(() => {
-    invalidateSaveRequest();
     setLocalError("");
     setOpen(false);
-  }, [invalidateSaveRequest]);
-
+  }, []);
   const setMailOpen = useCallback((nextOpen) => {
     if (nextOpen) openSettings();
     else closeSettings();
   }, [closeSettings, openSettings]);
-
   const updateDraft = useCallback((nextDraft) => {
-    invalidateSaveRequest();
-    setDraft(nextDraft);
-  }, [invalidateSaveRequest]);
-
-  const save = useCallback(async (event) => {
-    event.preventDefault();
-    if (!isAdmin) {
-      setLocalError("收码平台配置由管理员统一管理");
-      return;
-    }
-    try {
-      buildMailRequestConfig(draft);
-    } catch (requestError) {
-      setLocalError(requestError.message);
-      return;
-    }
-    const requestId = saveRequestRef.current.id + 1;
-    const controller = new AbortController();
-    saveRequestRef.current = { id: requestId, controller };
-    setSaving(true);
     setLocalError("");
-    try {
-      const saved = await consoleJson("/api/admin/settings", {
-        method: "PATCH",
-        ensureSession: false,
-        body: JSON.stringify(adminSettingsPayload({ ...draft, headersText: draft.headersText })),
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted || saveRequestRef.current.id !== requestId) return;
-      setSettings(fromAdminSettings(saved));
-      await bootstrapConsole({ force: true, signal: controller.signal });
-      closeSettings();
-    } catch (requestError) {
-      if (!controller.signal.aborted && saveRequestRef.current.id === requestId) {
-        setLocalError(requestError.message);
-      }
-    } finally {
-      if (saveRequestRef.current.id === requestId) {
-        saveRequestRef.current.controller = null;
-        setSaving(false);
-      }
-    }
-  }, [closeSettings, draft, isAdmin, settings]);
-
-  useEffect(() => () => {
-    saveRequestRef.current.controller?.abort();
-    saveRequestRef.current = {
-      id: saveRequestRef.current.id + 1,
-      controller: null,
-    };
+    setDraft((current) => typeof nextDraft === "function"
+      ? nextDraft(current)
+      : { ...current, ...nextDraft });
   }, []);
+  const setSource = useCallback((nextSource) => {
+    setDraftSource(allowDefault && nextSource === "default" ? "default" : "personal");
+    setLocalError("");
+  }, [allowDefault]);
+  const clearPersonal = useCallback(() => {
+    try {
+      writePersonalSettings(scope, { mail: { source: "personal", config: {} } });
+      setDraft(normalizeMailRequestSettings({}));
+      setDraftSource("personal");
+      setLocalError("");
+    } catch (error) {
+      setLocalError(error.message);
+    }
+  }, [scope]);
+  const save = useCallback((event) => {
+    event.preventDefault();
+    setSaving(true);
+    try {
+      if (allowDefault && draftSource === "default") {
+        writePersonalSettings(scope, { mail: { source: "default", config: storedPersonalConfig } });
+        closeSettings();
+        return;
+      }
+      const config = buildMailRequestConfig(draft);
+      writePersonalSettings(scope, {
+        mail: { source: "personal", config },
+      });
+      setDraft(normalizeMailRequestSettings(config));
+      setDraftSource("personal");
+      closeSettings();
+    } catch (error) {
+      setLocalError(error.message);
+    } finally {
+      setSaving(false);
+    }
+  }, [allowDefault, closeSettings, draft, draftSource, scope, storedPersonalConfig]);
+
+  const personalConfigured = hasPersonalConfig(personal, "mail", { allowDefault });
+  const selectedSummary = source === "personal"
+    ? personalConfigured
+      ? formatMailRequestSummary(storedConfig)
+      : "本机未配置 · 支持手动输入验证码"
+    : features.mailConfigured ? `管理员后台默认 · ${formatMailRequestSummary(defaultSettings)}` : "管理员后台未配置";
 
   return {
-    mailSettings: settings,
+    mailSettings: effective,
     mailDraft: draft,
+    mailSource: source,
+    mailDefaultConfigured: allowDefault && features.mailConfigured === true,
+    mailPersonalConfigured: personalConfigured,
     mailOpen: open,
-    setMailOpen,
     mailError: localError,
     mailSaving: saving,
+    mailSummary: selectedSummary,
+    mailIntegration: integration,
     openMail: openSettings,
+    setMailOpen,
     setMailDraft: updateDraft,
+    setMailSource: setSource,
+    clearMailPersonal: clearPersonal,
     saveMail: save,
     formatMailRequestSummary,
   };

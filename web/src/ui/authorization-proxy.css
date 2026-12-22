@@ -1,0 +1,132 @@
+.authorization-proxy-section {
+  margin: 0 0 16px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+  color: var(--app-text);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+}
+
+.authorization-proxy-heading {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.authorization-proxy-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--app-info);
+}
+
+.authorization-proxy-title-row :is(h2, h3) {
+  margin: 0;
+  color: var(--app-text);
+  font-size: 13px;
+  font-weight: 750;
+}
+
+.authorization-proxy-heading p {
+  margin: 5px 0 0;
+  color: var(--app-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.authorization-proxy-rule {
+  margin: 0;
+  color: var(--app-text-muted);
+  font-size: 12px;
+}
+
+.authorization-proxy-state {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.authorization-proxy-state--ok {
+  color: var(--app-positive);
+  background: var(--app-positive-soft);
+}
+
+.authorization-proxy-state--warning {
+  color: var(--app-warning);
+  background: var(--app-warning-soft);
+}
+
+.authorization-proxy-state--danger {
+  color: var(--app-danger);
+  background: var(--app-danger-soft);
+}
+
+.authorization-proxy-section .proxy-pool-input--compact {
+  width: 100%;
+}
+
+.authorization-proxy-section > .app-feedback {
+  margin: 0;
+}
+
+.authorization-proxy-section--inline {
+  margin: 0;
+  padding: 12px 14px;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--app-border);
+  border-radius: 0;
+}
+
+.authorization-proxy-section--inline .authorization-proxy-heading {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.authorization-proxy-section--inline .authorization-proxy-title-row {
+  color: var(--app-text-muted);
+}
+
+.authorization-proxy-section--inline .authorization-proxy-state {
+  padding: 3px 6px;
+}
+
+.authorization-proxy-section--inline > .app-feedback {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  font-size: 11px;
+}
+
+.authorization-proxy-section--inline .authorization-proxy-rule {
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+@media (max-width: 720px) {
+  .authorization-proxy-heading {
+    display: grid;
+    gap: 8px;
+  }
+
+  .authorization-proxy-section--inline .authorization-proxy-heading {
+    display: flex;
+  }
+
+  .authorization-proxy-state {
+    justify-self: start;
+  }
+}

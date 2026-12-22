@@ -1,0 +1,256 @@
+.proxy-pool-input {
+  --proxy-pool-text: var(--app-text);
+  --proxy-pool-soft: var(--app-text-soft);
+  --proxy-pool-muted: var(--app-text-muted);
+  --proxy-pool-faint: var(--app-text-faint);
+  --proxy-pool-surface: var(--app-surface-soft);
+  --proxy-pool-border: var(--app-border-strong);
+  --proxy-pool-border-soft: var(--app-border);
+  --proxy-pool-accent: var(--app-accent);
+  --proxy-pool-focus: var(--app-focus);
+  min-width: 0;
+  color: var(--proxy-pool-soft);
+}
+
+.proxy-pool-input details {
+  min-width: 0;
+  border: 1px solid var(--proxy-pool-border-soft);
+  border-radius: 8px;
+  background: var(--proxy-pool-surface);
+}
+
+.proxy-pool-input summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.proxy-pool-input summary::-webkit-details-marker {
+  display: none;
+}
+
+.proxy-pool-summary {
+  min-height: 40px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--proxy-pool-text);
+}
+
+.proxy-pool-summary > svg {
+  margin-left: auto;
+  color: var(--proxy-pool-muted);
+  transition: transform .16s ease;
+}
+
+.proxy-pool-input details[open] > .proxy-pool-summary > svg {
+  transform: rotate(180deg);
+}
+
+.proxy-pool-summary-main {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.proxy-pool-summary-main strong {
+  flex: 0 0 auto;
+  font-size: 12px;
+}
+
+.proxy-pool-summary-main span {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--proxy-pool-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proxy-pool-body {
+  padding: 0 10px 10px;
+  display: grid;
+  gap: 8px;
+}
+
+.proxy-pool-body textarea {
+  width: 100%;
+  min-height: 104px;
+  padding: 10px 11px;
+  color: var(--proxy-pool-text);
+  background: var(--proxy-pool-surface);
+  border: 1px solid var(--proxy-pool-border);
+  border-radius: 7px;
+  outline: 0;
+  resize: vertical;
+  font-family: Consolas, "SFMono-Regular", monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.proxy-pool-body textarea:focus {
+  border-color: var(--proxy-pool-accent);
+  box-shadow: 0 0 0 3px var(--proxy-pool-focus);
+}
+
+.proxy-pool-body textarea:disabled {
+  color: var(--proxy-pool-muted);
+  background: var(--proxy-pool-border-soft);
+  cursor: not-allowed;
+}
+
+.proxy-pool-body textarea::placeholder {
+  color: var(--proxy-pool-faint);
+}
+
+.proxy-pool-help,
+.proxy-pool-policy {
+  margin: 0;
+  color: var(--proxy-pool-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.proxy-pool-policy code {
+  color: var(--proxy-pool-text);
+  font-family: Consolas, "SFMono-Regular", monospace;
+}
+
+.proxy-pool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.proxy-pool-button {
+  min-height: 30px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--proxy-pool-soft);
+  background: transparent;
+  border: 1px solid var(--proxy-pool-border);
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.proxy-pool-button:hover:not(:disabled) {
+  color: var(--proxy-pool-text);
+  border-color: var(--proxy-pool-accent);
+}
+
+.proxy-pool-button--primary {
+  color: var(--app-on-primary);
+  background: var(--app-primary);
+  border-color: var(--app-primary);
+}
+
+.proxy-pool-button--primary:hover:not(:disabled) {
+  color: var(--app-on-primary);
+  background: var(--app-primary-hover);
+  border-color: var(--app-primary-hover);
+}
+
+.proxy-pool-button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.proxy-pool-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--proxy-pool-muted);
+  font-size: 11px;
+}
+
+.proxy-pool-spin {
+  animation: proxy-pool-spin .8s linear infinite;
+}
+
+.proxy-pool-results {
+  display: grid;
+  gap: 5px;
+  padding-top: 2px;
+}
+
+.proxy-pool-result {
+  min-width: 0;
+  padding: 6px 8px;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--proxy-pool-soft);
+  background: var(--proxy-pool-surface);
+  border-left: 3px solid var(--proxy-pool-muted);
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.proxy-pool-result > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proxy-pool-result > span:last-child {
+  color: var(--proxy-pool-muted);
+  text-align: right;
+}
+
+.proxy-pool-result.is-ok {
+  border-left-color: var(--app-positive);
+}
+
+.proxy-pool-result.is-failed {
+  border-left-color: var(--app-danger);
+}
+
+.proxy-pool-input--compact {
+  width: min(420px, 42vw);
+}
+
+.proxy-pool-input--inline details {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.proxy-pool-input--inline .proxy-pool-summary {
+  min-height: 32px;
+  padding: 4px 0;
+}
+
+.proxy-pool-input--inline .proxy-pool-summary-main {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.proxy-pool-input--inline .proxy-pool-body {
+  padding: 8px 0 0;
+}
+
+@keyframes proxy-pool-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (max-width: 720px) {
+  .proxy-pool-input--compact {
+    width: 100%;
+  }
+
+  .proxy-pool-result {
+    display: grid;
+    gap: 3px;
+  }
+
+  .proxy-pool-result > span:last-child {
+    text-align: left;
+  }
+}

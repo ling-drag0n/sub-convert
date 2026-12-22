@@ -192,7 +192,8 @@ async function createServiceFixture(t) {
   const access = {
     getSettings: () => ({
       limits: { protocol: 4, network: 4, queue: 100, keyQueue: 100, guestQueue: 100 },
-      integrations: { proxyUrl: null, sms: {} },
+      // 测试服务始终暂停，不发网络请求；满足重新排队所需的代理前置条件。
+      integrations: { proxyEnabled: true, proxyUrl: "http://127.0.0.1:1", sms: {} },
     }),
     require() {},
     requireAdmin() {},

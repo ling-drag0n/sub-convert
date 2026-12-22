@@ -6,16 +6,13 @@ const base = `http://127.0.0.1:${port}`;
 const publicBase = process.argv[3] || base;
 let codexAuthorizeCount = 0;
 let sessionSelectInvocationId = null;
-
-const idTokenPayload = Buffer.from(JSON.stringify({
-  email: "expiry-test@example.com",
-  sid: "mock-account-id",
-  sub: "mock-user-id",
-})).toString("base64url");
+let lastLoginHint = "";
+let codexState = "";
+let oauthMode = false;
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", base);
-  await readBody(req);
+  const body = await readBody(req);
 
   if (req.method === "GET" && url.pathname === "/") {
     res.setHeader("set-cookie", [
@@ -27,7 +24,20 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/api/auth/providers") return sendJson(res, 200, {});
   if (req.method === "GET" && url.pathname === "/api/auth/csrf") return sendJson(res, 200, { csrfToken: "mock-csrf" });
   if (req.method === "POST" && url.pathname === "/api/auth/signin/openai") {
+    lastLoginHint = url.searchParams.get("login_hint") || "";
+    oauthMode = false;
     return sendJson(res, 200, { url: `${publicBase}/api/accounts/authorize` });
+  }
+  if (req.method === "POST" && url.pathname === "/api/accounts/authorize/continue") {
+    const payload = parseJson(body);
+    if (!oauthMode || payload?.username?.value !== lastLoginHint) {
+      return sendJson(res, 400, { error: { message: "missing OAuth account context" } });
+    }
+    return sendJson(res, 200, {
+      continue_url: `${publicBase}/email-verification`,
+      page: { type: "email_verification" },
+      "oai-client-auth-session": { email: lastLoginHint },
+    });
   }
   if (req.method === "GET" && url.pathname === "/api/accounts/authorize") {
     return redirect(res, `${publicBase}/email-verification`);
@@ -43,6 +53,13 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === "GET" && url.pathname === "/web-callback") return redirect(res, `${publicBase}/`);
   if (req.method === "GET" && url.pathname === "/oauth/authorize") {
+    lastLoginHint = url.searchParams.get("login_hint") || "";
+    codexState = url.searchParams.get("state") || "";
+    oauthMode = true;
+    res.setHeader("set-cookie", [
+      `oai-auth-state=${encodeURIComponent(codexState)}; Path=/`,
+      `oai-device-id=${encodeURIComponent(url.searchParams.get("device_id") || "")}; Path=/`,
+    ]);
     codexAuthorizeCount += 1;
     if (codexAuthorizeCount === 1) return redirect(res, `${publicBase}/choose-an-account`);
     const callback = new URL("http://localhost:1455/auth/callback");
@@ -78,7 +95,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       access_token: "mock-access-token",
       refresh_token: "mock-refresh-token",
-      id_token: `e30.${idTokenPayload}.signature`,
+      id_token: `e30.${encodeIdTokenPayload("authsess-expiry-initial")}.signature`,
     });
   }
   return sendJson(res, 404, { error: "not found" });
@@ -106,5 +123,25 @@ function sendText(res, status, text, contentType = "text/plain") {
 async function readBody(req) {
   for await (const _chunk of req) {
     // Drain the request so keep-alive connections can be reused.
+  }
+}
+
+function encodeIdTokenPayload(sid) {
+  return Buffer.from(JSON.stringify({
+    email: "expiry-test@example.com",
+    sid,
+    sub: "mock-user-id",
+    "https://api.openai.com/auth": {
+      user_id: "mock-user-id",
+      chatgpt_account_id: "mock-account-id",
+    },
+  })).toString("base64url");
+}
+
+function parseJson(value) {
+  try {
+    return JSON.parse(String(value || ""));
+  } catch {
+    return null;
   }
 }

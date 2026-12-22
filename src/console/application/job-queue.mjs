@@ -4,6 +4,7 @@ import { moduleForMode } from "../../../shared/access-contract.mjs";
 export function createJobQueue({
   jobs,
   getLimits,
+  getProtocolCapacity = null,
   checkScope,
   networkCount = () => 0,
   isActive,
@@ -23,7 +24,18 @@ export function createJobQueue({
   let flight;
   let dirty = false;
   let closed = false;
-  const active = () => [...jobs.values()].filter((job) => occupiesActiveSlot(job) || job.child);
+  const readActiveState = () => {
+    const state = {
+      jobs: new Set(),
+      emailCounts: new Map(),
+      scopeCounts: new Map(),
+      count: 0,
+    };
+    for (const job of jobs.values()) {
+      if (occupiesActiveSlot(job) || job.child) addActive(state, job);
+    }
+    return state;
+  };
 
   function schedule() {
     if (closed || shouldPause?.()) return;
@@ -38,19 +50,29 @@ export function createJobQueue({
     return flight;
   }
   async function run() {
+    // 一个调度轮次只建立一次全局活跃索引。后续只维护受本轮影响的条目，
+    // 避免 queued 数量较大时对 jobs Map 做 O(n²) 重复扫描。
+    let activeState;
     while (dirty && !closed && !shouldPause?.()) {
       dirty = false;
+      activeState = readActiveState();
       const queuedJobs = [...jobs.values()]
         .filter((job) => job.status === "queued" && !job.deleted && !job.pendingCreation)
         .sort((left, right) => String(left.queuedAt || left.createdAt)
           .localeCompare(String(right.queuedAt || right.createdAt)));
       for (const job of queuedJobs) {
         if (closed || shouldPause?.()) return;
-        if (active().length >= getLimits().protocol) break;
+        reconcileActive(activeState, occupiesActiveSlot);
+        if (activeState.count >= protocolLimit(activeState.count)) break;
         const mode = job.queuedMode || "full";
+        const candidate = captureQueueCandidate(job);
         let principal;
-        try { principal = await checkScope(job.scope, moduleForMode(mode)); }
-        catch (error) {
+        await job.metadataWritePromise;
+        if (closed || shouldPause?.() || !isQueueCandidate(job, candidate)) continue;
+        try {
+          principal = await checkScope(job.scope, moduleForMode(mode));
+        } catch (error) {
+          if (!isQueueCandidate(job, candidate)) continue;
           if (error.status === 503) throw error;
           job.status = "canceled";
           job.prompt = "工作区或模块权限已失效，任务已取消";
@@ -58,14 +80,13 @@ export function createJobQueue({
           await saveJobMetadata(job);
           continue;
         }
-        if (closed || shouldPause?.() || job.status !== "queued" || job.deleted) continue;
-        await job.metadataWritePromise;
-        if (closed || shouldPause?.() || job.status !== "queued" || job.deleted) continue;
-        const running = active();
-        if (running.length >= getLimits().protocol) break;
+        if (closed || shouldPause?.() || !isQueueCandidate(job, candidate)) continue;
+        reconcileActive(activeState, occupiesActiveSlot);
+        if (activeState.count >= protocolLimit(activeState.count)) break;
         // 跳过达到工作区限额或邮箱正忙的条目，不阻塞其它 Key。
-        if (running.some((item) => item.email.toLowerCase() === job.email.toLowerCase())
-          || running.filter((item) => item.scope === job.scope).length + networkCount(job.scope) >= principal.maxConcurrency) continue;
+        const email = String(job.email || "").toLowerCase();
+        if ((activeState.emailCounts.get(email) || 0) > 0
+          || (activeState.scopeCounts.get(job.scope) || 0) + networkCount(job.scope) >= principal.maxConcurrency) continue;
         const queueRunId = createRunId();
         job.queueRunId = queueRunId;
         job.status = mode === "refresh"
@@ -84,15 +105,70 @@ export function createJobQueue({
               : "正在建立登录会话");
         job.queuedAt = null;
         job.updatedAt = now();
+        addActive(activeState, job);
         try {
           await saveJobMetadata(job);
-          if (closed || shouldPause?.() || job.queueRunId !== queueRunId || job.deleted) continue;
-          void Promise.resolve(prepareAndLaunchJob(job, mode, queueRunId)).catch(() => {});
+          if (!isQueueReservation(job, queueRunId, candidate.operationId)) {
+            removeActive(activeState, job);
+            continue;
+          }
         } catch (error) {
+          if (!isQueueReservation(job, queueRunId, candidate.operationId)) {
+            removeActive(activeState, job);
+            continue;
+          }
+          removeActive(activeState, job);
           job.status = "failed";
           job.prompt = "任务状态保存失败，未启动协议进程";
           job.lastError = error.message;
           job.queueRunId = null;
+          throw error;
+        }
+        try {
+          principal = await checkScope(job.scope, moduleForMode(mode));
+        } catch (error) {
+          if (!isQueueReservation(job, queueRunId, candidate.operationId)) {
+            removeActive(activeState, job);
+            continue;
+          }
+          if (error.status === 503) {
+            await rollbackReservation(job, activeState, candidate, queueRunId, saveJobMetadata, now);
+            throw error;
+          }
+          removeActive(activeState, job);
+          job.status = "canceled";
+          job.queueRunId = null;
+          job.prompt = "工作区或模块权限已失效，任务已取消";
+          await saveJobMetadata(job);
+          continue;
+        }
+        reconcileActive(activeState, occupiesActiveSlot);
+        // 保存完成后再次检查资源、邮箱和最新工作区额度。此时只回滚当前
+        // 尚未启动的预留，不触碰已经运行的其它任务。
+        if (
+          closed
+          || shouldPause?.()
+          || !isQueueReservation(job, queueRunId, candidate.operationId)
+          || !canLaunchReserved(job, activeState, principal, protocolLimit(activeState.count), networkCount)
+        ) {
+          if (!closed && !shouldPause?.() && isQueueReservation(job, queueRunId, candidate.operationId)) {
+            await rollbackReservation(job, activeState, candidate, queueRunId, saveJobMetadata, now);
+          } else {
+            removeActive(activeState, job);
+          }
+          continue;
+        }
+        // 让同步抛错也进入 Promise 链，同时保留同步异常的失败收尾。
+        try {
+          void Promise.resolve(prepareAndLaunchJob(job, mode, queueRunId)).catch(() => {});
+        } catch (error) {
+          removeActive(activeState, job);
+          if (isQueueReservation(job, queueRunId, candidate.operationId)) {
+            job.status = "failed";
+            job.prompt = "协议进程启动失败";
+            job.lastError = error.message;
+            job.queueRunId = null;
+          }
           throw error;
         }
       }
@@ -107,12 +183,122 @@ export function createJobQueue({
     job.queuedAt = now();
     job.queuedStartPrompt = startPrompt;
     job.updatedAt = now();
-    void saveJobMetadata(job).catch(() => {});
+    const persisted = Promise.resolve().then(() => saveJobMetadata(job));
+    persisted.catch(() => {});
     schedule();
+    return persisted;
   }
 
   return Object.freeze({
     schedule, enqueue,
     async close() { closed = true; await flight?.catch(() => {}); },
   });
+
+  function protocolLimit(activeCount) {
+    const configured = Number(getLimits()?.protocol);
+    const configuredLimit = Number.isFinite(configured) && configured >= 0
+      ? Math.floor(configured)
+      : 0;
+    if (typeof getProtocolCapacity !== "function") return configuredLimit;
+    try {
+      const result = getProtocolCapacity({ configuredLimit, active: activeCount });
+      if (result && typeof result.then === "function") {
+        void Promise.resolve(result).catch(() => {});
+        return 0;
+      }
+      const value = typeof result === "number"
+        ? result
+        : Number(result?.limit ?? (
+          Number.isFinite(Number(result?.availableSlots))
+            ? activeCount + Number(result.availableSlots)
+            : NaN
+        ));
+      return Number.isFinite(value) && value >= 0
+        ? Math.min(configuredLimit, Math.floor(value))
+        : 0;
+    } catch {
+      // 资源采样失败时保守等待，避免在未知资源状态下放大并发。
+      return 0;
+    }
+  }
+}
+
+function addActive(state, job) {
+  if (state.jobs.has(job)) return;
+  state.jobs.add(job);
+  state.count += 1;
+  const email = String(job.email || "").toLowerCase();
+  state.emailCounts.set(email, (state.emailCounts.get(email) || 0) + 1);
+  state.scopeCounts.set(job.scope, (state.scopeCounts.get(job.scope) || 0) + 1);
+}
+
+function removeActive(state, job) {
+  if (!state.jobs.delete(job)) return;
+  state.count -= 1;
+  const email = String(job.email || "").toLowerCase();
+  decrement(state.emailCounts, email);
+  decrement(state.scopeCounts, job.scope);
+}
+
+function reconcileActive(state, occupiesActiveSlot) {
+  for (const job of state.jobs) {
+    if (!occupiesActiveSlot(job) && !job.child) removeActive(state, job);
+  }
+}
+
+function captureQueueCandidate(job) {
+  return {
+    queueRunId: job.queueRunId ?? null,
+    operationId: job.operationId,
+    queuedAt: job.queuedAt ?? null,
+    queuedMode: job.queuedMode ?? null,
+  };
+}
+
+function isQueueCandidate(job, candidate) {
+  return job.status === "queued"
+    && !job.deleted
+    && !job.pendingCreation
+    && (job.queueRunId ?? null) === candidate.queueRunId
+    && job.operationId === candidate.operationId
+    && (job.queuedAt ?? null) === candidate.queuedAt
+    && (job.queuedMode ?? null) === candidate.queuedMode;
+}
+
+function isQueueReservation(job, queueRunId, operationId) {
+  return !job.deleted
+    && !job.pendingCreation
+    && job.queueRunId === queueRunId
+    && job.operationId === operationId
+    && job.status !== "queued"
+    && !["completed", "failed", "canceled", "reauth_required", "resume_available"].includes(job.status);
+}
+
+function canLaunchReserved(job, state, principal, limit, networkCount) {
+  if (state.count > limit) return false;
+  const email = String(job.email || "").toLowerCase();
+  if ((state.emailCounts.get(email) || 0) > 1) return false;
+  const scopeCount = Math.max(0, (state.scopeCounts.get(job.scope) || 0) - 1);
+  return scopeCount + networkCount(job.scope) < principal.maxConcurrency;
+}
+
+async function rollbackReservation(job, state, candidate, queueRunId, saveJobMetadata, now) {
+  if (!isQueueReservation(job, queueRunId, candidate.operationId)) {
+    removeActive(state, job);
+    return false;
+  }
+  removeActive(state, job);
+  job.status = "queued";
+  job.queueRunId = candidate.queueRunId;
+  job.queuedAt = candidate.queuedAt;
+  job.prompt = "已加入任务队列";
+  job.updatedAt = now();
+  await saveJobMetadata(job).catch(() => {});
+  return true;
+}
+
+function decrement(map, key) {
+  const value = (map.get(key) || 0) - 1;
+  if (value > 0) map.set(key, value);
+  else map.delete(key);
 }

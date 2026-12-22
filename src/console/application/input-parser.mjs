@@ -1,5 +1,4 @@
 export function createInputParser({
-  getMailRequestConfig = () => ({ method: "GET", url: null }),
   validateMailApiUrl,
   loginTotpSecret,
   maxBatchJobs = 500,
@@ -8,14 +7,13 @@ export function createInputParser({
   if (typeof validateMailApiUrl !== "function") throw new TypeError("input parser requires validateMailApiUrl");
   if (!(loginTotpSecret instanceof RegExp)) throw new TypeError("input parser requires loginTotpSecret");
 
-  function normalizeLoginCredentials(value = {}) {
-    const config = getMailRequestConfig() || {};
+  function normalizeLoginCredentials(value = {}, config = { method: "GET", url: null }) {
     const password = typeof value.password === "string" ? value.password : "";
     const mailRequestBody = typeof value.mailRequestBody === "string" ? value.mailRequestBody : "";
-    const configuredPostUrl = config.method === "POST" && validateMailApiUrl(config.url) ? config.url : null;
+    const configuredUrl = validateMailApiUrl(config.url) ? config.url : null;
     const mailApiUrl = validateMailApiUrl(value.mailApiUrl)
       ? String(value.mailApiUrl).trim()
-      : mailRequestBody && configuredPostUrl ? configuredPostUrl : null;
+      : configuredUrl && (config.method === "GET" || mailRequestBody) ? configuredUrl : null;
     const totpSecret = value.totpSecret ? normalizeTotpSecret(value.totpSecret) : "";
     return { loginMode: password ? "password" : "email_otp", mailApiUrl, mailRequestBody, password, totpSecret };
   }
@@ -29,7 +27,7 @@ export function createInputParser({
     return normalized;
   }
 
-  function parseBatchEntries(value, requestConfig = getMailRequestConfig()) {
+  function parseBatchEntries(value, requestConfig = { method: "GET", url: null }) {
     const lines = String(value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
     if (!lines.length) throw inputError(400, "请至少输入一行账号信息");
     if (lines.length > maxBatchJobs) throw inputError(400, `一次最多添加 ${maxBatchJobs} 条任务`);

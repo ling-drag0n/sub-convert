@@ -1,0 +1,54 @@
+.status-badge {
+  width: fit-content;
+  min-height: 25px;
+  padding: 4px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 6px;
+  color: var(--app-info);
+  background: var(--app-info-soft);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.status-badge.email_otp,
+.status-badge.password,
+.status-badge.mfa_otp,
+.status-badge.totp_setup_otp,
+.status-badge.phone,
+.status-badge.phone_otp,
+.status-badge.resume_available {
+  color: var(--app-warning);
+  background: var(--app-warning-soft);
+}
+
+.status-badge.completed {
+  color: var(--app-positive);
+  background: var(--app-positive-soft);
+}
+
+.status-badge.failed,
+.status-badge.reauth_required {
+  color: var(--app-danger);
+  background: var(--app-danger-soft);
+}
+
+.status-badge.canceled {
+  color: var(--app-text-muted);
+  background: var(--app-surface-soft);
+}
+
+.status-badge .spin {
+  animation: job-status-spin 1s linear infinite;
+}
+
+@keyframes job-status-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-badge .spin { animation: none; }
+}

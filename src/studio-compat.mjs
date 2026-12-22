@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { validateOAuthResult } from "./oauth-result.mjs";
+import { validateAuthorizationResult } from "./web-session-result.mjs";
+import { normalizeOAuthWorkspaces } from "./oauth-workspaces.mjs";
 import { EMAIL_CODE, PHONE_CODE, PHONE_NUMBER } from "../shared/auth-contract.mjs";
+import { normalizeAuthorizationMode } from "../shared/authorization-mode.mjs";
 
 const MODES = new Set(["password", "password_2fa", "password_mfa", "email_otp"]);
 const TERMINAL = new Set(["completed", "failed", "canceled", "reauth_required", "resume_available"]);
@@ -38,7 +40,7 @@ function routeModule(pathname) {
 }
 
 export function createStudioCompat({
-  readJson, sendJson, withEmailJobLock, startStudio, submitJobInput, cancelJob,
+  readJson, sendJson, withEmailJobLock, startStudio, startWorkspace: startWorkspaceJob, submitJobInput, cancelJob,
   publicJob, network, sanitize = (value) => String(value),
   access,
   pollIntervalMs = 150, maxWaitMs = 25 * 60_000,
@@ -106,13 +108,18 @@ export function createStudioCompat({
   function challenge(session, type) {
     session.expiresAt = Date.now() + challengeTtlMs;
     session.challengeType = type;
+    const web = session.authorizationMode === "web";
+    const reason = type === "email_otp" && session.job.emailOtpRejected
+      ? web ? "invalid_code" : "oauth_invalid_code"
+      : web ? "web_session_required" : "oauth_required";
     return {
       status: "challenge_required",
       job_id: session.job.id,
+      authorization_mode: session.authorizationMode,
       challenge: {
         id: session.id,
         type,
-        reason: "oauth_required",
+        reason,
         expires_in: Math.max(1, Math.floor(challengeTtlMs / 1000)),
         attempts_left: 3,
         ...(type.startsWith("phone") ? {
@@ -125,18 +132,31 @@ export function createStudioCompat({
 
   async function completed(session) {
     const data = JSON.parse(await fs.readFile(session.job.outputPath, "utf8"));
-    const credentials = validateOAuthResult(data, { email: session.job.email, accountId: session.accountId });
+    const validated = validateAuthorizationResult(data, {
+      authorizationMode: session.authorizationMode,
+      email: session.job.email,
+      accountId: session.accountId,
+      requireComplete: session.authorizationMode !== "web",
+    });
+    const { credentials } = validated;
     sessions.delete(session.id);
-    return {
+    const result = {
       status: "completed",
       job_id: session.job.id,
+      workspace_id: session.job.workspaceId || null,
+      authorization_mode: session.authorizationMode,
+      workspaces: normalizeOAuthWorkspaces(validated.workspaces || session.job.workspaces),
       credential: {
         ...credentials,
-        type: "codex",
+        type: session.authorizationMode === "web" ? "web_session" : "codex",
         email: credentials.email || session.job.email,
         last_refresh: new Date().toISOString(),
       },
     };
+    if (session.authorizationMode === "web") {
+      result.web_session = data;
+    }
+    return result;
   }
 
   async function waitForResult(session, signal, progress) {
@@ -148,7 +168,8 @@ export function createStudioCompat({
       const job = session.job;
       if (job.status === "completed" && job.resultSaved) return completed(session);
       if (TERMINAL.has(job.status)) {
-        throw failure(422, job.status === "canceled" ? "cancelled" : "relogin_failed",
+        const code = job.status === "canceled" ? "cancelled" : job.verificationFailure || "relogin_failed";
+        throw failure(422, code,
           job.lastError || job.prompt || "授权未完成，请检查资料后重试");
       }
       if (job.status === "mfa_otp") {
@@ -185,6 +206,11 @@ export function createStudioCompat({
     const email = String(body.email || "").trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw failure(400, "invalid_email", "请输入有效邮箱");
     if (!MODES.has(body.auth_mode)) throw failure(400, "invalid_auth_mode", "登录方式无效");
+    const hasAuthorizationMode = Object.hasOwn(body, "authorization_mode")
+      || Object.hasOwn(body, "authorizationMode");
+    const requestedAuthorizationMode = hasAuthorizationMode
+      ? normalizeAuthorizationMode(body.authorization_mode ?? body.authorizationMode)
+      : null;
     const password = typeof body.password === "string" ? body.password : "";
     const mfaCode = String(body.mfa_code || "").trim();
     if (body.auth_mode !== "email_otp" && !password) throw failure(400, "password_required", "当前登录方式需要密码");
@@ -192,12 +218,58 @@ export function createStudioCompat({
     const credentials = {
       password: body.auth_mode === "email_otp" ? "" : password,
       totpSecret: body.auth_mode === "email_otp" ? "" : String(body.mfa_secret || ""),
-      mailApiUrl: body.auth_mode === "email_otp" ? String(body.inbox_url || "") : "",
+      mailApiUrl: String(body.inbox_url || ""),
     };
-    const job = await startStudio(email, credentials, principal);
+    const requestedWorkspaceId = String(body.account_id || "").trim();
+    const job = await startStudio(email, credentials, principal, {
+      proxyUrl: body.proxy_url, integrations: body.integrations,
+      ...(requestedAuthorizationMode ? { authorizationMode: requestedAuthorizationMode } : {}),
+      ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+    });
+    // 新任务由 job-service 默认 OAuth；已有终态任务未显式传模式时沿用原任务模式。
+    const authorizationMode = normalizeAuthorizationMode(
+      job?.authorizationMode ?? requestedAuthorizationMode,
+    );
     const session = {
       id: crypto.randomBytes(32).toString("base64url"), client, scope, principal, job,
-      accountId: String(body.account_id || ""), mfaCode,
+      authorizationMode,
+      accountId: requestedWorkspaceId, mfaCode,
+      operationId: job.operationId,
+      expiresAt: Date.now() + maxWaitMs, busy: false,
+    };
+    sessions.set(session.id, session);
+    return session;
+  }
+
+  async function startWorkspaceSession(req, body, principal) {
+    if (typeof startWorkspaceJob !== "function") {
+      throw failure(503, "workspace_switch_unavailable", "当前服务未启用空间切换");
+    }
+    const client = clientKey(req);
+    const scope = principalScope(principal);
+    access.require(principal, "authorization");
+    const jobId = String(body.job_id || "").trim();
+    const workspaceId = String(body.workspace_id || "").trim();
+    if (!jobId) throw failure(400, "job_id_required", "缺少任务 ID");
+    if (!workspaceId) throw failure(400, "workspace_id_required", "缺少目标空间 ID");
+    const hasAuthorizationMode = Object.hasOwn(body, "authorization_mode")
+      || Object.hasOwn(body, "authorizationMode");
+    const requestedAuthorizationMode = hasAuthorizationMode
+      ? normalizeAuthorizationMode(body.authorization_mode ?? body.authorizationMode)
+      : null;
+    const job = await startWorkspaceJob(jobId, workspaceId, principal, {
+      ...(Object.hasOwn(body, "proxy_url") ? { proxyUrl: body.proxy_url } : {}),
+      ...(Object.hasOwn(body, "integrations") ? { integrations: body.integrations } : {}),
+      ...(requestedAuthorizationMode ? { authorizationMode: requestedAuthorizationMode } : {}),
+    });
+    const authorizationMode = normalizeAuthorizationMode(
+      job?.authorizationMode ?? requestedAuthorizationMode,
+    );
+    const session = {
+      id: crypto.randomBytes(32).toString("base64url"),
+      client, scope, principal, job,
+      authorizationMode,
+      accountId: workspaceId, workspaceId,
       operationId: job.operationId,
       expiresAt: Date.now() + maxWaitMs, busy: false,
     };
@@ -206,6 +278,10 @@ export function createStudioCompat({
   }
 
   async function resume(session, body) {
+    if ((Object.hasOwn(body, "authorization_mode") || Object.hasOwn(body, "authorizationMode"))
+      && normalizeAuthorizationMode(body.authorization_mode ?? body.authorizationMode) !== session.authorizationMode) {
+      throw failure(409, "authorization_mode_mismatch", "当前验证期间不能切换授权方式");
+    }
     if (body.challenge_type === "phone_number") {
       if (session.challengeType !== "phone_number") throw failure(409, "challenge_mismatch", "当前会话未等待手机号");
       const channel = String(body.phone_channel || "sms");
@@ -263,7 +339,7 @@ export function createStudioCompat({
         throw failure(400, "invalid_body", "请求内容必须为 JSON 对象");
       }
       sensitiveValues = Object.entries(body)
-        .filter(([key, value]) => /password|secret|token|code|inbox_url/i.test(key) && typeof value === "string")
+        .filter(([key, value]) => /password|secret|token|code|inbox_url|proxy_url/i.test(key) && typeof value === "string")
         .map(([, value]) => value).filter(Boolean);
       if (pathname === "/api/v1/token/refresh") {
         sendJson(res, 200, await network.refresh(body, { signal: abort.signal, principal }));
@@ -287,10 +363,14 @@ export function createStudioCompat({
         }
         sendJson(res, 200, { status: "cancelled" });
       } else {
-        if (!["start", "resume"].includes(body.action)) throw failure(400, "invalid_action", "重登操作无效");
+        if (!["start", "resume", "workspace"].includes(body.action)) {
+          throw failure(400, "invalid_action", "重登操作无效");
+        }
         session = body.action === "start"
           ? await start(req, body, principal)
-          : sessionFor(req, body.challenge_id, principal);
+          : body.action === "workspace"
+            ? await startWorkspaceSession(req, body, principal)
+            : sessionFor(req, body.challenge_id, principal);
         if (session.busy) throw failure(409, "challenge_busy", "当前验证步骤正在处理，请等待");
         session.busy = true;
         ownsOperation = true;

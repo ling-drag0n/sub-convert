@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { httpError } from "../domain/job-policy.mjs";
+import { assertPrivateIntegrationSource } from "../domain/integration-policy.mjs";
+import { normalizeAuthorizationMode } from "../../../shared/authorization-mode.mjs";
 
 export function createJobFactory({
   jobs,
@@ -25,18 +27,27 @@ export function createJobFactory({
     throw new TypeError("job service requires persistNewJob");
   }
 
-  async function create(email, credentials = {}, proxyUrl = null, principal) {
+  async function create(email, credentials = {}, proxyUrl = null, principal, mailIntegration = {
+    source: "personal", config: { method: "GET", url: null, headers: {} },
+  }, options = {}) {
     if (!principal?.scope) throw httpError(401, "请先验证工作区身份");
-    const normalized = normalizeLoginCredentials(credentials);
+    assertPrivateIntegrationSource(mailIntegration.source, principal.scope);
+    const authorizationMode = normalizeAuthorizationMode(
+      options.authorizationMode ?? options.authorization_mode,
+    );
+    const normalized = normalizeLoginCredentials(credentials, mailIntegration.config);
     const { loginMode, mailApiUrl, mailRequestBody, password, totpSecret } = normalized;
     if (isClosing()) throw httpError(503, "控制台正在关闭");
 
     const id = createId();
     const outputDir = path.join(outputRoot, id);
-    const outputPath = path.join(outputDir, "sub2api-import-oauth.json");
+    const outputPath = path.join(outputDir, authorizationMode === "web"
+      ? "chatgpt-web-session.json"
+      : "sub2api-import-oauth.json");
     const checkpointPath = path.join(outputDir, fileNames.loginCheckpoint);
     const totpResultPath = path.join(outputDir, fileNames.totpSetupResult);
     const passwordAddResultPath = path.join(outputDir, fileNames.passwordAddResult);
+    const operationId = createId();
     let directoryPreparationAttempted = false;
     let job = null;
     let inserted = false;
@@ -74,6 +85,9 @@ export function createJobFactory({
         id,
         scope: principal.scope,
         email,
+        authorizationMode,
+        resultAuthorizationMode: null,
+        resultOutputPath: null,
         status: "queued",
         prompt: "已加入任务队列",
         pendingCreation: true,
@@ -99,6 +113,7 @@ export function createJobFactory({
         proxyUrl,
         mailApiUrl,
         mailRequestBody,
+        mailIntegration,
         mailSeenCandidateKeys: new Set(),
         mailCandidateCounts: new Map(),
         mailStatus: mailApiUrl ? "baseline" : "manual",
@@ -110,17 +125,19 @@ export function createJobFactory({
         phoneError: null,
         restartRequired: false,
         attempt: 1,
-        operationId: createId(),
+        operationId,
         runId: null,
         runMode: null,
         runOutputPath: null,
         runOutputSaved: false,
         runOutputSeedHash: null,
+        resultOperationId: null,
         queuedMode: "full",
         queuedAt: now(),
         queuedStartPrompt: "正在建立登录会话",
         environmentAttemptId: null,
         environmentProfileId: null,
+        environmentProxyTemplate: null,
         fallbackInProgress: false,
         totpSetupSecret: null,
         totpSetupUri: null,
@@ -131,14 +148,15 @@ export function createJobFactory({
         pendingNewPassword: null,
         passwordAddResumesAuthorization: false,
         loginCheckpointAvailable: false,
+        requestedWorkspaceId: options.requestedWorkspaceId || null,
+        workspaceId: null,
+        workspaces: [],
         totpKnownEnabled: false,
         totpSetupAttempt: 0,
         totpResultLoading: false,
         proxyRiskRetryCount: 0,
         proxyConnectionFailureCount: 0,
         proxyRiskRestarting: false,
-        proxySessionAttemptIds: new Set(),
-        proxyAttemptParserTail: "",
         queueRunId: null,
         lastAuthAutomated: false,
         lastAuthAutomationReason: "尚未完成可验证的全自动登录",
@@ -151,8 +169,7 @@ export function createJobFactory({
         autoRepairLastAttemptAt: null,
         autoRepairLastSuccessAt: null,
         autoRepairLastError: null,
-        autoRepairPendingAccountIds: [],
-        autoRepairPendingBackend: null,
+        sub2apiBindings: [],
         autoRepairOperation: null,
         ...newSmsState(),
       };
@@ -160,7 +177,11 @@ export function createJobFactory({
       beginAuthorizationAutomationAttempt(job, "initial");
       if (isClosing()) throw httpError(503, "控制台正在关闭");
       // 归属、排队状态与加密凭据一起提交，成功前调度器看不到该任务。
-      await persistNewJob(job, { password, totpSecret, proxyUrl, mailApiUrl, mailRequestBody });
+      await persistNewJob(
+        job,
+        { password, totpSecret, proxyUrl, mailApiUrl, mailRequestBody },
+        principal.scope,
+      );
       inserted = true;
       // 持久化期间可能触发关闭；关闭已经开始时不再把任务交给调度器。
       // 让统一清理路径删除刚提交的数据库行与输出目录，避免产生“已返回成功但任务未运行”的孤儿任务。

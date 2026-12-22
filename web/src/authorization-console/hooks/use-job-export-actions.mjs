@@ -36,17 +36,22 @@ export function useJobExportActions({
         if (!request.isCurrent("batch-action", controller)) return;
       }
       const merged = mergeDownloadPayloads(payloads);
-      const response = new Response(JSON.stringify({
-        type: "sub2api-data",
-        version: 1,
-        exported_at: new Date().toISOString(),
-        ...merged,
-      }), {
+      const output = merged.type === "authorization-results"
+        ? { ...merged, exported_at: new Date().toISOString() }
+        : {
+          type: "sub2api-data",
+          version: 1,
+          exported_at: new Date().toISOString(),
+          ...merged,
+        };
+      const response = new Response(JSON.stringify(output), {
         headers: { "content-type": "application/json" },
       });
       await saveDownloadResponse(
         response,
-        `sub2api-import-oauth-${capabilities.downloadable}-accounts-${localTimestamp()}.json`,
+        `${output.type === "authorization-results"
+          ? "chatgpt-authorization-results"
+          : "sub2api-import-oauth"}-${capabilities.downloadable}-accounts-${localTimestamp()}.json`,
       );
       if (request.isCurrent("batch-action", controller)) setError("");
     } catch (error) {

@@ -9,18 +9,15 @@ function defineValue(target, name, value) {
   } catch (_) {}
 }
 
+function removeValue(target, name) {
+  try {
+    if (Object.prototype.hasOwnProperty.call(target, name)) delete target[name];
+  } catch (_) {}
+}
+
 function numberOr(value, fallback) {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? number : fallback;
-}
-
-function brandsFromClientHints(value) {
-  const brands = [];
-  const pattern = /"([^"]+)";v="([^"]+)"/g;
-  for (const match of String(value || "").matchAll(pattern)) {
-    brands.push({ brand: match[1], version: match[2] });
-  }
-  return brands;
 }
 
 function installRuntimeEnvironment(win, source = {}) {
@@ -35,16 +32,8 @@ function installRuntimeEnvironment(win, source = {}) {
     : [locale, "zh"];
   const userAgentData = identity.userAgentData && typeof identity.userAgentData === "object"
     ? identity.userAgentData
-    : {};
-  const brands = Array.isArray(userAgentData.brands) && userAgentData.brands.length
-    ? userAgentData.brands
-    : brandsFromClientHints(identity.secChUa);
+    : null;
   const platform = String(identity.platform || "MacIntel");
-  const platformName = String(
-    userAgentData.platform
-      || String(identity.secChUaPlatform || "").replace(/^"|"$/g, "")
-      || (platform === "Win32" ? "Windows" : "macOS"),
-  );
   const screen = identity.screen && typeof identity.screen === "object" ? identity.screen : {};
   const width = numberOr(identity.screenWidth ?? screen.width, 1920);
   const height = numberOr(identity.screenHeight ?? screen.height, 1080);
@@ -58,21 +47,26 @@ function installRuntimeEnvironment(win, source = {}) {
   defineValue(win.navigator, "platform", platform);
   defineValue(win.navigator, "language", locale);
   defineValue(win.navigator, "languages", languages);
-  defineValue(win.navigator, "userAgentData", Object.freeze({
-    brands,
-    mobile: Boolean(userAgentData.mobile ?? identity.secChUaMobile === "?1"),
-    platform: platformName,
-    getHighEntropyValues: async () => ({
+  if (userAgentData) {
+    const { brands, mobile, platform: platformName } = userAgentData;
+    defineValue(win.navigator, "userAgentData", Object.freeze({
       brands,
-      mobile: Boolean(userAgentData.mobile ?? identity.secChUaMobile === "?1"),
+      mobile,
       platform: platformName,
-      architecture: String(userAgentData.architecture || ""),
-      bitness: String(userAgentData.bitness || ""),
-      model: String(userAgentData.model || ""),
-      platformVersion: String(userAgentData.platformVersion || identity.osVersion || ""),
-      uaFullVersion: String(userAgentData.uaFullVersion || ""),
-    }),
-  }));
+      getHighEntropyValues: async () => ({
+        brands,
+        mobile,
+        platform: platformName,
+        architecture: String(userAgentData?.architecture || ""),
+        bitness: String(userAgentData?.bitness || ""),
+        model: String(userAgentData?.model || ""),
+        platformVersion: String(userAgentData?.platformVersion || identity.osVersion || ""),
+        uaFullVersion: String(userAgentData?.uaFullVersion || ""),
+      }),
+    }));
+  } else {
+    removeValue(win.navigator, "userAgentData");
+  }
   defineValue(win.navigator, "hardwareConcurrency", hardwareConcurrency);
   defineValue(win.navigator, "deviceMemory", deviceMemory);
   defineValue(win.navigator, "webdriver", undefined);

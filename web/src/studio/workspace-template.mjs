@@ -3,6 +3,7 @@ import { SESSION_FORMATS } from "./domain/credentials.mjs";
 import { PHONE_CHANNELS } from "./domain/relogin-input.mjs";
 import { DEFAULT_PROBE_MODEL, PROBE_MODELS } from "./api/probe.mjs";
 import { NATIVE_OAUTH_FORMAT, RELOGIN_FORMATS } from "./domain/relogin-export.mjs";
+import { PROMOTION_STATUSES } from "../../../shared/promotion-contract.mjs";
 function workspaceTemplate() {
   return `
   <header class="app-header">
@@ -15,6 +16,9 @@ function workspaceTemplate() {
     </div>
     <div class="header-actions">
       <span class="privacy-state" title="转换在浏览器本地完成；仅主动刷新时按需转发刷新令牌"><i data-lucide="shield-check"></i><span>转换本地处理</span></span>
+      <button class="icon-button theme-toggle-button" id="toggle-theme" type="button" title="切换主题" aria-label="切换主题">
+        <span class="theme-toggle-glyph" aria-hidden="true">☼</span>
+      </button>
       <button class="icon-button" id="clear-all" type="button" title="清空全部数据" aria-label="清空全部数据">
         <i data-lucide="trash-2"></i>
       </button>
@@ -85,9 +89,6 @@ function workspaceTemplate() {
             <div class="session-actions" aria-label="ChatGPT Session">
               <span class="session-actions-label"><i data-lucide="file-json"></i>ChatGPT Session</span>
               <div>
-                <button class="button button-secondary" id="open-session-page" type="button" title="打开 ChatGPT Session 页面">
-                  <i data-lucide="external-link"></i><span>打开页面</span>
-                </button>
                 <button class="button button-secondary" id="read-session-clipboard" type="button" title="读取剪贴板中的 Session JSON">
                   <i data-lucide="clipboard"></i><span>读取剪贴板</span>
                 </button>
@@ -406,44 +407,57 @@ function workspaceTemplate() {
               </div>
             </div>
 
-            <input id="relogin-file-input" type="file" accept=".json,.jsonl,.ndjson,.txt,.csv,.tsv,application/json,text/plain,text/csv" multiple hidden />
-            <input id="relogin-folder-input" type="file" accept=".json,.jsonl,.ndjson,.txt,.csv,.tsv,application/json,text/plain,text/csv" webkitdirectory multiple hidden />
-            <fieldset class="relogin-mode-picker" id="relogin-mode-picker">
-              <legend>登录方式</legend>
-              <div class="relogin-mode-buttons" role="radiogroup" aria-label="失效重登登录方式">
-                <button class="relogin-mode-button" type="button" data-relogin-mode="auto" role="radio" aria-checked="true">
-                  <strong>自动识别</strong><small>逐条准确判定</small>
-                </button>
-                <button class="relogin-mode-button" type="button" data-relogin-mode="password_2fa" role="radio" aria-checked="false">
-                  <strong>密码 + MFA / 2FA</strong><small>mfa 密钥或当前码</small>
-                </button>
-                <button class="relogin-mode-button" type="button" data-relogin-mode="email_otp" role="radio" aria-checked="false">
-                  <strong>邮箱验证码</strong><small>收件箱自动获取或登录触发后弹窗输入</small>
-                </button>
+            <div class="relogin-source-body" role="region" aria-label="重登资料与执行设置" tabindex="0">
+              <input id="relogin-file-input" type="file" accept=".json,.jsonl,.ndjson,.txt,.csv,.tsv,application/json,text/plain,text/csv" multiple hidden />
+              <input id="relogin-folder-input" type="file" accept=".json,.jsonl,.ndjson,.txt,.csv,.tsv,application/json,text/plain,text/csv" webkitdirectory multiple hidden />
+              <fieldset class="relogin-mode-picker" id="relogin-mode-picker">
+                <legend>登录方式</legend>
+                <div class="relogin-mode-buttons" role="radiogroup" aria-label="失效重登登录方式">
+                  <button class="relogin-mode-button" type="button" data-relogin-mode="auto" role="radio" aria-checked="true">
+                    <strong>自动识别</strong><small>逐条准确判定</small>
+                  </button>
+                  <button class="relogin-mode-button" type="button" data-relogin-mode="password_2fa" role="radio" aria-checked="false">
+                    <strong>密码 + MFA / 2FA</strong><small>mfa 密钥或当前码</small>
+                  </button>
+                  <button class="relogin-mode-button" type="button" data-relogin-mode="email_otp" role="radio" aria-checked="false">
+                    <strong>邮箱验证码</strong><small>收件箱自动获取或登录触发后弹窗输入</small>
+                  </button>
+                </div>
+                <p class="relogin-mode-hint" id="relogin-mode-hint">自动识别会逐条选择登录方式，并标出冲突或缺失字段；同一账号记录支持 "password" 与 "totp_secret"，非严格 JSON 文本键名 totp&#92;_secret 也兼容。</p>
+              </fieldset>
+              <fieldset class="relogin-mode-picker relogin-authorization-picker" id="relogin-authorization-picker">
+                <legend>授权目标</legend>
+                <div class="relogin-mode-buttons" role="radiogroup" aria-label="授权目标">
+                  <button class="relogin-mode-button" type="button" data-authorization-mode="oauth" role="radio" aria-checked="true">
+                    <strong>完整 OAuth</strong><small>获取 AT / RT / ID Token</small>
+                  </button>
+                  <button class="relogin-mode-button" type="button" data-authorization-mode="web" role="radio" aria-checked="false">
+                    <strong>Web Session</strong><small>保存 Web AT、Session 和 Cookie，不获取 RT</small>
+                  </button>
+                </div>
+                <p class="relogin-mode-hint" id="relogin-authorization-hint">完成 ChatGPT callback 后读取完整 Web Session；Web 结果不会伪造 RT 或 ID Token。</p>
+              </fieldset>
+              <button class="drop-zone relogin-drop-zone" id="relogin-drop-zone" type="button">
+                <i data-lucide="log-in"></i>
+                <span><strong>拖入重登资料</strong><small>JSON / JSONL / TXT / CSV / TSV</small></span>
+                <i data-lucide="chevron-right" class="drop-chevron"></i>
+              </button>
+              <textarea
+                id="relogin-input"
+                class="relogin-input"
+                spellcheck="false"
+                autocomplete="off"
+                placeholder="同一账号记录可写 &quot;email&quot;:&quot;name@example.com&quot;、&quot;password&quot;:&quot;PASSWORD&quot;、&quot;totp_secret&quot;:&quot;BASE32&quot;（文本键名 totp&#92;_secret 也兼容）；或邮箱----密码----MFA/2FA[----验证码]；或邮箱----HTTPS 收件箱连接（支持自定义路径/查询参数），或在邮箱验证码模式仅填单个邮箱"
+                aria-label="重登账号输入"
+              ></textarea>
+              <div id="relogin-proxy"></div>
+              <div class="relogin-execution-controls">
+                <label for="relogin-concurrency">同时执行账号数
+                  <input id="relogin-concurrency" type="number" min="1" step="1" inputmode="numeric" value="1" aria-label="重登并发数" aria-describedby="relogin-concurrency-limit" />
+                </label>
+                <span id="relogin-concurrency-limit" class="concurrency-limit-hint"></span>
+                <p>填写同时执行的账号数；同一邮箱仍保持串行，最终并发受 Key 上限和服务端队列约束。</p>
               </div>
-              <p class="relogin-mode-hint" id="relogin-mode-hint">自动识别会逐条选择登录方式，并标出冲突或缺失字段；同一账号记录支持 "password" 与 "totp_secret"，非严格 JSON 文本键名 totp&#92;_secret 也兼容。</p>
-            </fieldset>
-            <button class="drop-zone relogin-drop-zone" id="relogin-drop-zone" type="button">
-              <i data-lucide="log-in"></i>
-              <span><strong>拖入重登资料</strong><small>JSON / JSONL / TXT / CSV / TSV</small></span>
-              <i data-lucide="chevron-right" class="drop-chevron"></i>
-            </button>
-            <textarea
-              id="relogin-input"
-              class="relogin-input"
-              spellcheck="false"
-              autocomplete="off"
-              placeholder="同一账号记录可写 &quot;email&quot;:&quot;name@example.com&quot;、&quot;password&quot;:&quot;PASSWORD&quot;、&quot;totp_secret&quot;:&quot;BASE32&quot;（文本键名 totp&#92;_secret 也兼容）；或邮箱----密码----MFA/2FA[----验证码]；或邮箱----HTTPS 收件箱连接（支持自定义路径/查询参数），或在邮箱验证码模式仅填单个邮箱"
-              aria-label="重登账号输入"
-            ></textarea>
-            <div class="relogin-execution-controls">
-              <label for="relogin-concurrency">执行模式
-                <select id="relogin-concurrency" aria-label="重登并发模式">
-                  <option value="1">顺序登录 · 1 个账号</option>
-                  <option value="2">多账号并发 · 同时 2 个</option>
-                </select>
-              </label>
-              <p>批量提交按本页节奏等待；并发受本机授权队列约束。手动验证按账号依次弹窗，同一邮箱不同时登录。</p>
             </div>
             <div class="relogin-source-actions">
               <button class="button button-primary" id="start-relogin" type="button" disabled>
@@ -478,25 +492,49 @@ function workspaceTemplate() {
                 <button class="button button-primary" id="download-relogin-results" type="button" disabled>
                   <i data-lucide="file-json"></i><span>下载新 JSON</span>
                 </button>
+                <button class="button button-secondary" id="copy-relogin-session" type="button" title="复制所选 Web 账号的原始 Session JSON，每个账号一行；跳过 OAuth 账号" disabled>
+                  <i data-lucide="clipboard"></i><span>复制 Session</span>
+                </button>
+                <button class="button button-secondary" id="copy-relogin-at" type="button" title="复制所选账号的纯 AT，每个账号一行" disabled>
+                  <i data-lucide="key-round"></i><span>复制 AT</span>
+                </button>
+                <button class="button button-secondary" id="check-relogin-promotions" type="button" title="检测所选 Web 账号的优惠和试用" disabled>
+                  <i data-lucide="gift"></i><span>检测优惠</span>
+                </button>
               </div>
             </div>
             <div class="relogin-probe-toolbar">
-              <label class="relogin-probe-selection"><input id="relogin-probe-select-all" type="checkbox" aria-label="选择全部已生成账号测活" /><span>选择已生成账号</span></label>
+              <label class="relogin-selection" title="选择当前可见的已生成账号；复制、测活和优惠检测共用此选择">
+                <input id="relogin-select-all" type="checkbox" aria-label="全选账号" />
+                <span>全选账号</span>
+              </label>
               <label class="relogin-format-field" for="relogin-probe-model">
                 <span>测活模型</span>
                 <select id="relogin-probe-model" aria-label="测活模型">
                   ${PROBE_MODELS.map(e => `<option value="${e.value}"${e.value === DEFAULT_PROBE_MODEL ? " selected" : ""}>${e.label}</option>`).join("")}
                 </select>
               </label>
-              <label class="relogin-format-field" for="relogin-probe-concurrency"><span>测活模式</span>
-                <select id="relogin-probe-concurrency" aria-label="测活并发模式">
-                  <option value="1">顺序测活 · 1 个账号</option>
-                  <option value="2">并发测活 · 同时 2 个</option>
-                </select>
+              <label class="relogin-format-field" for="relogin-probe-concurrency"><span>测活并发数</span>
+                <input id="relogin-probe-concurrency" type="number" min="1" step="1" inputmode="numeric" value="1" aria-label="测活并发数" aria-describedby="relogin-probe-concurrency-limit" />
+                <small id="relogin-probe-concurrency-limit" class="concurrency-limit-hint"></small>
               </label>
-              <button class="button button-secondary" id="probe-relogin-selected" type="button" disabled><i data-lucide="activity"></i><span>测活所选</span></button>
+              <button class="button button-secondary" id="probe-relogin-selected" type="button" title="仅测活所选 OAuth 账号；跳过 Web Session 账号" disabled><i data-lucide="activity"></i><span>测活所选</span></button>
               <button class="button button-secondary" id="stop-probe-relogin" type="button" hidden><i data-lucide="x"></i><span>停止测活</span></button>
               <p id="relogin-probe-summary" role="status">仅在点击并确认后测活；按所选顺序或并发方式执行。</p>
+            </div>
+            <div class="relogin-promotion-toolbar" role="search" aria-label="优惠结果筛选">
+              <label class="relogin-format-field" for="relogin-promotion-status">
+                <span>是否有优惠</span>
+                <select id="relogin-promotion-status" aria-label="是否有优惠">
+                  ${PROMOTION_STATUSES.map(({ value, label }) => `<option value="${value}">${label}</option>`).join("")}
+                </select>
+              </label>
+              <label class="relogin-format-field" for="relogin-promotion-offer">
+                <span>具体活动</span>
+                <select id="relogin-promotion-offer" aria-label="具体优惠活动" disabled>
+                  <option value="">全部活动</option>
+                </select>
+              </label>
             </div>
             <div class="table-wrap relogin-table-wrap">
               <table class="relogin-table">
@@ -645,9 +683,11 @@ function workspaceTemplate() {
               </div>
               <div class="mfa-favorite-list" id="mfa-online-favorites" aria-label="在线常用邮箱"></div>
             </div>
-            <div class="mfa-card-list" id="mfa-online-results"></div>
-            <div class="mfa-section-empty" id="mfa-online-empty">
-              <i data-lucide="mail"></i><span>输入邮箱查询在线验证码</span>
+            <div class="mfa-results-region">
+              <div class="mfa-card-list" id="mfa-online-results"></div>
+              <div class="mfa-section-empty" id="mfa-online-empty">
+                <i data-lucide="mail"></i><span>输入邮箱查询在线验证码</span>
+              </div>
             </div>
             <div class="pane-footer mfa-directory-footer">
               <span id="mfa-online-status">等待查询</span>
@@ -681,9 +721,11 @@ function workspaceTemplate() {
                 <button class="button button-secondary" id="cancel-local-mfa-edit" type="button" hidden>取消编辑</button>
               </div>
             </form>
-            <div class="mfa-card-list mfa-local-list" id="mfa-local-results"></div>
-            <div class="mfa-section-empty" id="mfa-local-empty">
-              <i data-lucide="key-round"></i><span>添加当前页面 MFA 账户</span>
+            <div class="mfa-results-region">
+              <div class="mfa-card-list mfa-local-list" id="mfa-local-results"></div>
+              <div class="mfa-section-empty" id="mfa-local-empty">
+                <i data-lucide="key-round"></i><span>添加当前页面 MFA 账户</span>
+              </div>
             </div>
             <div class="pane-footer mfa-directory-footer">
               <span id="mfa-local-status">0 个本地账户</span>
@@ -787,27 +829,6 @@ function workspaceTemplate() {
     </form>
   </dialog>
 
-  <dialog class="refresh-dialog" id="session-logout-dialog" aria-labelledby="session-logout-dialog-title">
-    <form method="dialog" class="refresh-dialog-panel">
-      <div class="refresh-dialog-icon"><i data-lucide="shield-check"></i></div>
-      <div class="refresh-dialog-copy">
-        <h2 id="session-logout-dialog-title">远端管理账号会话</h2>
-        <p>浏览器只是登录目标账号并发送确认；实际退出操作由 OpenAI 在服务端远端执行，不需要逐台操作其它设备。</p>
-        <dl>
-          <div><dt>目标账号</dt><dd id="session-logout-account">当前账号</dd></div>
-          <div><dt>退出范围</dt><dd>全部活动会话，包括当前会话</dd></div>
-          <div><dt>官方生效时间</dt><dd>当前会话立即，其它会话最长约 30 分钟</dd></div>
-        </dl>
-        <p class="session-logout-warning">退出全部会话可能使刚生成的 OAuth JSON、Session 或刷新令牌失效。OpenAI 未提供受支持的公开“退出全部会话”API，本站不会上传凭据或调用未公开接口。</p>
-      </div>
-      <div class="refresh-dialog-actions session-logout-dialog-actions">
-        <button class="button button-secondary" id="cancel-session-logout" type="button">取消</button>
-        <button class="button button-secondary" id="open-session-logout-help" type="button"><i data-lucide="external-link"></i><span>官方说明</span></button>
-        <button class="button button-primary" id="confirm-session-logout" type="button"><i data-lucide="shield-check"></i><span>打开官方远端管理</span></button>
-      </div>
-    </form>
-  </dialog>
-
   <dialog class="refresh-dialog" id="relogin-email-code-dialog" aria-labelledby="relogin-email-code-title">
     <form method="dialog" class="refresh-dialog-panel">
       <div class="refresh-dialog-icon"><i data-lucide="mail"></i></div>
@@ -844,12 +865,12 @@ function workspaceTemplate() {
         </dl>
         <label class="relogin-dialog-code-field" id="relogin-phone-number-field">
           <span>国际手机号（E.164，含国家/地区代码）</span>
-          <input id="relogin-phone-number-input" type="tel" inputmode="tel" autocomplete="off" data-1p-ignore="true" data-lpignore="true" maxlength="20" placeholder="例如 +8613812345678 / +14155552671" aria-label="国际手机号" />
-          <small class="relogin-phone-help">不固定单一国家/地区；请输入完整国际号码（必须带 + 和国家/地区代码）。实际可用性由官方账号地区及短信 / WhatsApp 通道决定。</small>
+          <input id="relogin-phone-number-input" type="tel" inputmode="tel" autocomplete="off" data-1p-ignore="true" data-lpignore="true" maxlength="32" placeholder="例如 +14155552671" aria-label="国际手机号" aria-describedby="relogin-phone-error" />
+          <small class="relogin-phone-help">以 + 开头，包含国家或地区代码，共 7–15 位数字。</small>
         </label>
         <label class="relogin-dialog-code-field" id="relogin-phone-code-field" hidden>
           <span>短信 / WhatsApp 验证码</span>
-          <input id="relogin-phone-code-input" type="text" inputmode="numeric" autocomplete="one-time-code" data-1p-ignore="true" data-lpignore="true" maxlength="8" placeholder="4–8 位数字" aria-label="手机号验证码" />
+          <input id="relogin-phone-code-input" type="text" inputmode="numeric" autocomplete="one-time-code" data-1p-ignore="true" data-lpignore="true" maxlength="16" placeholder="4–8 位数字" aria-label="手机号验证码" aria-describedby="relogin-phone-error" />
         </label>
         <div class="relogin-phone-channels" id="relogin-phone-channels" role="radiogroup" aria-label="手机号验证码发送方式">
           ${PHONE_CHANNELS.map(e => `<button type="button" class="relogin-phone-channel" data-phone-channel="${e}" role="radio" aria-checked="${e === "sms"}">${e === "sms" ? "短信" : "WhatsApp"}</button>`).join("")}
@@ -858,12 +879,12 @@ function workspaceTemplate() {
       </div>
       <div class="refresh-dialog-actions">
         <button class="button button-secondary" id="cancel-relogin-phone" type="button">取消登录</button>
-        <button class="button button-primary" id="submit-relogin-phone" type="button" disabled><i data-lucide="send"></i><span>发送验证码</span></button>
+        <button class="button button-primary" id="submit-relogin-phone" type="submit" disabled><i data-lucide="send"></i><span>发送验证码</span></button>
       </div>
     </form>
   </dialog>
 
-  <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div class="app-notifications" id="toast-region" aria-label="操作通知"></div>
 `;
 }
 export { workspaceTemplate };

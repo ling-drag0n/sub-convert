@@ -8,10 +8,21 @@ import pg from "pg";
 import { createConsoleApplication } from "../../src/console/application.mjs";
 import { createDatabase } from "../../src/console/infrastructure/database.mjs";
 import { migrateDatabase } from "../../src/console/infrastructure/database-migrations.mjs";
+import { seedAuthorizationProxy } from "./database-fixture.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const scrypt = promisify(crypto.scrypt);
 export const FIXTURE_PASSWORD = "fixture-admin-password";
+
+// 个人集成测试只核对本地权限和配置归属，避免启动系统的 TLS 探测进程。
+export function createPersonalIntegrationFixture(options = {}) {
+  return createAdminFixture({
+    databaseDriver: "sqlite",
+    authorizationProxy: true,
+    fingerprintCatalog: { list: async () => ["chrome146"] },
+    ...options,
+  });
+}
 
 export async function createAdminFixture(overrides = {}) {
   const driver = overrides.databaseDriver
@@ -62,6 +73,7 @@ async function createPostgresAdminFixture(overrides = {}) {
     const digest = await scrypt(FIXTURE_PASSWORD, salt, 64, { N: 16384, r: 8, p: 1 });
     await setupPool.query("INSERT INTO app_admin(id,username,password_hash) VALUES('admin','admin',$1)",
       [`scrypt$16384$8$1$${salt.toString("base64url")}$${digest.toString("base64url")}`]);
+    if (overrides.authorizationProxy) await seedAuthorizationProxy(setupPool, key);
   } finally { await setupPool.end(); }
   const baseUrl = await open();
   return {
@@ -117,6 +129,7 @@ async function createSqliteAdminFixture(overrides = {}) {
     outputRoot: path.join(directory, "jobs"), masterKey: key,
     protocolScript: path.join(root, "test/mock-protocol-login.mjs"),
     env: { NODE_ENV: "test", ...(overrides.env || {}) },
+    terminateProtocolProcess: (child, signal) => child.kill(signal),
     ...overrides,
     databaseDriver: "sqlite",
     sqlitePath: filename,
@@ -138,6 +151,9 @@ async function createSqliteAdminFixture(overrides = {}) {
         ["admin", "admin",
           `scrypt$16384$8$1$${salt.toString("base64url")}$${digest.toString("base64url")}`],
       );
+    }
+    if (!exists.rowCount && overrides.authorizationProxy) {
+      await seedAuthorizationProxy(setupDatabase, key);
     }
     if (!startDatabase) await releaseSetup();
     app = await createConsoleApplication({ ...options, database });

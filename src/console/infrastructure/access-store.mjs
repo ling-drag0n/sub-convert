@@ -134,6 +134,37 @@ export function createAccessStore({
     );
   }
 
+  async function renewSession(tokenHash, kindValue, currentTime, deadline) {
+    // 重新检查所有者和失效时间。并发请求按较晚的期限续期，Key 的硬期限始终优先。
+    const key = kindValue === "key";
+    const later = kind === "sqlite" ? "max" : "GREATEST";
+    const earlier = kind === "sqlite" ? "min" : "LEAST";
+    const extended = `${later}(s.expires_at, $2)`;
+    const expiry = key
+      ? `COALESCE(${earlier}(owner.key_expiry, ${extended}), ${extended})`
+      : extended;
+    const owner = key
+      ? `(SELECT id, revision, expires_at AS key_expiry FROM access_keys
+            WHERE enabled = true AND revoked = false AND (expires_at IS NULL OR expires_at > $3))`
+      : "app_admin";
+    const result = await database.query(
+      `UPDATE app_sessions AS s SET expires_at = ${expiry}
+         FROM ${owner} AS owner
+        WHERE s.token_hash = $1 AND s.expires_at > $3 AND s.kind = $4
+          AND s.subject_id = owner.id ${key ? "AND s.key_revision = owner.revision" : ""}
+        RETURNING expires_at`,
+      [tokenHash, dateValue(deadline), dateValue(currentTime), kindValue],
+    );
+    return dateValue(result.rows[0]?.expires_at);
+  }
+
+  async function deleteExpiredSession(tokenHash, currentTime) {
+    await database.query(
+      "DELETE FROM app_sessions WHERE token_hash = $1 AND expires_at <= $2",
+      [tokenHash, dateValue(currentTime)],
+    );
+  }
+
   async function deleteSession(tokenHash) {
     await database.query("DELETE FROM app_sessions WHERE token_hash = $1", [tokenHash]);
   }
@@ -228,6 +259,20 @@ export function createAccessStore({
     });
   }
 
+  async function deleteKey(id) {
+    return database.transaction(async ({ query }) => {
+      const result = await query(
+        "DELETE FROM access_keys WHERE id = $1 RETURNING *",
+        [id],
+      );
+      const row = decodeRow(result.rows?.[0]);
+      if (!row) return null;
+      await deleteKeySessions(id, query);
+      await audit(query, "key.delete", { id, name: row.name });
+      return row;
+    });
+  }
+
   async function rotateKey(id, input) {
     return database.transaction(async ({ query }) => {
       const result = await query(
@@ -259,12 +304,54 @@ export function createAccessStore({
     });
   }
 
-  async function listAudit() {
-    const result = await database.query(
-      "SELECT id, at, action, detail FROM app_audit ORDER BY id DESC LIMIT 100",
-      [],
+  async function listAudit({
+    page = 1,
+    pageSize = 20,
+    action = "",
+    from = "",
+    to = "",
+  } = {}) {
+    const params = [];
+    const filters = [];
+    if (action) {
+      params.push(String(action));
+      filters.push(`action = $${params.length}`);
+    }
+    if (from) {
+      params.push(String(from));
+      filters.push(`at >= $${params.length}`);
+    }
+    if (to) {
+      params.push(String(to));
+      filters.push(`at < $${params.length}`);
+    }
+    const where = filters.length ? filters.join(" AND ") : "1=1";
+    const count = await database.query(
+      `SELECT COUNT(*) AS total FROM app_audit WHERE ${where}`,
+      params,
     );
-    return decodeRows(result).rows;
+    const total = Number(count.rows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const currentPage = Math.min(Math.max(1, Number(page) || 1), totalPages);
+    const limitIndex = params.length + 1;
+    const offsetIndex = params.length + 2;
+    const rows = await database.query(
+      `SELECT id, at, action, detail
+         FROM app_audit
+        WHERE ${where}
+        ORDER BY at DESC, id DESC
+        LIMIT $${limitIndex} OFFSET $${offsetIndex}`,
+      [...params, pageSize, (currentPage - 1) * pageSize],
+    );
+    return {
+      entries: decodeRows(rows).rows,
+      pagination: {
+        page: currentPage,
+        pageSize,
+        total,
+        totalPages,
+      },
+    };
   }
 
   return Object.freeze({
@@ -276,12 +363,15 @@ export function createAccessStore({
     keyByTokenHash,
     adminByUsername,
     insertSession,
+    renewSession,
+    deleteExpiredSession,
     deleteSession,
     deleteSessionBySubject,
     listKeys,
     createKey,
     updateKey,
     revokeKey,
+    deleteKey,
     rotateKey,
     saveSettings,
     listAudit,

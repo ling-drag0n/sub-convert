@@ -3,6 +3,7 @@ web/dist
 tmp
 .git
 .github
+.bce-tool
 .env
 .env.*
 secrets

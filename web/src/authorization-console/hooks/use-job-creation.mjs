@@ -12,6 +12,8 @@ export function useJobCreation({
   setPage,
   setJobs,
   accountProxyUrl,
+  integrations,
+  authorizationMode = "oauth",
   setBatchError,
   setError,
   request,
@@ -28,7 +30,12 @@ export function useJobCreation({
     try {
       const data = await consoleJson("/api/jobs", {
         method: "POST",
-        body: JSON.stringify({ email: email.trim(), ...proxyOverride(accountProxyUrl) }),
+        body: JSON.stringify({
+          email: email.trim(),
+          integrations: { mail: integrations?.mail },
+          authorizationMode,
+          ...proxyOverride(accountProxyUrl),
+        }),
         signal: controller.signal,
       });
       if (!request.isCurrent("create-job", controller)) return;
@@ -45,6 +52,8 @@ export function useJobCreation({
     }
   }, [
     accountProxyUrl,
+    integrations,
+    authorizationMode,
     busy,
     email,
     page,
@@ -64,7 +73,12 @@ export function useJobCreation({
     try {
       const data = await consoleJson("/api/jobs/batch", {
         method: "POST",
-        body: JSON.stringify({ text: batchText, ...proxyOverride(accountProxyUrl) }),
+        body: JSON.stringify({
+          text: batchText,
+          integrations: { mail: integrations?.mail },
+          authorizationMode,
+          ...proxyOverride(accountProxyUrl),
+        }),
         signal: controller.signal,
       });
       if (!request.isCurrent("create-batch", controller)) return false;
@@ -84,6 +98,8 @@ export function useJobCreation({
     }
   }, [
     accountProxyUrl,
+    integrations,
+    authorizationMode,
     batchBusy,
     batchText,
     page,

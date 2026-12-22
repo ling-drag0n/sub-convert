@@ -1,9 +1,11 @@
 import {
   createChallengeExpiredError,
   createChallengeQueue,
-  normalizeReloginConcurrency,
+  parseReloginConcurrency,
+  resolveConcurrencyLimit,
   runEmailQueue
 } from "../lib/concurrency.mjs";
+import { consoleJson, getAccessSnapshot, subscribeAccess } from "../../api/console-client.mjs";
 import { errorMessage } from "../lib/input-text.mjs";
 import {
   formatLocalDate,
@@ -33,10 +35,12 @@ import {
   cancelReloginChallenge,
   resumeEmailCode,
   resumePhoneChallenge,
-  startRelogin
+  startRelogin,
+  switchReloginWorkspace
 } from "../api/relogin.mjs";
 import {
   NATIVE_OAUTH_FORMAT,
+  NATIVE_WEB_FORMAT,
   RELOGIN_FORMATS,
   canExportReloginResult,
   exportReloginResult,
@@ -47,8 +51,23 @@ import {
 } from "../domain/relogin-export.mjs";
 import { createReloginDialogs } from "./relogin-dialogs.mjs";
 import { createReloginView } from "../views/relogin-view.mjs";
+import { normalizeProxyPoolText } from "../../../../shared/proxy-pool.mjs";
+import { normalizeAuthorizationMode } from "../../../../shared/authorization-mode.mjs";
+import { matchesPromotion } from "../../../../shared/promotion-contract.mjs";
+import { personalIntegration, readPersonalSettings } from "../../personal-settings.mjs";
+import { buildAuthorizationCopyText } from "../../lib/authorization-copy.mjs";
 
 const AUTO_LOGIN_MODE = "auto";
+const AUTHORIZATION_MODES = Object.freeze({
+  oauth: {
+    label: "完整 OAuth",
+    hint: "获取 AT / RT / ID Token，可继续使用原有 OAuth 导出和刷新流程。"
+  },
+  web: {
+    label: "Web Session",
+    hint: "完成 ChatGPT callback 后保存 /api/auth/session、Web AT、Cookie 和工作区；不获取 RT。"
+  }
+});
 const LOGIN_MODES = Object.freeze({
   auto: {
     label: "自动识别",
@@ -77,6 +96,7 @@ export function createReloginController({
   notify,
   renderIcons = () => {},
   navigate = () => {},
+  proxyInput = null,
   onSummaryChange = () => {}
 } = {}) {
   if (
@@ -93,7 +113,6 @@ export function createReloginController({
 
   const view = createReloginView({ elements, root });
   const documentRef = root.ownerDocument || globalThis.document;
-  const windowRef = documentRef?.defaultView || globalThis;
   const challengeQueue = createChallengeQueue();
   const pageState = {
     candidates: [],
@@ -101,23 +120,108 @@ export function createReloginController({
     jobs: new Map(),
     results: new Map(),
     mode: AUTO_LOGIN_MODE,
+    authorizationMode: "oauth",
     concurrency: 1,
     probeConcurrency: 1,
     exportFormat: NATIVE_OAUTH_FORMAT,
     generation: 0,
     running: false,
     probing: false,
+    promotionChecking: false,
     controllers: new Map(),
-    probeSelected: new Set(),
+    selected: new Set(),
+    workspaceSelections: new Map(),
+    promotionFilters: { status: "", offer: "" },
+    promotionPrevious: new Map(),
     inputCandidateUids: new Set(),
     inputIssues: [],
     challengeIds: new Map()
   };
   let mounted = false;
   let cancelInputParse;
+  const readIntegrations = () => {
+    const identity = getAccessSnapshot()?.identity || {};
+    const scope = `${identity.kind}:${identity.scope || identity.id || ""}`;
+    const stored = readPersonalSettings(scope);
+    return {
+      mail: personalIntegration(stored, "mail", { allowDefault: identity.kind === "admin" }),
+    };
+  };
+
+  const workspaceList = value => Array.isArray(value) ? value : [];
+
+  function workspaceKindLabel(kind) {
+    if (kind === "organization") return "组织空间";
+    if (kind === "personal") return "个人空间";
+    return "工作区";
+  }
+
+  function workspaceLabel(workspace) {
+    if (!workspace) return "未知工作区";
+    return workspace.name || `${workspaceKindLabel(workspace.kind)} · ${workspace.id}`;
+  }
+
+  function workspaceForId(workspaces, workspaceId) {
+    return workspaces.find(item => item.id === String(workspaceId || "").trim());
+  }
+
+  function promotionForResult(result) {
+    return result?.promotion || {
+      status: !result || result.authorizationMode === "web" ? "not_checked" : "unsupported",
+      offers: [],
+      stale: false,
+      reason: !result ? "请先完成 Web Session 授权" : result.authorizationMode === "web"
+        ? "尚未检测当前 Web Session"
+        : "OAuth 结果不支持优惠检测",
+    };
+  }
+
+  function visibleCandidates() {
+    const { status, offer } = pageState.promotionFilters;
+    if (!status && !offer) return pageState.candidates;
+    const filters = { promotionStatus: status, promotionOffer: offer };
+    return pageState.candidates.filter((candidate) =>
+      matchesPromotion(promotionForResult(pageState.results.get(candidate.uid)), filters)
+    );
+  }
+
+  function selectedPromotionCandidates(candidates) {
+    return candidates.filter((candidate) => {
+      if (!pageState.selected.has(candidate.uid)) return false;
+      const result = pageState.results.get(candidate.uid);
+      return result?.authorizationMode === "web" && result?.jobId;
+    });
+  }
+
+  // 单一选择集按用户勾选顺序保存；每个操作只处理当前可见且支持该能力的结果。
+  function selectedCandidates(supports = canSelectResult) {
+    const visible = new Map(visibleCandidates().map(candidate => [candidate.uid, candidate]));
+    return [...pageState.selected]
+      .map(uid => visible.get(uid))
+      .filter(candidate => candidate && supports(pageState.results.get(candidate.uid)));
+  }
+
+  function collectPromotionOffers(candidates) {
+    const offers = new Map();
+    for (const candidate of candidates) {
+      const result = pageState.results.get(candidate.uid);
+      const promotion = promotionForResult(result);
+      if (promotion.status !== "eligible" || promotion.stale || !Array.isArray(promotion.offers)) continue;
+      for (const offer of promotion.offers) {
+        const value = offer?.key;
+        if (typeof value !== "string" || !value.trim() || value !== value.trim()
+          || value.length > 512 || /[\u0000-\u001f]/.test(value) || offers.has(value)) continue;
+        const label = [offer.label, offer.id, value].find(item => typeof item === "string" && item.trim());
+        offers.set(value, { value, label: label.trim() });
+      }
+    }
+    return [...offers.values()].sort((left, right) =>
+      left.label.localeCompare(right.label, "zh-CN")
+    );
+  }
 
   const busy = () =>
-    pageState.running || pageState.probing || operations.isBusy();
+    pageState.running || pageState.probing || pageState.promotionChecking || operations.isBusy();
   const mutationBlocked = action => !operations.assertMutationAllowed(action);
   const isCurrentGeneration = generation =>
     mounted && !lifecycle.disposed && generation === pageState.generation;
@@ -156,12 +260,7 @@ export function createReloginController({
       candidate.raw = undefined;
       return candidate;
     },
-    onChallengeCancel: uid => cancelAccount(uid),
-    onLogoutAction: (action, uid) => {
-      if (action === "security") openSecuritySettings();
-      if (action === "help") openLogoutHelp();
-      if (uid && action === "cancel") cancelAccount(uid);
-    }
+    onChallengeCancel: uid => cancelAccount(uid)
   });
 
   function candidateHasModeConflict(candidate) {
@@ -271,17 +370,24 @@ export function createReloginController({
   }
 
   function renderRows() {
-    const candidates = pageState.candidates;
+    const candidates = visibleCandidates();
+    const allCandidates = pageState.candidates;
     onSummaryChange(getSummary());
     const operationBusy = busy();
-    const resultCandidates = candidates.filter(candidate =>
-      pageState.results.get(candidate.uid)?.credential
+    proxyInput?.setDisabled(operationBusy);
+    const selectableCandidates = candidates.filter(candidate =>
+      canSelectResult(pageState.results.get(candidate.uid))
     );
-    const resultUids = new Set(resultCandidates.map(candidate => candidate.uid));
-    pageState.probeSelected = new Set(
-      [...pageState.probeSelected].filter(uid => resultUids.has(uid))
+    const selectableUids = new Set(selectableCandidates.map(candidate => candidate.uid));
+    pageState.selected = new Set(
+      [...pageState.selected].filter(uid => selectableUids.has(uid))
     );
-    const selectedCount = pageState.probeSelected.size;
+    const selectedCount = pageState.selected.size;
+    const selectedResults = [...pageState.selected].map(uid => pageState.results.get(uid));
+    const selectedProbeCount = selectedResults.filter(canProbeResult).length;
+    const copySessionCount = selectedResults.filter(canCopySessionResult).length;
+    const copyAccessTokenCount = selectedResults.filter(canCopyAccessTokenResult).length;
+    const promotionSelected = selectedPromotionCandidates(candidates);
     const queued = [...pageState.jobs.values()].find(item =>
       ["server_queued", "probe_queued"].includes(item?.status)
     );
@@ -301,17 +407,21 @@ export function createReloginController({
         "reauthorizing",
         "waiting_code",
         "waiting_phone",
-        "waiting_dialog"
+        "waiting_dialog",
+        "workspace_switching"
       ].includes(item?.status)
     ).length;
     const probeQueued = [...pageState.jobs.values()].filter(
       item => item?.status === "probe_batch_queued"
     ).length;
+    const workspaceActive = [...pageState.jobs.values()].some(
+      item => item?.status === "workspace_switching"
+    );
 
-    const heading =
+    const heading = pageState.promotionChecking ? "优惠检测进行中" :
       pageState.running || pageState.probing
         ? active
-          ? `${pageState.probing ? "测活" : "重登"}进行中 ${active} 个`
+          ? `${pageState.probing ? "测活" : workspaceActive ? "空间切换" : "重登"}进行中 ${active} 个`
           : waiting.length
             ? `等待提交名额 · ${Math.max(...waiting.map(item => item.seconds || 1))} 秒`
             : queued
@@ -336,12 +446,14 @@ export function createReloginController({
         };
         const result = pageState.results.get(candidate.uid);
         const failure =
-          job.status === "error"
+          ["error", "workspace_error"].includes(job.status)
             ? job.failure || describeReloginFailure(job)
             : undefined;
         const statusLabel =
           job.status === "running"
             ? "重登中"
+            : job.status === "workspace_switching"
+              ? "切换空间中"
             : job.status === "probing"
               ? "测活中"
               : job.status === "reauthorizing"
@@ -356,6 +468,8 @@ export function createReloginController({
                         ? `本站限频等待 ${job.seconds || 1} 秒`
                         : job.status === "cancelled"
                           ? "已取消"
+                            : job.status === "workspace_cancelled"
+                              ? "切换已取消 · 原空间仍有效"
                           : job.status === "waiting_code"
                             ? "等待验证码"
                             : job.status === "waiting_dialog"
@@ -372,6 +486,8 @@ export function createReloginController({
                                         : "已生成"
                                     : job.status === "error"
                                       ? failure?.label || "重登失败"
+                                      : job.status === "workspace_error"
+                                        ? "切换失败 · 原空间仍有效"
                                       : readiness.ready
                                         ? "待处理"
                                         : `缺少 ${readiness.missing.join("、")}`;
@@ -380,11 +496,22 @@ export function createReloginController({
             ? result?.probe?.status === "failed"
               ? "warn"
               : "ok"
+            : ["workspace_switching"].includes(job.status)
+              ? "warn"
+              : ["workspace_error"].includes(job.status)
+                ? "danger"
             : job.status === "error"
               ? "danger"
               : ["probe_queued", "running", "probing", "reauthorizing", "waiting_code", "waiting_phone"].includes(job.status) || readiness.ready
                 ? "warn"
                 : "muted";
+        const workspaces = workspaceList(result?.workspaces);
+        const activeWorkspaceId = String(result?.workspaceId || "").trim();
+        const activeWorkspace = workspaceForId(workspaces, activeWorkspaceId);
+        const selectedWorkspaceId =
+          pageState.workspaceSelections.get(candidate.uid) ||
+          activeWorkspace?.id ||
+          "";
         return {
           uid: candidate.uid,
           email: candidate.email,
@@ -395,15 +522,31 @@ export function createReloginController({
           readinessMode: readiness.mode,
           ready: readiness.ready,
           missing: readiness.missing,
-          result: result?.credential ? true : undefined,
-          selected: pageState.probeSelected.has(candidate.uid),
+          result: result?.credential || result?.webSession ? true : undefined,
+          authorizationMode: result?.authorizationMode || pageState.authorizationMode,
+          authorizationLabel: AUTHORIZATION_MODES[result?.authorizationMode || pageState.authorizationMode]?.label || "完整 OAuth",
+          workspaces,
+          workspaceId: activeWorkspaceId,
+          selectedWorkspaceId,
+          workspaceSwitchBusy: job.status === "workspace_switching",
+          workspaceLabel: workspaceLabel(activeWorkspace),
+          selectable: canSelectResult(result),
+          selected: pageState.selected.has(candidate.uid),
           mfaCode: candidate.mfaCode || "",
           mfaSecret: candidate.mfaSecret || "",
           inboxUrl: candidate.inboxUrl || "",
           isEmailMode: readiness.mode === EMAIL_OTP_MODE,
           operationBusy,
           canCancel: pageState.controllers.has(candidate.uid),
+          cancelLabel: pageState.promotionPrevious.has(candidate.uid)
+            ? pageState.promotionPrevious.size > 1 ? "取消本批优惠检测" : "取消优惠检测"
+            : "取消当前任务",
           canExport: Boolean(result && canExportReloginResult(result, pageState.exportFormat)),
+          canCopySession: canCopySessionResult(result),
+          canCopyAccessToken: hasAccessToken(result?.credential),
+          canCheckPromotion: Boolean(result?.authorizationMode === "web" && result?.jobId),
+          promotion: result ? promotionForResult(result) : null,
+          promotionChecking: result?.promotion?.status === "checking",
           formatLabel: reloginFormatLabel(pageState.exportFormat),
           failure,
           message: job.message,
@@ -435,23 +578,39 @@ export function createReloginController({
       resultSummary,
       probeSummary: pageState.probing
         ? `本批测活进行中 ${active} 个 · 本页等待 ${probeQueued} 个；可逐个取消。`
-        : `已选择 ${selectedCount}/${resultCandidates.length} 个已生成账号；仅在点击并确认后测活。`,
+        : `已选择 ${selectedCount}/${selectableCandidates.length} 个账号 · 可测活 ${selectedProbeCount} 个；复制 Session 仅处理 Web，测活仅处理 OAuth。`,
       rows,
       mode: pageState.mode,
+      authorizationMode: pageState.authorizationMode,
+      authorizationModes: AUTHORIZATION_MODES,
       ...getModeModel(),
       ...exportModel,
       candidateCount: candidates.length,
-      running: pageState.running || pageState.probing,
+      running: pageState.running || pageState.probing || pageState.promotionChecking,
+      promotionChecking: pageState.promotionChecking,
       probing: pageState.probing,
-      probeDisabled: operationBusy || !selectedCount,
+      probeDisabled: operationBusy || !selectedProbeCount,
       startDisabled: operationBusy || !readyCount,
       controlsDisabled: operationBusy,
       concurrency: pageState.concurrency,
       probeConcurrency: pageState.probeConcurrency,
-      selectAllDisabled: operationBusy || !resultCandidates.length,
-      selectAllChecked: Boolean(resultCandidates.length && selectedCount === resultCandidates.length),
-      selectAllIndeterminate: selectedCount > 0 && selectedCount < resultCandidates.length,
+      concurrencyLimit: resolveConcurrencyLimit(getAccessSnapshot(), "relogin"),
+      probeConcurrencyLimit: resolveConcurrencyLimit(getAccessSnapshot(), "probe"),
+      selectAllDisabled: operationBusy || !selectableCandidates.length,
+      selectAllChecked: Boolean(selectableCandidates.length && selectedCount === selectableCandidates.length),
+      selectAllIndeterminate: selectedCount > 0 && selectedCount < selectableCandidates.length,
+      copySessionCount,
+      copyAccessTokenCount,
+      copySessionDisabled: operationBusy || !copySessionCount,
+      copyAccessTokenDisabled: operationBusy || !copyAccessTokenCount,
       selectedCount,
+      selectedProbeCount,
+      promotionStatus: pageState.promotionFilters.status,
+      promotionOffer: pageState.promotionFilters.offer,
+      promotionFiltered: Object.values(pageState.promotionFilters).some(Boolean),
+      promotionOffers: collectPromotionOffers(allCandidates),
+      promotionSelectedCount: promotionSelected.length,
+      promotionCheckDisabled: operationBusy || !promotionSelected.length,
       startLabel: pageState.probing
         ? "测活中"
         : pageState.running
@@ -521,10 +680,17 @@ export function createReloginController({
     pageState.results = new Map(
       [...previousResults.entries()].filter(([uid]) => uids.has(uid))
     );
+    pageState.workspaceSelections = new Map(
+      [...pageState.workspaceSelections.entries()].filter(([uid]) => uids.has(uid))
+    );
+    pageState.selected = new Set(
+      [...pageState.selected].filter(uid => uids.has(uid))
+    );
     if (!append) {
       pageState.inputCandidateUids = new Set();
       pageState.inputIssues = [];
       pageState.exportFormat = NATIVE_OAUTH_FORMAT;
+      pageState.selected.clear();
     }
     renderRows();
     if (issues.length && !merged.length) notify(issues[0].reason, "danger");
@@ -554,6 +720,12 @@ export function createReloginController({
     );
     pageState.results = new Map(
       [...pageState.results.entries()].filter(([uid]) => !pageState.inputCandidateUids.has(uid) && mergedUids.has(uid))
+    );
+    pageState.workspaceSelections = new Map(
+      [...pageState.workspaceSelections.entries()].filter(([uid]) => mergedUids.has(uid))
+    );
+    pageState.selected = new Set(
+      [...pageState.selected].filter(uid => mergedUids.has(uid))
     );
     pageState.exportFormat = NATIVE_OAUTH_FORMAT;
     renderRows();
@@ -619,7 +791,8 @@ export function createReloginController({
     pageState.candidates = removeLoginCandidate(pageState.candidates, uid);
     pageState.jobs.delete(uid);
     pageState.results.delete(uid);
-    pageState.probeSelected.delete(uid);
+    pageState.selected.delete(uid);
+    pageState.workspaceSelections.delete(uid);
     if (!pageState.candidates.length) pageState.issues = [];
     renderInput();
     renderRows();
@@ -636,7 +809,9 @@ export function createReloginController({
       pageState.candidates.map(candidate => [candidate.uid, { status: "queued" }])
     );
     pageState.results.clear();
+    pageState.promotionFilters = { status: "", offer: "" };
     pageState.exportFormat = NATIVE_OAUTH_FORMAT;
+    pageState.selected.clear();
     if (elements.reloginInput?.value.trim()) {
       parseText();
       notify(`已切换为${LOGIN_MODES[mode].label}并重新识别输入`);
@@ -644,6 +819,24 @@ export function createReloginController({
       renderRows();
       notify(`已切换为${LOGIN_MODES[mode].label}${hadResults ? "，旧重登结果已清空" : ""}`);
     }
+  }
+
+  function selectAuthorizationMode(mode) {
+    const next = normalizeAuthorizationMode(mode);
+    if (next === pageState.authorizationMode || busy()) return;
+    cancelScheduledInput();
+    pageState.generation += 1;
+    const hadResults = pageState.results.size;
+    pageState.authorizationMode = next;
+    pageState.results.clear();
+    pageState.promotionFilters = { status: "", offer: "" };
+    pageState.selected.clear();
+    pageState.jobs = new Map(
+      pageState.candidates.map(candidate => [candidate.uid, { status: "queued" }])
+    );
+    pageState.exportFormat = next === "web" ? NATIVE_WEB_FORMAT : NATIVE_OAUTH_FORMAT;
+    renderRows();
+    notify(`已切换为${AUTHORIZATION_MODES[next].label}${hadResults ? "，旧重登结果已清空" : ""}`);
   }
 
   function generateCandidateCode(candidate) {
@@ -667,12 +860,20 @@ export function createReloginController({
     candidate[field] = normalizeVerificationCode(value);
     pageState.jobs.set(uid, { status: "queued" });
     pageState.results.delete(uid);
+    pageState.selected.delete(uid);
     if (rerender) renderRows();
   }
 
-  function updateAccountFromCredential(candidate, credential) {
+  function updateAccountFromCredential(candidate, credential, metadata = {}) {
+    const workspaceId = String(
+      metadata.workspaceId || credential?.workspace_id || ""
+    ).trim();
+    const workspaces = workspaceList(metadata.workspaces);
+    const parsedCredential = workspaceId
+      ? { ...credential, workspace_id: workspaceId }
+      : credential;
     const parsed = parseSessionCredentials(
-      JSON.stringify(credential),
+      JSON.stringify(parsedCredential),
       `relogin/${candidate.email}`
     );
     const record =
@@ -680,6 +881,8 @@ export function createReloginController({
         item => item.email?.toLowerCase() === candidate.email.toLowerCase()
       ) || parsed.records[0];
     if (!record) return undefined;
+    if (workspaceId) record.workspaceId = workspaceId;
+    if (workspaces.length > 1) record.workspaces = workspaces;
     const existing = accounts.records().find(
       item =>
         item.email?.toLowerCase() === candidate.email.toLowerCase() ||
@@ -694,6 +897,119 @@ export function createReloginController({
       accounts.merge([record], parsed.issues);
     }
     return record;
+  }
+
+  function updateAccountFromWebSession(candidate, result, metadata = {}) {
+    // Web Session 不进入 OAuth 凭据转换器，避免为了满足旧账号模型生成
+    // synthetic ID Token；完整原始对象由 result.webSession 单独保留和导出。
+    return {
+      uid: `web:${candidate.email}:${metadata.workspaceId || result?.workspace_id || ""}`,
+      sourceName: `relogin/${candidate.email}`,
+      sourcePath: "$.web_session",
+      provider: "openai",
+      accountType: "web-session",
+      email: candidate.email,
+      accountId: metadata.workspaceId || result?.workspace_id || "",
+      accessToken: result?.credential?.access_token || "",
+      raw: result?.web_session
+    };
+  }
+
+  function hasAccessToken(value) {
+    return Boolean(
+      [value?.access_token, value?.accessToken]
+        .some(token => typeof token === "string" && token.trim())
+    );
+  }
+
+  function accessTokenValue(value) {
+    return [value?.access_token, value?.accessToken]
+      .find(token => typeof token === "string" && token.trim())?.trim() || "";
+  }
+
+  function webSessionForResult(result) {
+    return result?.webSession || result?.web_session;
+  }
+
+  function canCopySessionResult(result) {
+    const bundle = webSessionForResult(result);
+    const session = bundle?.session;
+    return Boolean(
+      result?.authorizationMode === "web" &&
+      bundle &&
+      typeof bundle === "object" &&
+      !Array.isArray(bundle) &&
+      bundle.type === "chatgpt-web-session" &&
+      session &&
+      typeof session === "object" &&
+      !Array.isArray(session) &&
+      Object.keys(session).length &&
+      hasAccessToken(result?.credential) &&
+      hasAccessToken(session) &&
+      hasAccessToken(bundle.credentials) &&
+      accessTokenValue(bundle.credentials) === accessTokenValue(session) &&
+      accessTokenValue(session) === accessTokenValue(result.credential)
+    );
+  }
+
+  function canCopyAccessTokenResult(result) {
+    return result?.authorizationMode === "web"
+      ? canCopySessionResult(result)
+      : hasAccessToken(result?.credential);
+  }
+
+  function canProbeResult(result) {
+    return result?.authorizationMode !== "web" && hasAccessToken(result?.credential);
+  }
+
+  function canSelectResult(result) {
+    return canProbeResult(result) || canCopySessionResult(result)
+      || (result?.authorizationMode === "web" && Boolean(result?.jobId));
+  }
+
+  function authorizationCopyEntry(candidate, result) {
+    if (!candidate || !result) return undefined;
+    const email = result.candidate?.email || candidate.email;
+    if (result.authorizationMode === "web") {
+      return {
+        email,
+        data: webSessionForResult(result)
+      };
+    }
+    return {
+      email,
+      data: result.credential
+    };
+  }
+
+  async function copyAuthorization(kind) {
+    if (busy()) return;
+    const generation = pageState.generation;
+    const candidates = selectedCandidates();
+    const supported = selectedCandidates(kind === "session"
+      ? canCopySessionResult : canCopyAccessTokenResult);
+    try {
+      if (!supported.length) {
+        notify(candidates.length
+          ? `所选账号没有可复制的${kind === "session" ? "Session" : "AT"}`
+          : "请先勾选已生成的账号", "danger");
+        return;
+      }
+      const entries = supported.map(candidate =>
+        authorizationCopyEntry(candidate, pageState.results.get(candidate.uid))
+      );
+      const value = buildAuthorizationCopyText(entries, kind);
+      await downloads.copyText(value);
+      if (!isCurrentGeneration(generation)) return;
+      const skipped = candidates.length - supported.length;
+      notify(
+        `已复制 ${supported.length} 个账号的${kind === "session" ? "Session" : "AT"}${
+          skipped ? `，跳过 ${skipped} 个不适用账号` : ""}`
+      );
+    } catch (error) {
+      if (!isCurrentGeneration(generation)) return;
+      notify(errorMessage(error, "复制失败"), "danger");
+    }
   }
 
   function canExportSelected() {
@@ -714,7 +1030,8 @@ export function createReloginController({
     const results = [...pageState.results.values()];
     if (!canExportSelected()) return;
     try {
-      downloads.downloadJson(exportReloginResults(results, pageState.exportFormat), reloginBundleFilename(pageState.exportFormat));
+      const authorizationMode = results[0]?.authorizationMode || pageState.authorizationMode;
+      downloads.downloadJson(exportReloginResults(results, pageState.exportFormat), reloginBundleFilename(pageState.exportFormat, authorizationMode));
     } catch (error) {
       notify(errorMessage(error, "重登结果导出失败"), "danger");
     }
@@ -768,7 +1085,9 @@ export function createReloginController({
     }
   }
 
-  async function runChallenge(candidate, initial, controller, generation) {
+  async function runChallenge(candidate, initial, controller, generation,
+    authorizationMode = initial?.authorization_mode || pageState.authorizationMode) {
+    authorizationMode = normalizeAuthorizationMode(authorizationMode);
     let response = initial;
     let completed = false;
     const challengeId = initial?.challenge?.id;
@@ -812,7 +1131,10 @@ export function createReloginController({
             assertCurrent();
             pageState.jobs.set(candidate.uid, { status: "running", message: "正在验证邮箱验证码" });
             renderRows();
-            response = await resumeEmailCode(challengeId, code, { signal: controller.signal });
+              response = await resumeEmailCode(challengeId, code, {
+                signal: controller.signal,
+                authorizationMode
+              });
           } else {
             pageState.jobs.set(candidate.uid, { status: "waiting_phone", message: "等待手机号验证" });
             renderRows();
@@ -825,7 +1147,10 @@ export function createReloginController({
             renderRows();
             try {
               assertCurrent();
-              response = await resumePhoneChallenge(challengeId, type, phone, { signal: controller.signal });
+              response = await resumePhoneChallenge(challengeId, type, phone, {
+                signal: controller.signal,
+                authorizationMode
+              });
             } finally {
               if (phone && typeof phone === "object") {
                 phone.phone_number = "";
@@ -851,6 +1176,14 @@ export function createReloginController({
 
   async function runBatch(candidates) {
     if (mutationBlocked("执行重登")) return;
+    let proxyUrl;
+    try { proxyUrl = readProxy(); }
+    catch (error) {
+      notify(error.message, "danger");
+      return;
+    }
+    const concurrency = readConcurrency("relogin");
+    if (concurrency === null) return;
     const ready = candidates.filter(candidate => candidateReadiness(candidate, pageState.mode).ready);
     if (!ready.length) {
       notify("没有资料完整的重登账号", "danger");
@@ -860,7 +1193,7 @@ export function createReloginController({
     const confirmed = await dialogs.showReloginConfirmation({
       count: ready.length,
       modeLabel: mode.label,
-      concurrency: normalizeReloginConcurrency(pageState.concurrency)
+      concurrency,
     });
     if (!confirmed) return;
     const generation = ++pageState.generation;
@@ -869,6 +1202,7 @@ export function createReloginController({
     const controllers = new Map(ready.map(candidate => [candidate.uid, new AbortController()]));
     const releases = new Map();
     for (const [uid, controller] of controllers) {
+      pageState.selected.delete(uid);
       pageState.controllers.set(uid, controller);
       releases.set(uid, operations.registerAbortController(controller));
       pageState.jobs.set(uid, { status: "batch_queued", message: "等待本批空闲名额" });
@@ -892,6 +1226,9 @@ export function createReloginController({
           let completed = false;
           try {
             let response = await startRelogin(input, {
+              proxyUrl,
+              integrations: readIntegrations(),
+              authorizationMode: pageState.authorizationMode,
               signal: controller.signal,
               rateAware: true,
               onRateWait: info => {
@@ -914,16 +1251,46 @@ export function createReloginController({
             renderRows();
             if (response?.status === "challenge_required") response = await runChallenge(input, response, controller, generation);
             if (generation !== pageState.generation || controller.signal.aborted) return;
-            if (!response?.credential) throw new Error("重登响应缺少完整 OAuth 凭据");
-            const record = updateAccountFromCredential(candidate, response.credential);
+            if (
+              pageState.authorizationMode === "web"
+                ? !response?.web_session
+                : !response?.credential
+            ) {
+              throw new Error(
+                pageState.authorizationMode === "web"
+                  ? "重登响应缺少完整 Web Session"
+                  : "重登响应缺少完整 OAuth 凭据"
+              );
+            }
+            const workspaces = workspaceList(response.workspaces);
+            const workspaceId = String(response.workspace_id || "").trim();
+            const authorizationMode = normalizeAuthorizationMode(
+              response.authorization_mode || pageState.authorizationMode
+            );
+            const record = authorizationMode === "web"
+              ? updateAccountFromWebSession(candidate, response, { workspaceId, workspaces })
+              : updateAccountFromCredential(candidate, response.credential, { workspaceId, workspaces });
             pageState.results.set(candidate.uid, {
               candidate: { email: input.email, accountId: input.accountId || "", authMode: missingLoginFields(input).mode },
+              authorizationMode,
+              authorization_mode: authorizationMode,
+              resultAuthorizationMode: authorizationMode,
               credential: response.credential,
-              record
+              webSession: response.web_session,
+              web_session: response.web_session,
+              record,
+              jobId: response.job_id || "",
+              workspaceId,
+              workspaces
             });
-            pageState.probeSelected.add(candidate.uid);
+            pageState.workspaceSelections.set(candidate.uid, workspaceId);
             pageState.candidates = pageState.candidates.map(item => item.uid === candidate.uid ? clearCandidateSecrets(item, { completed: true }) : item);
-            pageState.jobs.set(candidate.uid, { status: "success", message: "新 OAuth JSON 已返回" });
+            pageState.jobs.set(candidate.uid, {
+              status: "success",
+              message: authorizationMode === "web"
+                ? "Web Session、Cookie 与会话信息已保存"
+                : "新 OAuth JSON 已返回"
+            });
             success += 1;
             completed = true;
           } catch (error) {
@@ -948,7 +1315,7 @@ export function createReloginController({
           }
         },
         {
-          concurrency: normalizeReloginConcurrency(pageState.concurrency),
+          concurrency,
           stopped: () => generation !== pageState.generation
         }
       );
@@ -963,6 +1330,170 @@ export function createReloginController({
     }
   }
 
+  async function switchWorkspace(candidate, result, workspaceId) {
+    if (
+      mutationBlocked("切换授权工作区") ||
+      busy() ||
+      !candidate ||
+      (!result?.credential && !result?.webSession)
+    ) return;
+    const workspaces = workspaceList(result.workspaces);
+    const target = workspaceForId(workspaces, workspaceId);
+    if (!target) {
+      notify("选择的工作区不存在", "danger");
+      return;
+    }
+    const normalizedWorkspaceId = target.id;
+    if (normalizedWorkspaceId === String(result.workspaceId || "").trim()) {
+      notify("当前空间已生效，无需重复获取授权", "ok");
+      return;
+    }
+    let proxyUrl;
+    try {
+      proxyUrl = readProxy();
+    } catch (error) {
+      notify(error.message, "danger");
+      return;
+    }
+    const generation = ++pageState.generation;
+    const controller = new AbortController();
+    const release = operations.registerAbortController(controller);
+    pageState.controllers.set(candidate.uid, controller);
+    pageState.running = true;
+    operations.setReloginActive(true);
+    pageState.jobs.set(candidate.uid, {
+      status: "workspace_switching",
+      operation: "workspace",
+      message: `正在获取${workspaceLabel(target)}授权`
+    });
+    renderRows();
+    const switchCandidate = {
+      ...result.candidate,
+      uid: candidate.uid,
+      email: candidate.email,
+      accountId: candidate.accountId || result.candidate?.accountId || ""
+    };
+    try {
+      let response = await switchReloginWorkspace(
+        result.jobId,
+        normalizedWorkspaceId,
+        {
+          proxyUrl,
+          integrations: readIntegrations(),
+          authorizationMode: result.authorizationMode || pageState.authorizationMode,
+          signal: controller.signal
+        }
+      );
+      if (response?.status === "challenge_required") {
+        response = await runChallenge(
+          switchCandidate,
+          response,
+          controller,
+          generation,
+          result.authorizationMode || pageState.authorizationMode
+        );
+      }
+      if (
+        generation !== pageState.generation ||
+        controller.signal.aborted ||
+        !mounted
+      ) return;
+      const authorizationMode = normalizeAuthorizationMode(
+        response?.authorization_mode || result.authorizationMode || pageState.authorizationMode
+      );
+      if (
+        authorizationMode === "web"
+          ? !response?.web_session
+          : !response?.credential
+      ) {
+        throw new Error(
+          authorizationMode === "web"
+            ? "重登响应缺少完整 Web Session"
+            : "重登响应缺少完整 OAuth 凭据"
+        );
+      }
+      if (String(response.workspace_id || "").trim() !== normalizedWorkspaceId) {
+        throw new Error("工作区切换响应与请求目标不一致");
+      }
+      const nextWorkspaces = workspaceList(response.workspaces);
+      const nextWorkspaceId = String(response.workspace_id).trim();
+      const record = authorizationMode === "web"
+        ? updateAccountFromWebSession(switchCandidate, response, {
+            workspaceId: nextWorkspaceId,
+            workspaces: nextWorkspaces
+          })
+        : updateAccountFromCredential(
+            switchCandidate,
+            response.credential,
+            { workspaceId: nextWorkspaceId, workspaces: nextWorkspaces }
+          );
+      const nextResult = {
+        ...result,
+        authorizationMode,
+        authorization_mode: authorizationMode,
+        resultAuthorizationMode: authorizationMode,
+        credential: response.credential,
+        webSession: response.web_session || result.webSession,
+        web_session: response.web_session || result.web_session || result.webSession,
+        record,
+        jobId: response.job_id || result.jobId,
+        workspaceId: nextWorkspaceId,
+        workspaces: nextWorkspaces,
+        probe: undefined
+      };
+      pageState.results.set(candidate.uid, nextResult);
+      pageState.selected.delete(candidate.uid);
+      pageState.workspaceSelections.set(candidate.uid, nextWorkspaceId);
+      pageState.jobs.set(candidate.uid, {
+        status: "success",
+        message: `已切换到${workspaceLabel(workspaceForId(nextWorkspaces, nextWorkspaceId))}，新 OAuth JSON 已返回`
+      });
+      renderRows();
+      notify(
+        `已获取${workspaceLabel(workspaceForId(nextWorkspaces, nextWorkspaceId))}授权`,
+        "ok"
+      );
+    } catch (error) {
+      if (generation !== pageState.generation || !mounted) return;
+      const workspaceStillActive = pageState.results.get(candidate.uid)?.workspaceId;
+      if (error?.name === "AbortError") {
+        pageState.jobs.set(candidate.uid, {
+          status: "workspace_cancelled",
+          operation: "workspace",
+          message: `已取消切换，${workspaceLabel(workspaceForId(workspaces, workspaceStillActive))}仍有效`
+        });
+      } else {
+        const failure = describeReloginFailure(error, [
+          switchCandidate.email,
+          result.jobId,
+          normalizedWorkspaceId,
+          proxyUrl
+        ]);
+        pageState.jobs.set(candidate.uid, {
+          status: "workspace_error",
+          operation: "workspace",
+          message: "工作区切换失败，原空间仍有效",
+          code: failure.code,
+          stage: failure.stage,
+          retryable: failure.retryable,
+          failure
+        });
+        notify(failure.reason, "danger");
+      }
+      renderRows();
+    } finally {
+      pageState.controllers.get(candidate.uid) === controller &&
+        pageState.controllers.delete(candidate.uid);
+      release();
+      if (generation === pageState.generation) {
+        pageState.running = false;
+        operations.setReloginActive(false);
+        renderRows();
+      }
+      for (const field of ["email", "accountId"]) switchCandidate[field] = "";
+    }
+  }
+
   async function runProbeRecovery(candidate, result, controller, generation, model) {
     const isCurrent = () =>
       generation === pageState.generation &&
@@ -973,6 +1504,7 @@ export function createReloginController({
     pageState.jobs.set(candidate.uid, { status: "probing", message: "正在发送测活请求" });
     result.probe = undefined;
     renderRows();
+    let recoveryResponse;
     try {
       const output = await probeWithRecovery(result.credential, {
         signal: controller.signal,
@@ -999,6 +1531,9 @@ export function createReloginController({
           if (!isCurrent()) throw new DOMException("Aborted", "AbortError");
           reloginCandidate.uid = candidate.uid;
           let response = await startRelogin(reloginCandidate, {
+            proxyUrl: readProxy(),
+            integrations: readIntegrations(),
+            authorizationMode: result.authorizationMode || pageState.authorizationMode,
             signal: controller.signal,
             rateAware: true,
             onRateWait: info => {
@@ -1017,13 +1552,25 @@ export function createReloginController({
               renderRows();
             }
           });
-          if (response?.status === "challenge_required") response = await runChallenge(reloginCandidate, response, controller, generation);
+          if (response?.status === "challenge_required") response = await runChallenge(reloginCandidate, response, controller, generation, result.authorizationMode || pageState.authorizationMode);
+          recoveryResponse = response;
           return response;
         },
         onCredential: credential => {
           if (!isCurrent()) return;
-          result.record = updateAccountFromCredential(result.candidate, credential);
+          const workspaceId = String(recoveryResponse?.workspace_id || "").trim();
+          const workspaces = workspaceList(recoveryResponse?.workspaces);
+          result.record = result.authorizationMode === "web"
+            ? undefined
+            : updateAccountFromCredential(result.candidate, credential, {
+                workspaceId,
+                workspaces
+              });
           result.credential = credential;
+          result.jobId = recoveryResponse?.job_id || result.jobId;
+          result.workspaceId = workspaceId;
+          result.workspaces = workspaces;
+          pageState.workspaceSelections.set(candidate.uid, workspaceId);
         },
         onStatus: status => {
           if (!isCurrent()) return;
@@ -1055,21 +1602,24 @@ export function createReloginController({
     if (mutationBlocked("执行测活") || dialogs.getRecoveryState()) return;
     const selected = candidates
       .map(candidate => ({ candidate, result: pageState.results.get(candidate.uid) }))
-      .filter(item => item.result?.credential && pageState.candidates.some(candidate => candidate.uid === item.candidate.uid));
+      .filter(item =>
+        item.result?.credential &&
+        item.result.authorizationMode !== "web" &&
+        pageState.candidates.some(candidate => candidate.uid === item.candidate.uid));
     if (!selected.length) return;
     const model = elements.reloginProbeModel?.value || DEFAULT_PROBE_MODEL;
     if (!PROBE_MODELS.some(item => item.value === model)) return;
-    const concurrency = normalizeReloginConcurrency(pageState.probeConcurrency);
+    const concurrency = readConcurrency("probe");
+    if (concurrency === null) return;
     const confirmed = await dialogs.showProbeConfirmation({
       accountLabel:
         selected.length === 1
           ? selected[0].candidate.email
           : `${selected.length} 个已生成账号`,
       modelLabel: PROBE_MODELS.find(item => item.value === model)?.label || model,
-      concurrencyLabel:
-        concurrency === 2
-          ? "并发测活 · 同时最多 2 个；人工验证依次处理"
-          : "顺序测活 · 1 个账号"
+      concurrencyLabel: concurrency > 1
+        ? `并发测活 · 同时最多 ${concurrency} 个；人工验证依次处理`
+        : "顺序测活 · 1 个账号"
     });
     if (!confirmed || busy()) return;
     const generation = ++pageState.generation;
@@ -1127,9 +1677,201 @@ export function createReloginController({
     }
   }
 
+  async function checkPromotion(candidate) {
+    if (mutationBlocked("检测账号优惠") || busy()) return;
+    const result = pageState.results.get(candidate?.uid);
+    if (!result || result.authorizationMode !== "web" || !result.jobId) {
+      notify("只有已生成的 Web Session 才能检测优惠", "danger");
+      return;
+    }
+    const generation = pageState.generation;
+    const uid = candidate.uid;
+    const controller = new AbortController();
+    const release = operations.registerAbortController(controller);
+    pageState.controllers.set(candidate.uid, controller);
+    pageState.promotionChecking = true;
+    operations.setReloginActive(true);
+    const previous = promotionForResult(result);
+    pageState.promotionPrevious.set(uid, previous);
+    if (pageState.jobs.get(candidate.uid)?.status === "success") {
+      pageState.jobs.set(candidate.uid, {
+        status: "success",
+        message: "正在检测当前 Web Session 的优惠和试用",
+      });
+    }
+    result.promotion = {
+      ...promotionForResult(result),
+      status: "checking",
+      reason: "正在查询当前账号返回的优惠和试用",
+    };
+    renderRows();
+    try {
+      const response = await consoleJson(`/api/jobs/${result.jobId}/promotions/check`, {
+        method: "POST",
+        signal: controller.signal,
+        body: "{}",
+      });
+      if (!isCurrentGeneration(generation) ||
+        controller.signal.aborted ||
+        pageState.results.get(uid) !== result) return;
+      result.promotion = response?.promotion || {
+        status: "unknown",
+        offers: [],
+        reason: "优惠接口未返回有效结果",
+      };
+      pageState.jobs.set(candidate.uid, {
+        status: "success",
+        message: "优惠检测完成",
+      });
+      const status = result.promotion.status;
+      notify(
+        `${candidate.email} 优惠检测${["error", "expired", "unknown"].includes(status) ? "失败" : "完成"}`,
+        ["error", "expired", "unknown"].includes(status) ? "danger" : "ok"
+      );
+    } catch (error) {
+      if (!isCurrentGeneration(generation) ||
+        controller.signal.aborted ||
+        pageState.results.get(uid) !== result) return;
+      result.promotion = {
+        ...previous,
+        status: "error",
+        stale: Boolean(previous.checkedAt),
+        reason: "优惠检测失败，请检查代理和 Web Session 后重试",
+      };
+      pageState.jobs.set(candidate.uid, {
+        status: "success",
+        message: "优惠检测失败，已保留上次结果",
+      });
+      notify(`${candidate.email}：优惠检测失败`, "danger");
+    } finally {
+      release();
+      if (pageState.controllers.get(candidate.uid) === controller) {
+        if (pageState.results.get(uid) === result && result.promotion?.status === "checking") {
+          result.promotion = previous;
+        }
+        pageState.controllers.delete(candidate.uid);
+        pageState.promotionPrevious.delete(uid);
+      }
+      if (isCurrentGeneration(generation)) {
+        pageState.promotionChecking = pageState.promotionPrevious.size > 0;
+        operations.setReloginActive(false);
+        renderRows();
+      }
+    }
+  }
+
+  async function checkSelectedPromotions() {
+    const selected = selectedPromotionCandidates(visibleCandidates());
+    if (!selected.length || mutationBlocked("检测账号优惠") || busy()) return;
+    const generation = pageState.generation;
+    pageState.promotionChecking = true;
+    operations.setReloginActive(true);
+    const entries = selected
+      .map((candidate) => ({
+        candidate,
+        result: pageState.results.get(candidate.uid),
+      }))
+      .filter(({ result }) => result?.jobId);
+    const previous = new Map();
+    for (const { candidate, result } of entries) {
+      const old = promotionForResult(result);
+      previous.set(candidate.uid, old);
+      pageState.promotionPrevious.set(candidate.uid, old);
+      result.promotion = {
+        ...old,
+        status: "checking",
+        reason: "正在查询当前账号返回的优惠和试用",
+      };
+    }
+    let succeeded = 0;
+    let failed = 0;
+    let unsupported = 0;
+    let requestFailed = false;
+    const controller = new AbortController();
+    const release = operations.registerAbortController(controller);
+    const controllers = entries.map(({ candidate }) => [candidate.uid, controller]);
+    for (const [uid, item] of controllers) pageState.controllers.set(uid, item);
+    renderRows();
+    try {
+      const response = await consoleJson("/api/jobs/promotions/check-batch", {
+        method: "POST",
+        signal: controller.signal,
+        body: JSON.stringify({ ids: entries.map(({ result }) => result.jobId) }),
+      });
+      if (!isCurrentGeneration(generation) || controller.signal.aborted) return;
+      const resultsById = new Map(
+        (Array.isArray(response?.results) ? response.results : [])
+          .map((item) => [String(item?.id || ""), item])
+      );
+      for (const { candidate, result } of entries) {
+        if (!isCurrentGeneration(generation) || pageState.results.get(candidate.uid) !== result) return;
+        const item = resultsById.get(String(result.jobId));
+        const promotion = item?.promotion;
+        if (promotion && typeof promotion === "object") {
+          result.promotion = promotion;
+          if (["error", "expired", "unknown"].includes(promotion.status)) failed += 1;
+          else if (promotion.status === "unsupported") unsupported += 1;
+          else succeeded += 1;
+        } else {
+          const old = previous.get(candidate.uid) || promotionForResult(result);
+          result.promotion = {
+            ...old,
+            status: "error",
+            stale: Boolean(old.checkedAt),
+            reason: "优惠检测失败，请检查代理和 Web Session 后重试",
+          };
+          failed += 1;
+        }
+      }
+    } catch (error) {
+      if (error?.name === "AbortError" || !isCurrentGeneration(generation)) return;
+      requestFailed = true;
+      for (const { candidate, result } of entries) {
+        if (pageState.results.get(candidate.uid) !== result) continue;
+        const old = previous.get(candidate.uid) || promotionForResult(result);
+        result.promotion = {
+          ...old,
+          status: "error",
+          stale: Boolean(old.checkedAt),
+          reason: "优惠检测失败，请检查代理和 Web Session 后重试",
+        };
+      }
+      failed = entries.length;
+    } finally {
+      release();
+      for (const { candidate, result } of entries) {
+        if (pageState.controllers.get(candidate.uid) === controller) {
+          if (pageState.results.get(candidate.uid) === result && result.promotion?.status === "checking") {
+            result.promotion = previous.get(candidate.uid);
+          }
+          pageState.controllers.delete(candidate.uid);
+          pageState.promotionPrevious.delete(candidate.uid);
+        }
+      }
+      if (isCurrentGeneration(generation)) {
+        pageState.promotionChecking = false;
+        operations.setReloginActive(false);
+        renderRows();
+        if (!controller.signal.aborted) notify(
+          requestFailed
+            ? `优惠检测失败：成功 ${succeeded}，失败 ${failed}，不支持 ${unsupported}`
+            : `优惠检测完成：成功 ${succeeded}，失败 ${failed}，不支持 ${unsupported}`,
+          failed || unsupported ? "danger" : "ok"
+        );
+      }
+    }
+  }
+
   function cancelAccount(uid) {
     const controller = pageState.controllers.get(uid);
     if (!controller) return;
+    const promotionOperation = pageState.promotionPrevious.has(uid);
+    if (promotionOperation) {
+      // 一批对应一个可取消 HTTP 请求，取消其中一行也明确结束本批只读检测。
+      cancelAll();
+      return;
+    }
+    const workspaceOperation = pageState.jobs.get(uid)?.operation === "workspace";
     controller.abort();
     pageState.controllers.delete(uid);
     if (dialogs.ownerUid === uid) {
@@ -1138,18 +1880,41 @@ export function createReloginController({
       dialogs.closeRecoveryDialog(null);
       dialogs.clearDialogOwner(uid);
     }
-    pageState.jobs.set(uid, { status: "cancelled", message: "已取消此账号，其他账号继续" });
+    pageState.jobs.set(uid, workspaceOperation
+      ? { status: "workspace_cancelled", operation: "workspace", message: "已取消切换，原空间仍有效" }
+      : { status: "cancelled", message: "已取消此账号，其他账号继续" });
+    pageState.promotionChecking = pageState.promotionPrevious.size > 0;
     renderRows();
   }
 
   function cancelAll() {
     pageState.generation += 1;
     cancelScheduledInput();
-    for (const controller of pageState.controllers.values()) controller.abort();
+    for (const [uid, controller] of pageState.controllers.entries()) {
+      const promotionOperation = pageState.promotionPrevious.has(uid);
+      const result = pageState.results.get(uid);
+      if (promotionOperation && result) {
+        result.promotion = pageState.promotionPrevious.get(uid);
+        pageState.promotionPrevious.delete(uid);
+      }
+      const workspaceOperation = pageState.jobs.get(uid)?.operation === "workspace";
+      controller.abort();
+      if (promotionOperation) {
+        pageState.jobs.set(uid, { status: "success", message: "已取消优惠检测，原结果仍保留" });
+      } else if (workspaceOperation) {
+        pageState.jobs.set(uid, {
+          status: "workspace_cancelled",
+          operation: "workspace",
+          message: "已取消切换，原空间仍有效"
+        });
+      }
+    }
     pageState.controllers.clear();
     dialogs.cancelAll();
     pageState.running = false;
     pageState.probing = false;
+    pageState.promotionChecking = false;
+    pageState.promotionPrevious.clear();
     operations.setReloginActive(false);
     renderRows();
   }
@@ -1163,24 +1928,9 @@ export function createReloginController({
     navigate("relogin");
   }
 
-  function openSecuritySettings() {
-    if (!windowRef.open?.("https://chatgpt.com/#settings/Security", "_blank", "noopener,noreferrer")) {
-      notify("浏览器拦截了新标签页，请允许弹窗后重试", "danger");
-      return;
-    }
-    notify("已打开官方远端会话管理");
-  }
-
-  function openLogoutHelp() {
-    if (!windowRef.open?.("https://help.openai.com/en/articles/9243857-how-do-i-log-out-of-all-of-my-devices", "_blank", "noopener,noreferrer")) {
-      notify("浏览器拦截了新标签页，请允许弹窗后重试", "danger");
-      return;
-    }
-    notify("已打开 OpenAI 官方会话退出说明");
-  }
-
   function clear() {
     if (mutationBlocked("清空重登资料")) return;
+    if (pageState.promotionChecking) cancelAll();
     cancelScheduledInput();
     pageState.generation += 1;
     dialogs.cancelAll();
@@ -1188,17 +1938,23 @@ export function createReloginController({
     pageState.issues = [];
     pageState.jobs.clear();
     pageState.results.clear();
-    pageState.probeSelected.clear();
+    pageState.selected.clear();
+    pageState.workspaceSelections.clear();
     pageState.inputCandidateUids.clear();
     pageState.inputIssues = [];
     pageState.exportFormat = NATIVE_OAUTH_FORMAT;
     pageState.mode = AUTO_LOGIN_MODE;
+    pageState.authorizationMode = "oauth";
+    pageState.promotionChecking = false;
+    pageState.promotionPrevious.clear();
+    pageState.promotionFilters = { status: "", offer: "" };
     pageState.concurrency = 1;
     pageState.probeConcurrency = 1;
     if (elements.reloginProbeModel) {
       elements.reloginProbeModel.value = DEFAULT_PROBE_MODEL;
     }
     if (elements.reloginInput) elements.reloginInput.value = "";
+    proxyInput?.clear();
     renderRows();
   }
 
@@ -1217,6 +1973,24 @@ export function createReloginController({
       const next = buttons[(current + delta + buttons.length) % buttons.length];
       if (next) {
         selectMode(next.dataset.reloginMode);
+        next.focus();
+      }
+    });
+    lifecycle.listen(elements.reloginAuthorizationPicker, "click", event => {
+      const button = event.target.closest("[data-authorization-mode]");
+      if (button) selectAuthorizationMode(button.dataset.authorizationMode);
+    });
+    lifecycle.listen(elements.reloginAuthorizationPicker, "keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      const buttons = elements.reloginAuthorizationModeButtons || [];
+      const current = buttons.findIndex(
+        button => button.dataset.authorizationMode === pageState.authorizationMode
+      );
+      const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1;
+      const next = buttons[(current + delta + buttons.length) % buttons.length];
+      if (next) {
+        selectAuthorizationMode(next.dataset.authorizationMode);
         next.focus();
       }
     });
@@ -1251,27 +2025,32 @@ export function createReloginController({
     });
     lifecycle.listen(elements.stopRelogin, "click", cancelAll);
     lifecycle.listen(elements.stopProbeRelogin, "click", cancelAll);
-    lifecycle.listen(elements.reloginConcurrency, "change", event => {
-      if (!busy()) {
-        pageState.concurrency = normalizeReloginConcurrency(event.target.value);
-        renderRows();
-      }
+    lifecycle.listen(elements.reloginConcurrency, "change", () => {
+      if (!busy()) readConcurrency("relogin");
     });
-    lifecycle.listen(elements.reloginProbeConcurrency, "change", event => {
-      if (!busy()) {
-        pageState.probeConcurrency = normalizeReloginConcurrency(event.target.value);
-        renderRows();
-      }
+    lifecycle.listen(elements.reloginProbeConcurrency, "change", () => {
+      if (!busy()) readConcurrency("probe");
     });
-    lifecycle.listen(elements.reloginProbeSelectAll, "change", event => {
+    lifecycle.listen(elements.reloginSelectAll, "change", event => {
       if (busy()) return;
-      pageState.probeSelected = event.target.checked
-        ? new Set(pageState.candidates.filter(candidate => pageState.results.get(candidate.uid)?.credential).map(candidate => candidate.uid))
+      pageState.selected = event.target.checked
+        ? new Set(visibleCandidates().filter(candidate =>
+            canSelectResult(pageState.results.get(candidate.uid))
+          ).map(candidate => candidate.uid))
         : new Set();
       renderRows();
     });
+    lifecycle.listen(elements.copyReloginSession, "click", () => {
+      copyAuthorization("session");
+    });
+    lifecycle.listen(elements.copyReloginAccessToken, "click", () => {
+      copyAuthorization("at");
+    });
+    lifecycle.listen(elements.checkReloginPromotions, "click", () => {
+      checkSelectedPromotions();
+    });
     lifecycle.listen(elements.probeReloginSelected, "click", () => {
-      runProbe(pageState.candidates.filter(candidate => pageState.probeSelected.has(candidate.uid)));
+      runProbe(selectedCandidates(canProbeResult));
     });
     lifecycle.listen(elements.importCurrentRelogin, "click", importCurrent);
     lifecycle.listen(elements.clearRelogin, "click", clear);
@@ -1283,6 +2062,12 @@ export function createReloginController({
       const type = action.dataset.reloginAction;
       if (type === "cancel") cancelAccount(candidate.uid);
       else if (type === "run" && !busy()) runBatch([candidate]);
+      else if (type === "workspace" && !busy()) {
+        const result = pageState.results.get(candidate.uid);
+        const workspaceId = action.dataset.workspaceId ||
+          pageState.workspaceSelections.get(candidate.uid);
+        switchWorkspace(candidate, result, workspaceId);
+      }
       else if (type === "fill-mfa" && !busy()) {
         const code = generateCandidateCode(candidate);
         if (!code) notify("无法从当前 2FA 密钥生成验证码", "danger");
@@ -1292,24 +2077,36 @@ export function createReloginController({
         }
       } else if (type === "download") downloadResult(pageState.results.get(candidate.uid));
       else if (type === "probe" && !busy()) runProbe([candidate]);
-      else if (
-        type === "open-security-settings" &&
-        pageState.results.has(candidate.uid)
-      ) {
-        dialogs.showLogoutDialog(candidate);
-      }
+      else if (type === "promotions" && !busy()) checkPromotion(candidate);
       else if (type === "remove") removeCandidate(candidate.uid);
     });
     lifecycle.listen(elements.reloginRows, "change", event => {
-      const checkbox = event.target.closest("[data-probe-select]");
+      const checkbox = event.target.closest("[data-relogin-select]");
       if (checkbox && !busy()) {
-        if (checkbox.checked) pageState.probeSelected.add(checkbox.dataset.probeSelect);
-        else pageState.probeSelected.delete(checkbox.dataset.probeSelect);
+        const uid = checkbox.dataset.reloginSelect;
+        const restoreFocus = documentRef.activeElement === checkbox;
+        if (checkbox.checked && canSelectResult(pageState.results.get(uid))) pageState.selected.add(uid);
+        else pageState.selected.delete(uid);
         renderRows();
+        if (restoreFocus) {
+          [...elements.reloginRows.querySelectorAll("[data-relogin-select]")]
+            .find(control => control.dataset.reloginSelect === uid)?.focus({ preventScroll: true });
+        }
         return;
       }
       const field = event.target.closest("[data-relogin-code-field]");
       if (field && !busy()) updateCandidateCode(field.dataset.uid, field.dataset.reloginCodeField, field.value, true);
+      const workspace = event.target.closest("[data-relogin-workspace]");
+      if (workspace && !busy()) {
+        const uid = workspace.dataset.reloginWorkspace;
+        pageState.workspaceSelections.set(
+          uid,
+          String(workspace.value || "").trim()
+        );
+        renderRows();
+        [...elements.reloginRows.querySelectorAll("[data-relogin-workspace]")]
+          .find(control => control.dataset.reloginWorkspace === uid)?.focus();
+      }
     });
     lifecycle.listen(elements.reloginRows, "input", event => {
       const field = event.target.closest("[data-relogin-code-field]");
@@ -1322,6 +2119,22 @@ export function createReloginController({
       pageState.exportFormat = event.target.value;
       renderRows();
     });
+    for (const [element, key] of [
+      [elements.reloginPromotionStatus, "status"],
+      [elements.reloginPromotionOffer, "offer"],
+    ]) {
+      lifecycle.listen(element, "change", event => {
+        if (busy()) return;
+        const value = String(event.target.value || "");
+        pageState.promotionFilters[key] = value;
+        if (key === "status" && value === "none") pageState.promotionFilters.offer = "";
+        if (key === "offer" && value && pageState.promotionFilters.status === "none") {
+          pageState.promotionFilters.status = "eligible";
+        }
+        pageState.selected.clear();
+        renderRows();
+      });
+    }
     lifecycle.listen(elements.downloadReloginResults, "click", downloadResults);
   }
 
@@ -1330,13 +2143,47 @@ export function createReloginController({
     pageState.generation += 1;
     for (const controller of pageState.controllers.values()) controller.abort();
     pageState.controllers.clear();
+    pageState.promotionPrevious.clear();
+    pageState.promotionChecking = false;
     dialogs.dispose();
     operations.setReloginActive(false);
     lifecycle.dispose();
     mounted = false;
   }
 
+  function readProxy() {
+    const value = normalizeProxyPoolText(proxyInput?.value);
+    if (!value && getAccessSnapshot()?.features?.proxyAvailable !== true) {
+      throw new Error("请填写授权代理，或请管理员启用并配置默认代理池；授权不使用本机 IP");
+    }
+    return value;
+  }
+
+  function readConcurrency(operation) {
+    const isLogin = operation === "relogin";
+    const control = isLogin ? elements.reloginConcurrency : elements.reloginProbeConcurrency;
+    const key = isLogin ? "concurrency" : "probeConcurrency";
+    const value = parseReloginConcurrency(control.value);
+    const limit = resolveConcurrencyLimit(getAccessSnapshot(), operation);
+    const message = value === null
+      ? "并发数必须是大于等于 1 的整数"
+      : limit && value > limit ? `当前工作区并发上限为 ${limit}，请调低后重试` : "";
+    control.setCustomValidity(message);
+    if (message) {
+      notify(message, "danger");
+      control.reportValidity();
+      return null;
+    }
+    pageState[key] = value;
+    return value;
+  }
+
   bind();
+  const unsubscribeAccess = subscribeAccess(() => {
+    if (mounted && !lifecycle.disposed) renderRows();
+  });
+  lifecycle.addCleanup(unsubscribeAccess);
+  if (proxyInput) lifecycle.addCleanup(() => proxyInput.dispose());
   mounted = true;
   renderRows();
 

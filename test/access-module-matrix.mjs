@@ -9,7 +9,7 @@ const FIXTURE_TOKEN = "fixture-access-token";
 const MODULE_MODES = ["off", "key", "public"];
 // 后三项故意使用缺少前置条件的自有资源，必须准确返回业务错误，而非任意非 403。
 const ADMITTED_STATUS = {
-  authorization: 201, token_refresh: 200, probe: 200, online_mfa: 200,
+  authorization: 201, promotion: 409, token_refresh: 200, probe: 200, online_mfa: 200,
   account_setup: 409, sms: 409, sub2api_upload: 404,
 };
 
@@ -18,6 +18,7 @@ test("真实 HTTP：七模块在 off/key/public 下按 admin/key/guest 准入", 
 }, async (t) => {
   const upstreamCalls = [];
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     env: {
       STUDIO_OPENAI_TOKEN_URL: "http://fixture.local/oauth/token",
       STUDIO_PROBE_URL: "http://fixture.local/probe",
@@ -176,6 +177,8 @@ function makeEndpoints(jobs) {
       email: `${moduleId}-${identity}-${Date.now()}@example.test`,
       password: "fixture-password",
     }),
+    promotion: (client, _moduleId, identity) =>
+      client.request(`/api/jobs/${jobs[identityScope(identity)]}/promotions/check`, {}),
     token_refresh: (client) => client.request("/api/v1/token/refresh", {
       provider: "openai",
       refresh_token: "fixture-refresh-token",

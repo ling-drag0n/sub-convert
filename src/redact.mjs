@@ -51,7 +51,7 @@ const UNQUOTED_FIELD_PATTERN = new RegExp(
 );
 
 const AUTH_QUERY_PARAMETER_PATTERN =
-  /([?&](?:access_token|refresh_token|id_token|token|code|state|csrf|nonce|otp|mfa[_-]?(?:code|token|secret|key)|2fa[_-]?(?:code|token|secret|key)|totp[_-]?(?:code|token|secret|key)|login_hint|code_challenge|code_verifier|api_key|apikey|client_secret|password|secret|signature|sig|session_token|mail_api_token|mail_api_key|inbox_token)=)([^&#\s"'<>][^&#\s"'<>]*)/gi;
+  /([?&](?:access_token|refresh_token|id_token|token|code|state|csrf|nonce|otp|mfa[_-]?(?:code|token|secret|key)|2fa[_-]?(?:code|token|secret|key)|totp[_-]?(?:code|token|secret|key)|login_hint|auth_page|auth_session_logging_id|device_id|ext-oai-did|code_challenge|code_verifier|api_key|apikey|client_secret|password|secret|signature|sig|session_token|mail_api_token|mail_api_key|inbox_token)=)([^&#\s"'<>][^&#\s"'<>]*)/gi;
 
 const JWT_PATTERN = /\b[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{1,}\.[A-Za-z0-9_-]{6,}\b/g;
 const BEARER_PATTERN = /\b(Bearer)\s+([A-Za-z0-9._~+/=-]+)/gi;
@@ -91,7 +91,7 @@ export function redactSensitive(value, options = {}) {
   text = text.replace(SECRET_KEY_PATTERN, REDACTED);
 
   for (const sensitiveValue of sensitiveValues) {
-    text = text.replace(new RegExp(escapeForRegExp(sensitiveValue), "g"), REDACTED);
+    text = text.replaceAll(sensitiveValue, REDACTED);
   }
 
   return text;

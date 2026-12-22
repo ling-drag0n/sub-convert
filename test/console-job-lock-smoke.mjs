@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
-import { createDatabaseFixture, seedPublicAccess, writeMasterKeyFile } from "./helpers/database-fixture.mjs";
+import { createDatabaseFixture, seedAdminAccount, seedAuthorizationProxy, seedPublicAccess, writeMasterKeyFile } from "./helpers/database-fixture.mjs";
 import { createSecretBox } from "../src/console/infrastructure/secret-box.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,6 +18,7 @@ const baseUrl = `http://127.0.0.1:${port}`;
 const mailboxUrl = `http://127.0.0.1:${mailboxPort}/messages`;
 const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
 await seedPublicAccess(databaseFixture.pool);
+await seedAdminAccount(databaseFixture.pool);
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
 await databaseFixture.pool.query(
   "UPDATE app_settings SET secret = $1 WHERE id = 1",
@@ -31,6 +32,7 @@ await databaseFixture.pool.query(
     },
   }, "app-settings"))],
 );
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 await databaseFixture.releaseSetup();
 let latestMailboxRequest = null;
 const mailbox = http.createServer(async (req, res) => {
@@ -77,7 +79,8 @@ const childExit = new Promise((resolve) => child.once("exit", resolve));
 try {
   await waitForJson(`${baseUrl}/api/bootstrap`);
   const client = createSessionClient(() => baseUrl);
-  assert.equal((await client.guest()).status, 201);
+  // 本用例验证管理员固定内网邮件集成下的邮箱锁；访客不得使用这份私人配置。
+  assert.equal((await client.login()).status, 200);
   const headers = {
     "content-type": "application/json",
     cookie: client.cookie,

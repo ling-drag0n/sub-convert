@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { createConsoleApplication } from "../src/console/application.mjs";
 import { createDatabase } from "../src/console/infrastructure/database.mjs";
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
-import { createDatabaseFixture, seedPublicAccess } from "./helpers/database-fixture.mjs";
+import { createDatabaseFixture, seedAuthorizationProxy, seedPublicAccess } from "./helpers/database-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -21,6 +21,7 @@ async function fixture(t) {
     startDatabase: false,
   });
   await seedPublicAccess(databaseFixture.pool);
+  await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
   await databaseFixture.releaseSetup();
   const webRoot = path.join(directory, "web");
   await fs.mkdir(path.join(webRoot, "dist"), { recursive: true });

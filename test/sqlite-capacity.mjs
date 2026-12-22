@@ -5,7 +5,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { createAdminFixture } from "./helpers/admin-fixture.mjs";
 import { listParameters } from "../src/console/infrastructure/database-values.mjs";
 
-const fixture = await createAdminFixture({ databaseDriver: "sqlite" });
+const fixture = await createAdminFixture({ databaseDriver: "sqlite", authorizationProxy: true });
 try {
   const admin = fixture.client();
   assert.equal((await admin.login()).status, 200);

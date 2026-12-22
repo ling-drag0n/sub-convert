@@ -1,10 +1,13 @@
 import fs from "node:fs/promises";
 import { publicJob, selectionJob } from "../domain/job-view.mjs";
 import { createPublishedOutputPath, readValidatedOutput } from "../../job-output.mjs";
+import { oauthWorkspaceState } from "../../oauth-workspaces.mjs";
+import { normalizeAuthorizationMode } from "../../../shared/authorization-mode.mjs";
+import { needsPromotionRecheck, promotionForJob } from "../../../shared/promotion-contract.mjs";
 
 const RUNTIME_KEYS = new Set([
   "child", "metadataWritePromise", "mailPollToken", "mailPollRunning", "mailCandidateCounts",
-  "mailSeenCandidateKeys", "proxySessionAttemptIds", "smsClient", "mailClient",
+  "mailSeenCandidateKeys", "smsClient", "mailClient",
   "parser", "controller", "signal", "pending", "autoRepairPromises",
 ]);
 const CREDENTIAL_KEYS = ["password", "totpSecret", "proxyUrl", "mailApiUrl", "mailRequestBody"];
@@ -190,6 +193,26 @@ export function createDatabaseJobPersistence({
     return row ? hydrateRecord(row) : null;
   }
 
+  // 历史任务可能是独立副本。一次读取同一工作区的快照，不读取凭据表，也不跨网络持有事务。
+  async function resultsCurrent(selected) {
+    const scope = requireScope(selected[0].scope);
+    if (scope === "*" || selected.some((job) => job.scope !== scope)) return false;
+    const expected = new Map(selected.map((job) => [job.id, job]));
+    const rows = await records.snapshots(scope, [...expected.keys()]);
+    if (rows.length !== selected.length) return false;
+    return rows.every((row) => {
+      const job = expected.get(row.id);
+      const matches = (current) => !current.deleted && current.resultSaved
+        && current.scope === scope && current.email === job.email
+        && current.resultOperationId === job.resultOperationId && current.outputPath === job.outputPath
+        && (current.resultAuthorizationMode ?? null) === (job.resultAuthorizationMode ?? null)
+        && (current.resultOutputPath ?? null) === (job.resultOutputPath ?? null)
+        && (current.workspaceId ?? null) === (job.workspaceId ?? null);
+      const active = jobs.get(row.id);
+      return matches(hydrate(row)) && (!active || matches(active));
+    });
+  }
+
   async function find(email, scope) {
     const normalizedScope = requireScope(scope);
     const normalizedEmail = normalizeEmail(email);
@@ -200,34 +223,41 @@ export function createDatabaseJobPersistence({
     return row ? hydrateRecord(row) : null;
   }
 
-  async function query(scope, requestedPage = 1, emails = null) {
+  async function query(scope, requestedPage = 1, emails = null, options = {}) {
     const normalizedScope = requireScope(scope);
     const normalizedEmails = Array.isArray(emails) && emails.length
       ? [...new Set(emails.map(normalizeEmail))]
       : null;
-    const result = await records.query(normalizedScope, requestedPage, normalizedEmails);
+    const result = await records.query(normalizedScope, requestedPage, normalizedEmails, options);
     return {
       jobs: result.rows.map(viewJob),
       pagination: result.pagination,
       filter: {
-        active: Boolean(normalizedEmails),
+        active: Boolean(normalizedEmails || options.search || options.status
+          || options.scopeType || options.scope || options.createdFrom || options.createdTo
+          || options.promotionStatus || options.promotionOffer),
         requested: normalizedEmails?.length || 0,
         matched: result.pagination.total,
       },
       stats: result.stats,
+      promotionOptions: result.promotionOptions,
     };
   }
 
-  async function selection(scope, cursor = null, emails = null) {
+  async function selection(scope, cursor = null, emails = null, options = {}) {
     const normalizedScope = requireScope(scope);
     const normalizedEmails = Array.isArray(emails) && emails.length
       ? [...new Set(emails.map(normalizeEmail))]
       : null;
-    const rows = await records.selection(normalizedScope, cursor, normalizedEmails);
+    const rows = await records.selection(normalizedScope, cursor, normalizedEmails, options);
     return {
       selection: rows.rows.map((row) => selectionView(viewJob(row))),
       nextCursor: rows.nextCursor,
     };
+  }
+
+  function scanIds(scope, afterId = "") {
+    return records.scanIds(requireScope(scope), afterId);
   }
 
   async function remove(ids, scope) {
@@ -244,8 +274,17 @@ export function createDatabaseJobPersistence({
       if (!job) continue;
       const recovery = await recoverAuxiliaryResult(job, credentials);
       const publishedRecovered = await recoverPublishedOutput(job);
+      const persistedResultVerified = await verifyPersistedResult(job);
       job.pendingCreation = false;
       let shouldSave = recovery.changed || publishedRecovered;
+      if (job.resultSaved && !publishedRecovered && !persistedResultVerified) {
+        // 结果文件已丢失或不再匹配任务身份时，不能继续暴露为可下载结果。
+        job.resultSaved = false;
+        job.resultOperationId = null;
+        job.resultAuthorizationMode = null;
+        job.resultOutputPath = null;
+        shouldSave = true;
+      }
       if (job.status !== "queued") {
         const checkpoint = Boolean(job.loginCheckpointAvailable);
         const recoveredSetup = job.accountSetupResult?.operationId
@@ -270,6 +309,7 @@ export function createDatabaseJobPersistence({
         if (job.status === "completed" || job.status === "failed") {
           job.environmentAttemptId = null;
           job.environmentProfileId = null;
+          job.environmentProxyTemplate = null;
         }
         job.runMode = null;
         job.runId = null;
@@ -300,6 +340,28 @@ export function createDatabaseJobPersistence({
       job.scope = scope;
       job.id = String(row.id);
       job.email = String(row.email || job.email || "").trim();
+      job.requestedWorkspaceId = typeof job.requestedWorkspaceId === "string"
+        && job.requestedWorkspaceId.trim() ? job.requestedWorkspaceId.trim() : null;
+      job.workspaceId = typeof job.workspaceId === "string" && job.workspaceId.trim()
+        ? job.workspaceId.trim() : null;
+      try {
+        job.authorizationMode = normalizeAuthorizationMode(job.authorizationMode);
+      } catch {
+        job.authorizationMode = "oauth";
+      }
+      try {
+        job.resultAuthorizationMode = job.resultAuthorizationMode
+          ? normalizeAuthorizationMode(job.resultAuthorizationMode)
+          : null;
+      } catch {
+        job.resultAuthorizationMode = null;
+      }
+      job.resultOutputPath = typeof job.resultOutputPath === "string" && job.resultOutputPath.trim()
+        ? job.resultOutputPath : null;
+      Object.assign(job, oauthWorkspaceState({ extra: { workspaces: job.workspaces } }, {
+        account_id: job.workspaceId,
+      }));
+      job.sub2apiBindings = Array.isArray(job.sub2apiBindings) ? job.sub2apiBindings : [];
       job.pendingCreation = false;
       return job;
     } catch (error) {
@@ -341,14 +403,43 @@ export function createDatabaseJobPersistence({
   async function recoverPublishedOutput(job) {
     if (!job.runId || !job.runOutputPath || !["full", "refresh"].includes(job.runMode)) return false;
     const candidate = createPublishedOutputPath(job.outputPath, job.runId);
-    try { await readValidatedOutput(candidate, job.email, { requireComplete: true }); }
+    let published;
+    try {
+      published = await readValidatedOutput(candidate, job.email, {
+        requireComplete: true,
+        accountId: job.requestedWorkspaceId || "",
+        authorizationMode: job.authorizationMode,
+      });
+    }
     catch { return false; }
+    Object.assign(job, oauthWorkspaceState(published.account, published.credentials));
     job.outputPath = candidate;
+    job.resultAuthorizationMode = job.authorizationMode || "oauth";
+    job.resultOutputPath = null;
     job.resultSaved = true;
+    job.resultOperationId = job.operationId;
     job.runOutputSaved = true;
     job.loginCheckpointAvailable = false;
     job.completedAt ||= new Date().toISOString();
     return true;
+  }
+
+  async function verifyPersistedResult(job) {
+    if (!job.resultSaved) return false;
+    const authorizationMode = job.resultAuthorizationMode || job.authorizationMode || "oauth";
+    const outputPath = job.resultOutputPath || job.outputPath;
+    // 旧版本快照没有保存输出路径，保留其 resultSaved 标记，兼容历史任务的展示与迁移。
+    if (!outputPath) return true;
+    try {
+      await readValidatedOutput(outputPath, job.email, {
+        requireComplete: true,
+        accountId: job.workspaceId || "",
+        authorizationMode,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function recoverAuxiliaryResult(job, existingCredentials = {}) {
@@ -438,7 +529,7 @@ export function createDatabaseJobPersistence({
   return Object.freeze({
     saveMetadata,
     insert, loadCredentials, saveCredentials, deleteCredentials,
-    get, find, query, selection, remove, restore, sync, close,
+    get, resultsCurrent, find, query, selection, scanIds, remove, restore, sync, close,
     serialize: jobSnapshot,
     hydrate, hydrateRecord,
   });
@@ -496,6 +587,8 @@ function viewJob(row) {
   const view = row.view && typeof row.view === "object" ? row.view : {};
   return {
     ...view,
+    ...(needsPromotionRecheck(view.promotion)
+      ? { promotion: promotionForJob(view) } : {}),
     id: String(row.id),
     scope: String(row.scope || view.scope || ""),
     email: String(row.email || view.email || ""),
@@ -544,7 +637,6 @@ function revive(value, topLevel = true) {
   if (topLevel) {
     result.mailSeenCandidateKeys = new Set(result.mailSeenCandidateKeys || []);
     result.mailCandidateCounts = new Map(result.mailCandidateCounts || []);
-    result.proxySessionAttemptIds = new Set(result.proxySessionAttemptIds || []);
     result.child = null;
     result.metadataWritePromise = null;
     result.mailPollToken = null;

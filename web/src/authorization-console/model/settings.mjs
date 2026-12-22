@@ -1,3 +1,5 @@
+import { normalizeProxyPoolText } from "../../../../shared/proxy-pool.mjs";
+
 export const SMS_PROVIDER_EXTERNAL_LINKS = Object.freeze({
   luban: {
     href: "https://lubansms.com/",
@@ -21,8 +23,8 @@ export const DEFAULT_MONITOR_STATUS = Object.freeze({
 });
 
 export function proxyOverride(value) {
-  const proxyUrl = String(value || "").trim();
-  return proxyUrl ? { proxyUrl } : {};
+  const proxyUrl = normalizeProxyPoolText(value);
+  return { proxyUrl: proxyUrl || null };
 }
 
 export function normalizeMailRequestSettings(value) {
@@ -49,17 +51,17 @@ export function buildMailRequestConfig(settings) {
   if (!headers || typeof headers !== "object" || Array.isArray(headers)) {
     throw new Error('请求头必须是 JSON 对象，例如 {"Authorization":"Bearer ..."}');
   }
-  if (normalized.method === "POST") {
+  if (normalized.url || normalized.method === "POST") {
     try {
       const parsedUrl = new URL(normalized.url);
       if (!["http:", "https:"].includes(parsedUrl.protocol)) throw new Error();
     } catch {
-      throw new Error("POST 模式必须填写有效的 HTTP 或 HTTPS 请求 URL");
+      throw new Error("请填写有效的 HTTP 或 HTTPS 请求 URL");
     }
   }
   return {
     method: normalized.method,
-    url: normalized.method === "POST" ? normalized.url : "",
+    url: normalized.url,
     headers,
   };
 }
@@ -93,7 +95,6 @@ export function normalizeSub2ApiSettings(value) {
     codexFingerprintMode: ["off", "device", "session", "full"].includes(stored.codexFingerprintMode)
       ? stored.codexFingerprintMode
       : "session",
-    monitorEnabled: stored.monitorEnabled === true,
   };
 }
 
@@ -142,16 +143,12 @@ export function resolveSmsProvider(definitions, settings) {
   const normalized = withSmsProviderDefaults(definitions, settings || {});
   const definition = (definitions || []).find((provider) => provider.id === normalized.selectedProviderId);
   const config = definition ? normalized.configs[definition.id] || {} : {};
-  const configuredFields = settings?.configuredFields?.[definition?.id] || {};
   const requiredFieldsReady = Boolean(definition) && (definition.fields || []).every((field) => (
     field.required === false
       || String(config[field.key] || "").trim()
-      || configuredFields[field.key] === true
   ));
   const customEntries = definition?.id === "custom"
-    ? configuredFields.entries === true && !String(config.entries || "").trim()
-      ? { count: 0, error: "" }
-      : inspectCustomSmsEntries(config.entries)
+    ? inspectCustomSmsEntries(config.entries)
     : null;
   const ready = requiredFieldsReady && !customEntries?.error;
   const summary = definition?.id === "custom"
@@ -168,7 +165,6 @@ export function resolveSmsProvider(definitions, settings) {
     name: definition?.name || "",
     definition,
     config,
-    configuredFields,
     ready,
     summary,
     customEntries,

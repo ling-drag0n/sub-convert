@@ -3,6 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createSmsProvider } from "../../sms-providers.mjs";
 import { appendJobLog, httpError, requireStage } from "../domain/job-policy.mjs";
 import { touchJob } from "../domain/job-state.mjs";
+import { createIntegrationFetch } from "../infrastructure/integration-fetch.mjs";
+import { assertPrivateIntegrationSource } from "../domain/integration-policy.mjs";
 
 export function safeSmsProviderError(error, apiKey = "") {
   let message = String(error?.message || "接码平台请求失败");
@@ -14,6 +16,7 @@ export function safeSmsProviderError(error, apiKey = "") {
 // 持有号码订单和轮询资源；验证码始终回到任务服务的邮箱锁内提交。
 export function createSmsAutomation({
   persistence, submitInputLocked, withLock, providerOptions = {},
+  personalFetchImpl = createIntegrationFetch(),
   pollIntervalMs = 3_000, timeoutMs = 600_000,
 }) {
   const poolPositions = new Map();
@@ -31,11 +34,14 @@ export function createSmsAutomation({
     return promise;
   }
 
-  function clientFor(providerId, config) {
+  function clientFor(providerId, config, { source = "personal", scope = "" } = {}) {
+    assertPrivateIntegrationSource(source, scope);
     return createSmsProvider(providerId, config, {
       ...providerOptions,
+      ...(source === "personal" && providerId === "custom" ? { fetchImpl: personalFetchImpl } : {}),
       acquireCustomSmsEntry(entries) {
-        const key = crypto.createHash("sha256").update(JSON.stringify(entries)).digest("base64url");
+        const namespace = source === "personal" ? scope : "default";
+        const key = crypto.createHash("sha256").update(JSON.stringify([namespace, entries])).digest("base64url");
         const index = poolPositions.get(key) || 0;
         if (index >= entries.length) return null;
         poolPositions.set(key, index + 1);
@@ -44,12 +50,12 @@ export function createSmsAutomation({
     });
   }
 
-  async function options(providerId, config, signal) {
+  async function options(providerId, config, signal, context) {
     if (closed) throw httpError(503, "控制台正在关闭");
     const controller = new AbortController();
     priceRequests.add(controller);
     try {
-      const client = clientFor(providerId, config);
+      const client = clientFor(providerId, config, context);
       if (!client.listNumberOptions) throw httpError(400, "该接码平台不支持价格查询");
       return {
         providerId: client.id,
@@ -66,14 +72,15 @@ export function createSmsAutomation({
     }
   }
 
-  async function acquire(job, providerId, config) {
+  async function acquire(job, providerId, config, { source = "personal" } = {}) {
     requireStage(job, "phone");
     if (closed) throw httpError(503, "控制台正在关闭");
     if (job.smsStatus === "requesting") throw httpError(409, "正在获取手机号，请不要重复提交");
     let client;
     try {
-      client = clientFor(providerId, config);
+      client = clientFor(providerId, config, { source, scope: job.scope });
     } catch (error) {
+      if (error.status) throw error;
       throw httpError(400, safeSmsProviderError(error, config?.apiKey));
     }
     release(job);

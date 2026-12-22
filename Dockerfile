@@ -27,6 +27,7 @@ ENV NODE_ENV=production \
     ONBOARDING_HOST=0.0.0.0 \
     ONBOARDING_PORT=4400 \
     ONBOARDING_OUTPUT_ROOT=/var/lib/sub-convert \
+    SUB_CONVERT_OAUTH_LOCK_ROOT=/var/lib/sub-convert/oauth-refresh-locks \
     TOSUB2_PYTHON=python3
 
 EXPOSE 4400

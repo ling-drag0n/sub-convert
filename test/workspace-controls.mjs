@@ -179,6 +179,22 @@ test("拆分模式切换同步更新数量标签及输入语义", () => {
   fixture.dispose();
 });
 
+test("重登与测活并发使用可输入的正整数控件", () => {
+  const fixture = createFixture();
+  for (const [element, label] of [
+    [fixture.elements.reloginConcurrency, "重登并发数"],
+    [fixture.elements.reloginProbeConcurrency, "测活并发数"]
+  ]) {
+    assert.equal(element.type, "number");
+    assert.equal(element.min, "1");
+    assert.equal(element.step, "1");
+    assert.equal(element.getAttribute("aria-label"), label);
+    element.value = "8";
+    assert.equal(element.value, "8");
+  }
+  fixture.dispose();
+});
+
 test("拆分导出遇到不兼容账号时只通知明确错误，不抛异常或静默丢账号", () => {
   const fixture = createFixture();
   fixture.accounts.replace([{

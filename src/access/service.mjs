@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { promisify } from "node:util";
-import { normalizeMailRequestConfig, validMailUrl } from "../console/domain/mail-config.mjs";
-import { normalizeProxyUrl } from "../console/domain/job-policy.mjs";
+import { normalizeMailRequestConfig } from "../console/domain/mail-config.mjs";
+import { normalizeProxyPoolText } from "../../shared/proxy-pool.mjs";
+import { normalizeSub2ApiTarget, sameSub2ApiTarget } from "../../shared/sub2api-target.mjs";
 import { normalizeSub2ApiConfig } from "../console/domain/sub2api-config.mjs";
 import { createSmsProvider } from "../sms-providers.mjs";
 import {
@@ -10,21 +11,20 @@ import {
   validateFingerprintSettings,
   selectFingerprintProfile as chooseFingerprintProfile,
 } from "../fingerprint-profiles.mjs";
+import { isConcreteBrowserProfile } from "../browser-profile.mjs";
 
 import {
   MODULE_IDS,
   MODULES,
   POLICY_VALUES,
+  SESSION_TTL_HOURS,
   defaultSettings,
 } from "../../shared/access-contract.mjs";
+import { normalizeAdminAuditQuery } from "../../shared/admin-query.mjs";
 
 const scryptAsync = promisify(crypto.scrypt);
 const SESSION_COOKIE = "sub_convert_session";
-const SESSION_TTL = {
-  guest: 24 * 60 * 60 * 1000,
-  key: 24 * 60 * 60 * 1000,
-  admin: 8 * 60 * 60 * 1000,
-};
+const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_KEY_DAYS = 30;
 
@@ -90,7 +90,7 @@ export function createAccessService({
     return Array.isArray(profiles) ? profiles : [];
   }
 
-  async function selectFingerprintProfile({ random = Math.random } = {}) {
+  async function selectFingerprintProfile({ random = Math.random, excludeProfile = null } = {}) {
     requireOpen();
     if (!initialized) await initialize();
     const supportedProfiles = await listFingerprintProfiles();
@@ -98,6 +98,7 @@ export function createAccessService({
       settings: settings.fingerprint,
       supportedProfiles,
       random,
+      excludeProfile,
     });
   }
 
@@ -140,18 +141,26 @@ export function createAccessService({
     return () => listeners.delete(listener);
   }
 
-  async function notifyChange(reason = "access_changed", { bumpVersion = true } = {}) {
+  async function notifyChange(reason = "access_changed", { bumpVersion = true, requireSuccess = false } = {}) {
     if (bumpVersion) settingsVersion += 1;
     const work = [...listeners].map((listener) => Promise.resolve().then(() => listener(reason)));
-    await Promise.allSettled(work);
+    const results = await Promise.allSettled(work);
+    if (requireSuccess && results.some((result) => result.status === "rejected")) {
+      // 配置已提交，运行侧应用失败必须如实反馈；已生效的权限策略仍保持为权威。
+      throw new AccessError(503, "设置已保存，但后台运行配置应用失败，请重试保存", "settings_apply_failed");
+    }
+  }
+
+  function sessionToken(req) {
+    return parseCookies(req?.headers?.cookie)[sessionCookie];
   }
 
   async function authenticate(req) {
     requireOpen();
-    const cookies = parseCookies(req?.headers?.cookie);
-    const token = cookies[sessionCookie];
+    const token = sessionToken(req);
     if (!token) return null;
     const tokenHash = hashToken(token);
+    const currentTime = now();
     let row;
     try {
       row = await store.sessionByTokenHash(tokenHash);
@@ -159,13 +168,13 @@ export function createAccessService({
       throw new AccessError(503, "访问权限存储暂不可用", "access_store_unavailable", { cause: error });
     }
     if (!row) throw new AccessError(401, "登录会话已失效，请重新登录", "session_invalid");
-    if (new Date(row.expires_at).getTime() <= now()) {
-      await store.deleteSession(tokenHash);
+    if (new Date(row.expires_at).getTime() <= currentTime) {
+      await store.deleteExpiredSession(tokenHash, currentTime);
       throw new AccessError(401, "登录会话已过期，请重新登录", "session_expired");
     }
     if (row.kind === "key") {
       const keyExpiry = row.key_expires_at ? new Date(row.key_expires_at).getTime() : Infinity;
-      if (!row.key_enabled || row.key_revoked || keyExpiry <= now()
+      if (!row.key_enabled || row.key_revoked || keyExpiry <= currentTime
         || Number(row.key_revision) !== Number(row.current_revision)) {
         await store.deleteSession(tokenHash);
         throw new AccessError(401, "Key 已失效，请重新输入 Key", "key_session_invalid");
@@ -173,6 +182,32 @@ export function createAccessService({
     }
     const csrf = String(row.csrf || "");
     return principalFromRow(row, csrf, settings.limits);
+  }
+
+  async function authenticateMachine(req) {
+    requireOpen();
+    const raw = String(req?.headers?.["x-authorization-service-key"] || "").trim();
+    if (!raw || raw.length > 512) return null;
+    let row;
+    try {
+      row = await store.keyByTokenHash(hashToken(raw));
+    } catch (error) {
+      throw new AccessError(503, "访问权限存储暂不可用", "access_store_unavailable", { cause: error });
+    }
+    if (!row || !row.enabled || row.revoked || (row.expires_at && new Date(row.expires_at).getTime() <= now())) {
+      return null;
+    }
+    return {
+      kind: "key",
+      id: String(row.id),
+      scope: `key:${row.id}`,
+      csrf: null,
+      expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+      keyExpiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+      maxConcurrency: Number(row.max_concurrency || DEFAULT_MAX_CONCURRENCY),
+      modules: normalizeModules(row.modules),
+      name: row.name || null,
+    };
   }
 
   function require(principal, moduleId) {
@@ -276,18 +311,24 @@ export function createAccessService({
       policyVersion: settingsVersion,
       features: {
         ...featureView(principal, features, settings.policies),
-        sub2apiConfigured: Boolean(secretSettings.integrations.sub2api?.baseUrl
+        mailConfigured: principal?.kind === "admin" && Boolean(secretSettings.integrations.mail?.url),
+        mailMethod: principal?.kind === "admin" ? secretSettings.integrations.mail?.method || "GET" : "GET",
+        sub2apiConfigured: principal?.kind === "admin" && Boolean(secretSettings.integrations.sub2api?.baseUrl
           && secretSettings.integrations.sub2api?.adminApiKey),
-        smsConfigured: Boolean(secretSettings.integrations.sms?.providerId
+        smsConfigured: principal?.kind === "admin" && Boolean(secretSettings.integrations.sms?.providerId
           && (secretSettings.integrations.sms?.config?.apiKey || secretSettings.integrations.sms?.config?.entries)),
-        smsProviderId: secretSettings.integrations.sms?.providerId || null,
+        smsProviderId: principal?.kind === "admin" ? secretSettings.integrations.sms?.providerId || null : null,
         proxyConfigured: Boolean(secretSettings.integrations.proxyUrl),
+        proxyEnabled: secretSettings.integrations.proxyEnabled === true,
+        proxyAvailable: secretSettings.integrations.proxyEnabled === true
+          && Boolean(secretSettings.integrations.proxyUrl),
+        proxyRequired: true,
       },
     };
   }
 
   async function createGuestSession() {
-    return createSession("guest", makeId(), null, SESSION_TTL.guest);
+    return createSession("guest", makeId(), null);
   }
 
   async function createKeySession(keyValue) {
@@ -297,7 +338,7 @@ export function createAccessService({
     if (!row || !row.enabled || row.revoked || (row.expires_at && new Date(row.expires_at).getTime() <= now())) {
       throw new AccessError(401, "Key 无效或已过期", "invalid_key");
     }
-    return createSession("key", row.id, row, sessionTtl("key", row.expires_at, now));
+    return createSession("key", row.id, row);
   }
 
   async function createAdminSession(username, password, req = null) {
@@ -313,16 +354,16 @@ export function createAccessService({
       const row = await store.adminByUsername(name);
       const valid = Boolean(row && await verifyPassword(value, row.password_hash));
       if (!valid) throw new AccessError(401, "管理员账号或密码错误", "invalid_admin_credentials");
-      return createSession("admin", row.id, row, SESSION_TTL.admin);
+      return createSession("admin", row.id, row);
     } finally {
       activePasswordChecks -= 1;
     }
   }
 
-  async function createSession(kind, subjectId, subjectRow, ttl) {
+  async function createSession(kind, subjectId, subjectRow) {
     const raw = makeId(32);
     const csrf = makeId(24);
-    const expiresAt = new Date(Math.min(now() + ttl, subjectRow?.expires_at
+    const expiresAt = new Date(Math.min(now() + SESSION_TTL_HOURS[kind] * HOUR_MS, subjectRow?.expires_at
       ? new Date(subjectRow.expires_at).getTime() : Infinity));
     const scope = `${kind}:${subjectId}`;
     await store.insertSession({
@@ -336,6 +377,7 @@ export function createAccessService({
       scope,
       csrf,
       expiresAt: expiresAt.toISOString(),
+      keyExpiresAt: kind === "key" ? subjectRow.expires_at : null,
       maxConcurrency: kind === "key"
         ? Number(subjectRow?.max_concurrency || DEFAULT_MAX_CONCURRENCY)
         : kind === "guest" ? Number(settings.limits.guestConcurrency || 1)
@@ -346,9 +388,28 @@ export function createAccessService({
     return { principal, raw };
   }
 
+  async function renewSession(req, res, principal) {
+    assertWrite(req, principal);
+    if (principal.kind !== "admin" && principal.kind !== "key") {
+      throw new AccessError(403, "仅管理员和 Key 工作区可续期", "session_not_renewable");
+    }
+    const token = sessionToken(req);
+    const currentTime = now();
+    let expiresAt;
+    try {
+      expiresAt = await store.renewSession(
+        hashToken(token), principal.kind, currentTime, currentTime + SESSION_TTL_HOURS[principal.kind] * HOUR_MS,
+      );
+    } catch (error) {
+      throw new AccessError(503, "访问权限存储暂不可用", "access_store_unavailable", { cause: error });
+    }
+    if (!expiresAt) throw new AccessError(401, "登录会话已失效，请重新登录", "session_invalid");
+    setSessionCookie(res, token, expiresAt);
+    sendJson(res, 200, { expiresAt });
+  }
+
   async function logout(req) {
-    const cookies = parseCookies(req?.headers?.cookie);
-    const token = cookies[sessionCookie];
+    const token = sessionToken(req);
     if (token) await store.deleteSession(hashToken(token));
   }
 
@@ -425,6 +486,19 @@ export function createAccessService({
     return publicKey(row);
   }
 
+  async function deleteKey(id) {
+    const keyId = String(id || "");
+    if (!keyId) throw new AccessError(400, "Key ID 无效", "invalid_key_id");
+    const row = await store.deleteKey(keyId);
+    if (!row) throw new AccessError(404, "Key 不存在", "key_not_found");
+    await notifyChange({
+      type: "key_deleted",
+      scope: `key:${keyId}`,
+      revoked: true,
+    });
+    return publicKey(row);
+  }
+
   async function rotateKey(id) {
     const keyId = String(id || "");
     const raw = makeId(32);
@@ -468,13 +542,38 @@ export function createAccessService({
       );
     }
     if (input.integrations !== undefined) {
+      if (!input.integrations || typeof input.integrations !== "object" || Array.isArray(input.integrations)) {
+        throw new AccessError(400, "集成配置必须是对象", "INVALID_INTEGRATIONS");
+      }
+      if (Object.hasOwn(input.integrations, "proxyEnabled")
+        && typeof input.integrations.proxyEnabled !== "boolean") {
+        throw new AccessError(400, "默认代理池启用状态必须是布尔值", "INVALID_PROXY_SETTINGS");
+      }
+      const patch = input.integrations.sub2api;
+      if (patch != null) {
+        if (typeof patch !== "object" || Array.isArray(patch)
+          || (patch.adminApiKey != null && typeof patch.adminApiKey !== "string")
+          || (patch.baseUrl != null && typeof patch.baseUrl !== "string")) {
+          throw new AccessError(400, "Sub2API 配置格式错误", "invalid_sub2api_config");
+        }
+        const previous = nextSecrets.integrations?.sub2api;
+        if (previous && Object.hasOwn(patch, "baseUrl") && !sameSub2ApiTarget(previous.baseUrl, patch.baseUrl)) {
+          if (previous.adminApiKey && !Object.hasOwn(patch, "adminApiKey")) {
+            throw new AccessError(400, "Sub2API 地址已更改，请重新填写管理密钥或明确清除原密钥", "invalid_sub2api_config");
+          }
+          // 切换部署后，密钥、资源 ID 和巡检状态都从新配置开始。
+          delete nextSecrets.integrations.sub2api;
+        }
+      }
       nextSecrets.integrations = mergeIntegrations(nextSecrets.integrations, input.integrations);
     }
     const integrations = nextSecrets.integrations || {};
     if (integrations.mail) integrations.mail = normalizeMailRequestConfig(integrations.mail);
-    if (integrations.proxyUrl) integrations.proxyUrl = normalizeProxyUrl(integrations.proxyUrl);
-    if (integrations.sub2api?.baseUrl && !validMailUrl(integrations.sub2api.baseUrl)) {
-      throw new AccessError(400, "Sub2API 地址必须使用 HTTP 或 HTTPS", "invalid_sub2api_config");
+    if (Object.hasOwn(integrations, "proxyUrl")) {
+      integrations.proxyUrl = normalizeProxyPoolText(integrations.proxyUrl);
+    }
+    if (integrations.sub2api?.adminApiKey && !integrations.sub2api.baseUrl) {
+      throw new AccessError(400, "保存 Sub2API 管理密钥前请填写目标地址", "invalid_sub2api_config");
     }
     if (integrations.sub2api?.baseUrl && integrations.sub2api?.adminApiKey) {
       integrations.sub2api = {
@@ -483,6 +582,8 @@ export function createAccessService({
       };
     } else if (integrations.sub2api?.monitorEnabled) {
       throw new AccessError(400, "启用巡检前请完整配置 Sub2API 地址和管理密钥", "invalid_sub2api_config");
+    } else if (integrations.sub2api?.baseUrl) {
+      integrations.sub2api.baseUrl = normalizeSub2ApiTarget(integrations.sub2api.baseUrl);
     }
     if (integrations.sms?.providerId) {
       if (!["luban", "smsbower", "custom"].includes(integrations.sms.providerId)) {
@@ -518,7 +619,7 @@ export function createAccessService({
     settings.integrations = clone(nextSecrets.integrations || {});
     secretSettings = nextSecrets;
     settingsVersion = nextVersion;
-    await notifyChange("settings_updated", { bumpVersion: false });
+    await notifyChange("settings_updated", { bumpVersion: false, requireSuccess: true });
     return adminSettings();
   }
 
@@ -550,6 +651,7 @@ export function createAccessService({
     if (!pathname.startsWith("/api/")) return false;
     if (!["GET", "POST", "PATCH", "DELETE"].includes(req.method)) return false;
     const knownRoute = pathname === "/api/bootstrap"
+      || pathname === "/api/auth/session/renew"
       || pathname === "/api/auth/guest-session"
       || pathname === "/api/auth/key-session"
       || pathname === "/api/admin/session"
@@ -607,6 +709,10 @@ export function createAccessService({
         return true;
       }
       const principal = await authenticate(req);
+      if (req.method === "POST" && pathname === "/api/auth/session/renew") {
+        await renewSession(req, res, principal);
+        return true;
+      }
       if (req.method === "GET" && pathname === "/api/bootstrap") {
         sendJson(res, 200, bootstrap(principal));
         return true;
@@ -632,6 +738,10 @@ export function createAccessService({
             sendJson(res, 200, await revokeKey(keyMatch[1]));
             return true;
           }
+          if (!keyMatch[2] && req.method === "DELETE") {
+            sendJson(res, 200, await deleteKey(keyMatch[1]));
+            return true;
+          }
           if (!keyMatch[2] && req.method === "PATCH") {
             sendJson(res, 200, await updateKey(keyMatch[1], await readBody(req)));
             return true;
@@ -650,7 +760,8 @@ export function createAccessService({
           return true;
         }
         if (pathname === "/api/admin/audit" && req.method === "GET") {
-          sendJson(res, 200, { entries: await store.listAudit() });
+          const query = Object.fromEntries(url.searchParams.entries());
+          sendJson(res, 200, await store.listAudit(normalizeAdminAuditQuery(query)));
           return true;
         }
       }
@@ -666,6 +777,7 @@ export function createAccessService({
     initialize,
     handle,
     authenticate,
+    authenticateMachine,
     assertWrite,
     require,
     requireAdmin,
@@ -681,6 +793,7 @@ export function createAccessService({
     createKey,
     updateKey,
     revokeKey,
+    deleteKey,
     rotateKey,
     saveSettings,
     getFingerprintProfiles,
@@ -773,6 +886,7 @@ function principalFromRow(row, csrf, limits = defaultSettings().limits) {
     scope: String(row.scope),
     csrf,
     expiresAt: new Date(row.expires_at).toISOString(),
+    keyExpiresAt: row.key_expires_at || null,
     maxConcurrency: kind === "key"
       ? Number(row.max_concurrency || DEFAULT_MAX_CONCURRENCY)
       : kind === "guest" ? Number(limits.guestConcurrency || 1) : Number(limits.protocol || 20),
@@ -788,6 +902,7 @@ function publicPrincipal(principal) {
     scope: principal.scope,
     name: principal.name || null,
     expiresAt: principal.expiresAt,
+    ...(principal.kind === "key" ? { keyExpiresAt: principal.keyExpiresAt } : {}),
     maxConcurrency: principal.maxConcurrency,
     modules: [...(principal.modules || [])],
   };
@@ -856,10 +971,10 @@ function fingerprintSettingsPatch(value) {
   if (Object.hasOwn(value, "disabledProfiles")) {
     if (!Array.isArray(value.disabledProfiles)
       || value.disabledProfiles.some((profile) => typeof profile !== "string"
-        || !/^chrome\d+[a-z]?$/i.test(profile.trim()))) {
+        || !isConcreteBrowserProfile(profile.trim()))) {
       throw new AccessError(
         400,
-        "停用指纹必须是桌面 Chrome Profile 数组",
+        "停用指纹必须是 curl_cffi 具体 Profile 数组",
         "FINGERPRINT_CONFIG_INVALID",
       );
     }
@@ -974,11 +1089,6 @@ function expiry(value, clock = () => Date.now()) {
     throw new AccessError(400, "Key 有效期无效", "invalid_expiry");
   }
   return date.toISOString();
-}
-
-function sessionTtl(kind, expiresAt, clock = () => Date.now()) {
-  const ttl = SESSION_TTL[kind];
-  return expiresAt ? Math.max(1, Math.min(ttl, new Date(expiresAt).getTime() - clock())) : ttl;
 }
 
 function parseCookies(value) {

@@ -1,0 +1,123 @@
+:root {
+  color-scheme: light;
+  --app-canvas: #faf9f5;
+  --app-surface: #ffffff;
+  --app-surface-soft: #f5f4ed;
+  --app-surface-strong: #f0eee6;
+  --app-surface-hover: #ece9df;
+  --app-border: #d1cfc5;
+  --app-border-strong: #8d8a80;
+  --app-text: #141413;
+  --app-text-soft: #4f4e48;
+  --app-text-muted: #65645d;
+  --app-text-faint: #6d6b63;
+  --app-accent: #d97757;
+  --app-accent-hover: #bd684d;
+  --app-accent-text: #9a432b;
+  --app-accent-soft: #f2ded5;
+  --app-primary: #242421;
+  --app-primary-hover: #3a3935;
+  --app-on-primary: #faf9f5;
+  --app-on-accent: #241b16;
+  --app-positive: #346547;
+  --app-positive-soft: #e8f1ea;
+  --app-warning: #865324;
+  --app-warning-soft: #f7ecdf;
+  --app-danger: #a13d37;
+  --app-danger-soft: #f8e7e5;
+  --app-info: #61584d;
+  --app-info-soft: #f0ece4;
+  --app-header: #242321;
+  --app-header-text: #faf9f5;
+  --app-header-text-muted: #ccc5b8;
+  --app-header-positive: #a9d2b6;
+  --app-header-border: #79756d;
+  --app-code-bg: #292925;
+  --app-code-text: #eeece3;
+  --app-focus: rgba(154, 67, 43, 0.22);
+  --app-backdrop: rgba(20, 20, 19, 0.56);
+  --app-shadow: 0 8px 24px rgba(48, 45, 38, 0.10);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  color: var(--app-text);
+  background: var(--app-canvas);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --app-canvas: #141413;
+  --app-surface: #262624;
+  --app-surface-soft: #1f1f1d;
+  --app-surface-strong: #30302e;
+  --app-surface-hover: #373734;
+  --app-border: #4c4b45;
+  --app-border-strong: #7d7a70;
+  --app-text: #faf9f5;
+  --app-text-soft: #dedbd1;
+  --app-text-muted: #b7b4aa;
+  --app-text-faint: #b0ada3;
+  --app-accent: #e08461;
+  --app-accent-hover: #ef9a78;
+  --app-accent-text: #edaa90;
+  --app-accent-soft: #4a2d25;
+  --app-primary: #f0eee6;
+  --app-primary-hover: #ffffff;
+  --app-on-primary: #1d1d1b;
+  --app-on-accent: #241b16;
+  --app-positive: #a0cfad;
+  --app-positive-soft: #21372a;
+  --app-warning: #e8b483;
+  --app-warning-soft: #422f20;
+  --app-danger: #f0a39b;
+  --app-danger-soft: #482826;
+  --app-info: #d0c1a9;
+  --app-info-soft: #383128;
+  --app-header: #171614;
+  --app-header-text: #faf9f5;
+  --app-header-text-muted: #c9c3b7;
+  --app-header-positive: #a9d2b6;
+  --app-header-border: #77736a;
+  --app-code-bg: #1b1b19;
+  --app-code-text: #eeece3;
+  --app-focus: rgba(237, 170, 144, 0.26);
+  --app-shadow: 0 18px 56px rgba(0, 0, 0, 0.26);
+}
+
+html,
+body,
+#app {
+  color: var(--app-text);
+  background: var(--app-canvas);
+}
+
+body {
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+::selection {
+  color: var(--app-on-accent);
+  background: var(--app-accent);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--app-accent-text);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

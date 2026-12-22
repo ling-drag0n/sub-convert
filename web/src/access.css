@@ -1,57 +1,532 @@
 .access-launcher,
 .access-admin-link {
-  min-height: 30px;
+  min-height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 9px;
-  border-radius: 6px;
+  padding: 0 10px;
+  border-radius: 7px;
   font-size: 10px;
-  font-weight: 750;
+  font-weight: 650;
+  line-height: 1;
   white-space: nowrap;
 }
+
 .access-launcher {
-  color: #176246;
-  background: #e5f4ed;
-  border: 1px solid #c5e6d8;
+  color: var(--app-accent-text);
+  background: var(--app-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--app-accent) 36%, var(--app-border));
   cursor: pointer;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    transform 130ms ease-out;
 }
+
 .access-launcher:hover,
 .access-launcher.is-connected {
-  color: #fff;
-  background: #167457;
-  border-color: #167457;
+  color: var(--app-on-primary);
+  background: var(--app-primary);
+  border-color: var(--app-primary);
 }
+
+.access-launcher:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.access-launcher:focus-visible,
+.access-admin-link:focus-visible,
+.access-dialog button:focus-visible,
+.access-dialog input:focus-visible {
+  outline: 2px solid var(--app-accent-text);
+  outline-offset: 2px;
+}
+
+.access-launcher:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+
 .access-admin-link {
-  color: #667069;
+  color: var(--app-header-text-muted);
+  text-decoration: none;
+  transition: color 130ms ease-out;
+}
+
+.access-admin-link:hover {
+  color: var(--app-header-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.access-dialog {
+  width: min(520px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(720px, calc(100vh - 28px));
+  padding: 0;
+  color: var(--app-text);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 12px;
+  box-shadow: var(--app-shadow);
+  overflow: hidden;
+}
+
+.access-dialog::backdrop {
+  background: color-mix(in srgb, var(--app-canvas) 58%, transparent);
+}
+
+.access-dialog-card {
+  max-height: inherit;
+  overflow-y: auto;
+  padding: 20px;
+  overscroll-behavior: contain;
+}
+
+.access-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.access-dialog-heading p {
+  margin: 0 0 5px;
+  color: var(--app-accent-text);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: .14em;
+}
+
+.access-dialog-heading h2 {
+  margin: 0;
+  color: var(--app-text);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.access-dialog-close {
+  width: 30px;
+  height: 30px;
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  padding: 0;
+  color: var(--app-text-muted);
+  background: var(--app-surface-strong);
+  border: 1px solid var(--app-border);
+  border-radius: 7px;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    color 130ms ease-out;
+}
+
+.access-dialog-close:hover {
+  color: var(--app-text);
+  background: var(--app-surface-hover);
+  border-color: var(--app-border-strong);
+}
+
+.access-dialog-copy {
+  margin: 15px 0 18px;
+  color: var(--app-text-muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.access-dialog-login,
+.access-dialog-workspace {
+  display: grid;
+  gap: 16px;
+}
+
+.access-dialog-workspace[hidden],
+.access-dialog-login[hidden] {
+  display: none;
+}
+
+.access-identity-card {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 11px;
+  padding: 12px;
+  background: var(--app-surface-soft);
+  border: 1px solid var(--app-border);
+  border-radius: 9px;
+}
+
+.access-identity-mark {
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  color: var(--app-on-primary);
+  background: var(--app-primary);
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+
+.access-identity-label,
+.access-section-heading {
+  color: var(--app-text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.access-identity-name {
+  min-width: 0;
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--app-text);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-identity-meta {
+  display: block;
+  min-width: 0;
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--app-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-permission-count {
+  min-width: 74px;
+  padding: 7px 8px;
+  color: var(--app-accent-text);
+  background: var(--app-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--app-accent) 30%, var(--app-border));
+  border-radius: 7px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.3;
+  text-align: center;
+}
+
+.access-module-summary {
+  display: grid;
+  gap: 9px;
+}
+
+.access-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+}
+
+.access-module-list {
+  display: grid;
+  gap: 6px;
+  max-height: clamp(160px, calc(100vh - 400px), 420px);
+  margin: 0;
+  padding: 0 2px 0 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.access-module-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 9px 11px;
+  background: var(--app-surface-strong);
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+}
+
+.access-module-item.is-enabled {
+  background: var(--app-positive-soft);
+  border-color: color-mix(in srgb, var(--app-positive) 30%, var(--app-border));
+}
+
+.access-module-item.is-disabled {
+  color: var(--app-text-muted);
+}
+
+.access-module-item strong,
+.access-module-item span {
+  display: block;
+}
+
+.access-module-item strong {
+  color: var(--app-text);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.access-module-item.is-disabled strong {
+  color: var(--app-text-soft);
+}
+
+.access-module-item small {
+  display: block;
+  margin-top: 3px;
+  color: var(--app-text-muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.access-module-state {
+  min-width: 54px;
+  padding: 5px 7px;
+  border: 1px solid var(--app-border-strong);
+  border-radius: 6px;
+  color: var(--app-text-muted);
+  background: var(--app-surface);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.access-module-item.is-enabled .access-module-state {
+  color: var(--app-positive);
+  border-color: color-mix(in srgb, var(--app-positive) 45%, var(--app-border));
+  background: var(--app-surface);
+}
+
+.access-dialog-workspace .access-dialog-actions {
+  justify-content: flex-end;
+  margin-top: 0;
+}
+
+.access-dialog-logout,
+.access-dialog-admin-open {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    transform 130ms ease-out;
+}
+
+.access-dialog-logout {
+  color: var(--app-danger);
+  background: var(--app-danger-soft);
+  border: 1px solid color-mix(in srgb, var(--app-danger) 35%, var(--app-border));
+}
+
+.access-dialog-logout:hover:not(:disabled) {
+  color: var(--app-danger);
+  border-color: var(--app-danger);
+  background: var(--app-surface);
+}
+
+.access-dialog-admin-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--app-text-soft);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border-strong);
   text-decoration: none;
 }
-.access-admin-link:hover { color: #167457; text-decoration: underline; }
-.access-dialog {
-  width: min(390px, calc(100vw - 28px));
-  padding: 0;
-  color: #20352c;
-  background: #f7faf8;
-  border: 1px solid #c8d8cd;
-  border-radius: 12px;
-  box-shadow: 0 18px 50px rgba(17,25,20,.26);
+
+.access-dialog-admin-open[hidden] {
+  display: none;
 }
-.access-dialog::backdrop { background: rgba(18,24,20,.48); }
-.access-dialog-card { padding: 18px; }
-.access-dialog-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
-.access-dialog-heading p { margin:0 0 4px; color:#628173; font-size:9px; font-weight:800; letter-spacing:.16em; }
-.access-dialog-heading h2 { margin:0; font-size:18px; letter-spacing:-.03em; }
-.access-dialog-close { width:27px; height:27px; color:#667069; background:#fff; border:1px solid #cad7cf; border-radius:6px; font-size:18px; line-height:1; cursor:pointer; }
-.access-dialog-copy { margin:14px 0; color:#718078; font-size:11px; line-height:1.6; }
-.access-dialog-field { display:grid; gap:5px; color:#53635b; font-size:11px; font-weight:700; }
-.access-dialog-field input { height:37px; padding:0 10px; color:#20352c; background:#fff; border:1px solid #cbd8cf; border-radius:7px; outline:0; font-size:12px; }
-.access-dialog-field input:focus { border-color:#237652; box-shadow:0 0 0 3px rgba(35,118,82,.11); }
-.access-dialog-error { min-height:17px; margin:7px 0 0; color:#ad4747; font-size:11px; }
-.access-dialog-actions { display:flex; justify-content:flex-end; gap:7px; margin-top:5px; }
-.access-dialog-actions button { min-height:32px; padding:0 11px; border-radius:6px; font-size:11px; font-weight:750; cursor:pointer; }
-.access-dialog-cancel { color:#53635b; background:#fff; border:1px solid #cbd8cf; }
-.access-dialog-submit { color:#fff; background:#237652; border:1px solid #237652; }
-.access-dialog-submit:disabled { opacity:.55; cursor:not-allowed; }
+
+.access-dialog-admin-open:hover {
+  color: var(--app-text);
+  background: var(--app-surface-soft);
+  border-color: var(--app-accent);
+}
+
+.access-dialog-logout:active:not(:disabled),
+.access-dialog-admin-open:active {
+  transform: translateY(1px);
+}
+
+.access-dialog-field {
+  display: grid;
+  gap: 6px;
+  color: var(--app-text-soft);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.access-dialog-field input {
+  width: 100%;
+  height: 40px;
+  padding: 0 11px;
+  color: var(--app-text);
+  background: var(--app-surface-strong);
+  border: 1px solid var(--app-border-strong);
+  border-radius: 7px;
+  outline: 0;
+  font-size: 12px;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    box-shadow 130ms ease-out;
+}
+
+.access-dialog-field input::placeholder {
+  color: var(--app-text-faint);
+}
+
+.access-dialog-field input:focus {
+  background: var(--app-surface);
+  border-color: var(--app-accent);
+  box-shadow: 0 0 0 3px var(--app-focus);
+}
+
+.access-dialog-error:empty {
+  display: none;
+}
+
+.access-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.access-dialog-actions button {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease-out,
+    border-color 130ms ease-out,
+    color 130ms ease-out,
+    transform 130ms ease-out;
+}
+
+.access-dialog-actions button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.access-dialog-cancel {
+  color: var(--app-text-soft);
+  background: var(--app-surface);
+  border: 1px solid var(--app-border-strong);
+}
+
+.access-dialog-cancel:hover {
+  color: var(--app-text);
+  background: var(--app-surface-soft);
+  border-color: var(--app-accent);
+}
+
+.access-dialog-submit {
+  color: var(--app-on-primary);
+  background: var(--app-primary);
+  border: 1px solid var(--app-primary);
+}
+
+.access-dialog-submit:hover:not(:disabled) {
+  background: var(--app-primary-hover);
+  border-color: var(--app-primary-hover);
+}
+
+.access-dialog-submit:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
 @media (max-width: 520px) {
-  .access-admin-link { display:none; }
+  .access-admin-link {
+    display: none;
+  }
+
+  .access-dialog-card {
+    padding: 17px;
+  }
+
+  .access-identity-card {
+    grid-template-columns: 36px minmax(0, 1fr);
+  }
+
+  .access-identity-mark {
+    width: 36px;
+    height: 36px;
+  }
+
+  .access-permission-count {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+
+  .access-identity-meta {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .access-module-list {
+    max-height: clamp(160px, calc(100vh - 420px), 420px);
+  }
+
+  .access-dialog-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .access-dialog-actions button {
+    width: 100%;
+  }
+
+  .access-dialog-workspace .access-dialog-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .access-dialog-workspace .access-dialog-admin-open {
+    width: 100%;
+    text-align: center;
+  }
+
+  .access-module-item {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+@media (max-width: 360px) {
+  .access-dialog-workspace .access-dialog-actions {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .access-launcher,
+  .access-admin-link,
+  .access-dialog button,
+  .access-dialog input {
+    transition: none;
+  }
 }

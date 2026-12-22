@@ -1,5 +1,40 @@
 # Sub Convert 前后端集成
 
+## Web 与 OAuth 授权目标
+
+授权目标独立于密码、邮箱和 MFA 登录方式：
+
+- 控制台 `/api/jobs`、`/api/jobs/batch` 使用 `authorizationMode`。
+- Studio `/api/v1/relogin` 使用 `authorization_mode`。
+- 取值 `oauth | web`，新任务缺省 `oauth`；已有任务不声明时沿用原模式。
+- OAuth 继续输出完整三项凭据。Web 在同一登录会话完成 ChatGPT callback 后
+  请求 `/api/auth/session`，保存完整响应后结束，不请求 Codex OAuth。
+
+Web 原始结果包：
+
+```json
+{
+  "type": "chatgpt-web-session",
+  "version": 1,
+  "authorization_mode": "web",
+  "generated_at": "ISO_TIMESTAMP",
+  "session": { "accessToken": "WEB_AT", "user": {}, "account": {} },
+  "cookies": [],
+  "credentials": { "type": "web_session", "platform": "openai", "access_token": "WEB_AT" },
+  "web": {},
+  "workspaces": []
+}
+```
+
+`session` 保留上游原始 JSON 的全部字段，不按示例裁剪；`cookies` 保留完整
+CookieJar（含作用域与分片）。凭据校验使用真实响应身份，不以请求中的邮箱或
+空间 ID 冒充远端证据。下载/发布采用原子版本路径，失败不覆盖原有效结果。
+Web 结果不走 RT 刷新、Sub2API OAuth 上传和号池自动 OAuth 修复。
+
+验证中止时，日志使用 `[verification-stopped:错误码]`，有响应状态时附上 HTTP 状态码。
+认证入口即使先返回 `/email-verification`，也会在同一 Auth Session 中先执行
+`authorize/continue → password → MFA`；只有明确的边缘挑战响应才会停止本轮。
+
 ## 页面与业务边界
 
 ```text
@@ -61,7 +96,7 @@ HttpOnly Cookie 由服务端设置；写请求携带 `x-csrf-token`。本地转�
   [部署指南](ADMIN_DEPLOYMENT.md)。页面始终公开，后台按模块策略授权；
   `ONBOARDING_ACCESS_TOKEN`、Basic/Bearer 与 `x-console-token` 不再授权。
 - HTTPS 部署设置 `SUB_CONVERT_ORIGIN`；服务端不信任任意转发头推断可信来源。
-- 生产静态服务支持 GET/HEAD、SPA 回退、版本资源缓存、路径和真实文件位置检查。React、高级控制台 JS/CSS 在用户打开面板后才加载。
+- 生产静态服务支持 GET/HEAD、SPA 回退、版本资源缓存、路径和真实文件位置检查。用户页的代理输入复用 React 组件；高级控制台 JS/CSS 在打开面板后按需加载。
 
 ### 后端实例生命周期
 
@@ -97,22 +132,263 @@ ready 为 503，静态页面与纯本地工具保持可用。恢复需要重新�
 | --- | --- | --- |
 | GET | `/api/bootstrap` | 当前身份、能力、CSRF，不含平台秘密 |
 | POST / DELETE | `/api/auth/key-session` | Key 登录 / 显式退出 |
+| POST | `/api/auth/session/renew` | 按真实操作续期管理员或 Key 会话，返回 `{expiresAt}` 并刷新原 HttpOnly Cookie |
 | POST | `/api/auth/guest-session` | 公开后端功能的隔离访客会话 |
 | POST / DELETE | `/api/admin/session` | 管理员登录 / 退出 |
 | GET / POST | `/api/admin/keys` | Key 列表 / 创建 |
 | PATCH | `/api/admin/keys/:id` | 名称、模块、有效期、启停与并发 |
+| DELETE | `/api/admin/keys/:id` | 删除 Key 及对应工作区 |
 | POST | `/api/admin/keys/:id/rotate`、`/revoke` | 轮换 / 撤销 |
 | GET / PATCH | `/api/admin/settings` | 脱敏配置 / 更新 |
-| GET | `/api/admin/jobs`、`/api/admin/audit` | 全局任务分页 / 最近 100 条记录 |
+| GET | `/api/admin/jobs` | 全局任务多条件筛选与分页 |
+| POST | `/api/admin/jobs/bulk` | 对显式选中的任务逐项执行管理操作 |
+| GET | `/api/admin/audit` | 管理记录按操作类型、时间范围筛选与分页 |
 
-设置唯一提交格式为 `{policies?, limits?, integrations?}`。秘密整块加密保存；
+管理端和工作台共用续期逻辑。管理员会话的闲置期限为 3 天，访问 Key 会话为 7 天。
+在可见页面点击、输入或滚动时，浏览器携带同源 Cookie 和 CSRF 发起续期，每个页面每分钟最多成功续期一次。
+后台轮询、页面加载和空挂不续期。访客会话固定为 24 小时，不参与续期。
+`identity.expiresAt` 表示会话到期时间，`identity.keyExpiresAt` 表示管理员给 Key 设置的截止时间，空值表示未限制。
+Key 会话不超过该截止时间。更新后，现有有效会话在下次操作成功触发续期时采用新时长。
+已过期的会话需重新登录；已退出、禁用、撤销或轮换的会话不会恢复。
+
+管理员设置提交格式为 `{policies?, limits?, integrations?, fingerprint?}`。秘密整块加密保存；
 GET 只返回已配置状态。PATCH 缺省保留，显式 `null` 或空字符串清除；
-浏览器不得保存集成密钥。普通 Key 仅使用管理员已配置集成，
-不提交任意短信平台配置、Sub2API 目标或服务器代理。
+此接口始终只允许管理员访问。Key 控制模块权限，不具有全局设置写权限。
+后台邮件、短信、Sub2API 配置是管理员私人配置，不因开放模块而共享给 Key 或访客；
+授权代理池仍按独立的共享规则使用。
+
+### 全局任务与审计查询
+
+`GET /api/admin/jobs` 支持以下查询参数，全部筛选在数据库执行：
+
+- `page`：正整数；超过末页时返回实际末页。
+- `pageSize`：`20 / 50 / 100`，默认 `20`。
+- `search`：邮箱字面子串，不将 `%`、`_` 解释为通配符。
+- `email`：完整邮箱精确匹配；可与其他条件同时使用。
+- `status`：`active / queued / completed / failed / canceled / reauth_required / resume_available`。
+  `active` 包括执行和等待验证阶段，不包含排队或终态任务。
+- `scopeType`：`admin / key / guest`；`scope` 可指定确切工作区。
+  这些是管理员查询条件，不是普通用户切换身份的入口。
+- `createdFrom / createdTo`：创建时间的 ISO 时间范围，左闭右开。
+  页面日期控件会将所选结束日期转成次日零点，包含结束当天。
+
+列表响应继续为 `{jobs, pagination, filter, stats}`，只返回当前页公共摘要；
+不会加载全部日志和凭据。页数据按 `updated_at DESC, id DESC` 稳定排序，
+统计查询与页投影分离，使用 `002_admin_queries.sql` 新增的全局排序、状态索引。
+这仍是实时列表；其他请求新增、更新或删除任务后，下次刷新会重新计算页码和数量。
+
+批量管理只接受显式 ID，不接受“所有筛选结果”这种动态删除范围：
+
+```json
+{
+  "action": "clear-logs",
+  "ids": ["TARGET"]
+}
+```
+
+`action` 为 `cancel / retry / relogin / clear-logs / delete`，一次最多 500 个 ID。
+沿用单任务的权限、邮箱锁和队列，最多并发处理 4 项；每项独立执行，不是整批事务。
+有效批量请求返回 HTTP 200，正文包含
+`{action, succeeded, failed, results: [{id, ok, status?, error?}]}`；
+前端仅移除已成功的选择，保留并列出失败项，避免将部分成功误报为全部成功。
+授权结果批量下载复用 `/api/jobs/download-batch`。
+
+管理记录接口支持 `page / pageSize / action / from / to`；
+`action` 精确匹配，时间同样为左闭右开。返回
+`{entries, pagination: {page, pageSize, total, totalPages}}`，不再只取最近 100 条。
+审计保留追加式记录，不提供篡改历史的编辑操作。
+
+数据库升级时先执行 `npm run db:migrate`，再重启服务；
+PostgreSQL 和 SQLite 均通过各自的 `002` 迁移补齐索引，不改变任务与凭据格式。
+
+### 个人集成与后台默认
+
+高级面板的邮件、短信、Sub2API 配置和授权代理池保存在浏览器，按身份工作区隔离。
+填写前先建立稳定的 guest/Key/管理员工作区，不将匿名配置搬迁到其他身份；
+访客初始化等待正在进行的登录或退出完成，避免并发响应覆盖会话 Cookie。
+访客进入授权页后才初始化该会话；纯本地工具和直接登录 Key 不创建多余的 guest 工作区。
+执行请求仅携带相关模块的选择。管理员省略选择时使用自己的后台默认；
+Key/访客省略选择时仅使用空的个人配置，不读取后台配置：
+
+```json
+{
+  "integrations": {
+    "mail": {
+      "source": "personal",
+      "config": {
+        "method": "POST",
+        "url": "https://HOST/inbox",
+        "headers": { "Authorization": "Bearer TOKEN" }
+      }
+    }
+  }
+}
+```
+
+- `source` 为 `default` 或 `personal`；`default` 仅允许管理员工作区使用，也不接受请求中的配置覆盖。
+- Key/访客显式提交 `default` 返回 `403 private_integration_forbidden`；前端只展示个人配置，
+  清除后保持个人空态。`bootstrap` 不向非管理员返回后台邮件、短信和 Sub2API 的已配置状态或供应商选择。
+- 个人来源必须提供自己的完整配置，不与后台 URL、请求头或密钥混合。
+- 未配置邮件 API 不影响手动邮箱验证码、密码登录或用户自带的单账号收码 URL；
+  短信取号与 Sub2API 上传缺少个人配置时明确提示，不借用管理员账号。
+- 任务创建、批量导入、重新登录与 Studio `start` 接收 `integrations.mail`。
+  任务持有加密的 `mailIntegration` 快照；恢复检查点沿用原值，新授权可显式选择新配置。
+- 任务执行、邮件轮询和短信客户端创建继续校验所属工作区；旧 Key/访客任务保留的
+  管理员默认邮件快照也不会被恢复执行，需填写个人配置后重新授权，不静默迁移或混用。
+- `integrations.sms.config` 为 `{providerId, config}`；
+  短信选项查询与 `sms-number` 根据 `sms` 模块准入，不要求管理员身份。
+- `integrations.sub2api.config` 为 `{baseUrl, adminApiKey, groupIds, ...}`；
+  号池/代理选项与上传根据 `sub2api_upload` 模块准入，上传仍检查任务工作区归属。
+- Sub2API 后台巡检保持管理员专属，只使用后台配置，与个人上传目标独立。
+- 个人 GET 邮件未设统一 URL 时，可向账号收码 URL 附带自己的请求头；
+  后台请求头仅发往管理员固定地址。个人邮件、Sub2API 和自定义短信地址均进行公网及 DNS 绑定校验。
+- 代理仍通过 `proxyUrl`（Studio 为 `proxy_url`）提交；
+  留空仅使用已启用且非空的后台默认池，缺少代理时拒绝创建授权环境。
 
 HTTP JSON 正文按原始字节限制为 1,000,000 bytes，合并后整体进行 UTF-8 解码，避免多字节字符被网络分块拆开；数组、标量及 `null` 根类型在合同层返回 400。
 
+### Sub2API 上传接口与管理密钥
+
+上传按本地 `sub2api-czc-v2026.11.23.2` 的受限管理密钥合同对接：
+
+```http
+POST /api/v1/admin/accounts/import/codex-session
+x-api-key: TOKEN
+Idempotency-Key: tosub2-upload-UUID
+```
+
+正文使用 `contents` 数组，每项是一份包含 OAuth token 与账号身份的 session JSON 字符串；
+不是原始下载文件的 `accounts` 容器。请求显式带 `group_ids` 和 `update_existing: true`。
+仅发送该接口支持的账号并发、负载因子、优先级、代理、模型映射和指纹模式；
+不透传导出文件中的 `rate_multiplier`、`proxy_key` 和任意 `extra`。
+负载因子留空使用远端默认值，填写范围为 `1–10000`。
+
+该版本的受限 Key 没有登记 `POST /accounts/batch`；即使全选权限也会返回
+“管理密钥未获此操作权限”。工作台不回退旧批量接口，也不要求放宽 Key 的资源范围。
+
+在 Sub2API 管理密钥的资源规则中选择 `openai / oauth` 和目标分组：
+
+- `accounts.create`：创建账户。
+- `accounts.credentials`：写入凭证。
+- `accounts.schedule`：账号并发、优先级等调度配置。
+- `accounts.network`：上传的 Codex 指纹模式及可选代理。
+- `accounts.groups`：导入匹配已有账号时更新目标分组。
+- 填写模型白名单时，再选 `accounts.models.write`。
+- 页面刷新号池需要 `groups.models.read`；同时勾选全站 `proxies.read` 才能查询代理候选。
+  不需要经营报表、用户余额、订单或支付权限。
+
+工作台按当前会话的工作区解析所选任务。管理员的全局查看权限不延伸到跨工作区上传。
+每个任务文件必须只含一个账号，邮箱与已发布空间须匹配。单份下载与合并下载复用同一份归属校验。
+工作台在读取第一个文件前记录本批所有结果的版本。读取完成后，按当前工作区一次查询数据库，
+核对已发布版本、文件路径、邮箱和空间，同时检查内存中的任务状态。发现任务被删除、结果已替换
+或文件归属不符时，工作台返回 HTTP 409，整批不向远端发送请求。
+
+服务地址按协议、主机、端口和部署路径区分。地址不能携带账号密码、查询参数或片段。
+更换部署后，管理员需重新输入管理密钥或明确清除它，旧号池、代理与巡检开关不会自动沿用。
+个人配置保存在当前浏览器，切换目标清除草稿中的密钥和资源选择，更换密钥也会清除选择。
+取消编辑不会改动原配置。
+
+`POST /api/sub2api/options` 分别读取号池和代理。只有一项失败时，保留成功的列表，
+错误显示在 `errors.groups` 或 `errors.proxies`。两项都失败时，接口返回失败信息。
+列表中未返回的已选 ID 仍然可见，可以手动移除。
+
+远端 HTTP 403 “管理密钥未获此操作权限”来自参考版的 `admin_auth.go:260`。
+列表读取和导入是不同请求。导入时的逐条校验发生在进入处理器之后，可能在 HTTP 200
+中返回失败。参考版 `account_codex_import.go:693–699` 在特定条件下会补充订阅字段，
+而 `custom_admin_key_codex_import.go:40–64` 的受限字段检查未覆盖这两个字段。
+这是源码检查发现的潜在冲突，不能仅凭一条 403 认定已触发它。
+
+远端成功包装为 `{code: 0, data: {total, created, updated, skipped, failed, items}}`。
+前后端共用 `shared/sub2api-receipt.mjs`，核对索引、动作、成功项 ID 和各项数量。
+工作台根据远端索引填入本地 `result.items[].jobId`。页面只取消勾选已确认新建或更新的任务，
+保留失败、跳过和未确认的任务。`skipped` 仅表示本地未完成任务，`result.skipped` 表示上游跳过。
+断网、超时或回执异常时，页面分别显示已确认、结果未确认及尚未提交的数量。
+结果未确认时先核对远端记录，工作台不会自动重发。
+
+管理员默认配置下，远端写入成功但本地巡检绑定未确认时，接口保留导入结果，
+并在 `result.warnings` 中以 `source: "binding"` 和 `index` 标明本地警告及对应条目。
+页面分别展示首条本地绑定警告和首条上游提醒。此时只需核对巡检绑定，不要重复提交已确认项。
+个人配置不写入巡检绑定。
+
+### Sub2API 后台巡检与指定账号修复
+
+界面中的启用开关统一位于 `/admin` 的 Sub2API 设置。后台只使用管理员默认配置，
+每 5 分钟读取 `platform=openai&type=oauth&status=error`，不是对所有账号主动测活。
+关闭浏览器不影响巡检；停止工作台服务后停止。首次扫描等待一个周期，也可手动立即巡检。
+个人配置只用于查询和上传，不提供后台巡检开关。
+
+管理员设置是目标配置的唯一来源；巡检运行状态与目标配置分开确认。
+切换配置时先暂停定时器并取消旧轮，等旧轮收尾和新状态持久化成功后才启用新轮。
+若设置已保存但运行配置应用失败，设置接口返回 HTTP 503、`settings_apply_failed`，
+巡检实际保持暂停，状态接口提供失败原因；修复存储问题后重新保存同一配置即可恢复。
+关闭巡检时也先停运行侧，状态写入失败不会继续使用旧配置请求上游。
+若启动时仅巡检状态写入失败，管理入口仍可访问，巡检保持暂停并展示原因；
+数据库整体不可用时仍遵循服务就绪检查与既有停机流程。
+前端状态轮询失败会标明“上次状态，仅供参考”并隐藏立即巡检操作；
+下一次成功读取后自动清除请求错误，服务器记录的巡检失败原因仍单独展示。
+
+默认配置上传成功后，工作台将远端 `account_id` 与本地任务、空间、用户身份绑定，
+保存在现有加密任务快照中，不保存个人集成配置或额外 Token 副本。
+巡检只处理 `admin:admin` 工作区的绑定；未绑定的远端记录只提示，不按邮箱猜测覆盖。
+旧记录需要在管理员工作区通过后台默认配置重新上传一次建立绑定。
+同邮箱多个空间按绑定分别处理，每轮只为一个空间授权，其他空间留待下一轮。
+上游直接回调、未提供空间列表时，保留已验证 Token 中的当前空间作为有效选项。
+本地任务按不可变 ID 每批扫描 200 条，巡检回写及并发任务更新时间不会造成分页漂移。
+
+除上传权限外，启用巡检还需要目标资源范围内的以下权限：
+
+- `accounts.read`：分页读取异常账号及指定账号详情。
+- `accounts.credentials`：按远端账号 ID 写入 OAuth 三项 Token。
+- `accounts.refresh`：让 Sub2API 刷新 Token 并更新 OAuth 到期元数据。
+- `accounts.recover`：清除账号异常状态。
+- `accounts.status`：恢复账号调度；不是 `accounts.schedule`。
+
+```text
+异常账号 ID → 本地任务/空间绑定 → 全自动重新授权
+  → PUT /accounts/:id              仅 access_token/refresh_token/id_token
+  → POST /accounts/:id/refresh     由远端持久化刷新结果及凭证有效期
+  → POST /accounts/:id/clear-error
+  → POST /accounts/:id/schedulable  清理成功后才恢复调度
+```
+
+受限 PUT 不提交 `extra`、`email`、`client_id`、空间身份、模型映射或 `expires_at`，
+远端原有分组、代理、模型映射和 Codex 指纹配置保持不变。
+`credentials.expires_at` 是 OAuth 有效期，顶层 `expires_at` 是管理员设置的账号生命周期，
+两者不互相替代。远端刷新可能旋转 Refresh Token。
+
+每个目标保存当前阶段，下一步只在前一步已确认且阶段落库后执行。
+清错或调度失败会从失败阶段继续，不重新登录，也不把旧本地 Refresh Token 再写回。
+服务重启仅接纳当前修复操作生成的新结果；中断授权保留的旧文件不参与自动回写。
+配置关闭、Key/地址/号池等变化会中止旧轮请求，并使旧授权回调失效。
+同一后端已接收 Token 的剩余刷新、清错或调度阶段，由新一轮按当前 Key、号池和绑定重新验权后续传；
+旧配置下尚未提交的 Token 不接管、不重放。这样清错后已变为 active 的账号也不会遗留待调度步骤。
+正常重启且配置未变可继续已保存的阶段。已发送的远端请求仍可能已经生效，
+对未确认阶段的重试使用远端当前凭据，不承诺跨系统恰好一次执行。
+
 ## Session Studio 兼容合同
+
+### 机器调用重登
+
+no2api 等后台调度器可以直接复用同一条重登合同，不需要维护另一套
+`submit/status/result/cancel` 接口：
+
+```http
+POST /api/v1/relogin
+X-Authorization-Service-Key: TOKEN
+X-Session-Studio-Client: MACHINE_CLIENT_ID
+Content-Type: application/json
+```
+
+请求体仍使用下方的 `action: "start"` 格式；`X-Session-Studio-Client` 使用
+16–128 位字母、数字、`_` 或 `-` 的稳定值。机器 Key 只对这条重登路由生效，
+服务端按 Key 的 `authorization` 模块权限和工作区隔离任务；无效 Key 返回 `401`，
+不会回退到浏览器会话，也不触发 CSRF 检查。已有同一工作区邮箱任务正在运行时，
+沿用任务服务的邮箱锁并返回冲突；已有终态任务则按现有规则重新登录。
+
+响应保持 `application/x-ndjson`，包含排队/运行进度和一个最终 `result`。调用方应
+等待最终结果后再读取 `credential` 中完整的 `access_token`、`refresh_token`、
+`id_token`。连接中断会取消这次仍在处理的重登任务；调用方遇到网络结果未知时
+不要盲目重复提交，应先按自身调度策略转人工处理。
 
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
@@ -209,6 +485,18 @@ HTTP JSON 正文按原始字节限制为 1,000,000 bytes，合并后整体进行
 全局巡检只处理 `admin:admin` 工作区；Key 可手动上传自有结果。
 高级对话框按需加载 React 组件，支持键盘关闭和返回焦点。
 
+高级授权任务表默认通过 `GET /api/jobs?page=1` 按更新时间倒序读取。
+`POST /api/jobs/query` 接受 `{page, emails?, search?, sortBy?, sortDir?}`。
+`search` 按邮箱字面子串匹配，可与完整邮箱名单 `emails` 取交集。
+`sortBy` 支持 `email`、`status`、`prompt`、`createdAt`、`lastOperationAt`，
+`sortDir` 为 `asc` 或 `desc`。数据库先按当前工作区筛选、排序，再分页，同值按任务 ID 倒序。
+切换排序保留跨页选择，改变筛选范围则清除选择并回到第一页。
+
+以下错误会结束本次任务并暂停该任务的自动授权，请在官方登录页查看验证提示：
+
+- `security_challenge_required`：需要浏览器安全验证。
+- `security_verification_incomplete`：安全校验结果不完整。
+
 2FA 与密码操作的新秘密只通过
 `GET /api/jobs/:id/account-setup-result` 返回，要求自有任务和
 `account_setup` 权限，并绑定当前操作代次；列表、日志与普通配置不含这些秘密。
@@ -225,7 +513,7 @@ HTTP JSON 正文按原始字节限制为 1,000,000 bytes，合并后整体进行
 每页最多 200 条，不把当前页 `jobs` 当成全部数据。普通列表每页 20 条，
 不会附带全量 selection 或读取加密任务快照。
 
-下载合并、批量命令及上传共用 `web/src/lib/job-batches.mjs` 的 200 条分片规则。命令和上传先筛选符合条件的任务再分片，避免无资格的前一批阻断后续任务。单行上传只更新该行的选择；失败、跳过或缺少逐账号结果的上传批次保留选择，方便核对和重试。删除后续批次失败时只移除已经确认完成的批次。
+下载合并、批量命令及上传共用 `web/src/lib/job-batches.mjs` 的 200 条分片规则。命令和上传先筛选符合条件的任务再分片。单行上传只更新该行的选择，批量上传逐项取消已确认成功的勾选。缺少有效回执的分片保留选择。删除后续批次失败时只移除已经确认完成的批次。
 
 ## 数据所有权
 

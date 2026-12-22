@@ -47,7 +47,7 @@ function makeDatabase() {
       if (text.includes("SELECT modules, enabled, revoked")) {
         return { rows: keys.has(values[0]) ? [keys.get(values[0])] : [] };
       }
-      if (text.includes("FROM app_sessions WHERE kind")) {
+      if (text.startsWith("SELECT") && text.includes("FROM app_sessions WHERE kind")) {
         return { rows: [...sessions.values()].filter((row) => row.kind === values[0] && row.subject_id === values[1]) };
       }
       if (text.startsWith("INSERT INTO app_sessions")) {
@@ -83,6 +83,12 @@ function makeDatabase() {
         const row = keys.get(values[1]);
         if (!row || row.revoked !== false) return { rows: [] };
         Object.assign(row, { revoked: true, enabled: false });
+        return { rows: [row] };
+      }
+      if (text.startsWith("DELETE FROM access_keys WHERE id")) {
+        const row = keys.get(values[0]);
+        if (!row) return { rows: [] };
+        keys.delete(values[0]);
         return { rows: [row] };
       }
       if (text.startsWith("UPDATE access_keys SET")) {
@@ -159,6 +165,65 @@ test("Key 会话按模块授权，撤销后 checkScope 立即失效", async () =
   );
 });
 
+test("机器授权只校验 Authorization Service Key，返回模块权限且不泄露密钥", async () => {
+  const database = makeDatabase();
+  const access = makeService(database);
+  await access.initialize();
+  const key = await access.createKey({
+    name: "machine",
+    modules: ["authorization", "token_refresh"],
+  });
+
+  const principal = await access.authenticateMachine({
+    headers: {
+      cookie: "sub_convert_session=unrelated-cookie",
+      "x-authorization-service-key": key.secret,
+    },
+  });
+  assert.deepEqual(principal, {
+    kind: "key",
+    id: key.id,
+    scope: `key:${key.id}`,
+    csrf: null,
+    expiresAt: key.expiresAt,
+    keyExpiresAt: key.expiresAt,
+    maxConcurrency: key.maxConcurrency,
+    modules: ["authorization", "token_refresh"],
+    name: "machine",
+  });
+  assert.equal(JSON.stringify(principal).includes(key.secret), false);
+  assert.equal(await access.authenticateMachine({
+    headers: {
+      cookie: `sub_convert_session=${key.secret}`,
+      "x-authorization-service-key": `${key.secret}-wrong`,
+    },
+  }), null);
+
+  await access.revokeKey(key.id);
+  assert.equal(await access.authenticateMachine({
+    headers: { "x-authorization-service-key": key.secret },
+  }), null);
+
+  const disabled = await access.createKey({ name: "disabled", modules: ["authorization"] });
+  await access.updateKey(disabled.id, { enabled: false });
+  assert.equal(await access.authenticateMachine({
+    headers: { "x-authorization-service-key": disabled.secret },
+  }), null);
+
+  let current = Date.now();
+  const expiringAccess = makeService(makeDatabase(), { now: () => current });
+  await expiringAccess.initialize();
+  const expiring = await expiringAccess.createKey({
+    name: "expiring",
+    modules: ["authorization"],
+    expiresAt: new Date(current + 1_000).toISOString(),
+  });
+  current += 2_000;
+  assert.equal(await expiringAccess.authenticateMachine({
+    headers: { "x-authorization-service-key": expiring.secret },
+  }), null);
+});
+
 test("Key 撤销状态不可通过 PATCH 修改，停用后可重新启用", async () => {
   const database = makeDatabase();
   const access = makeService(database);
@@ -180,6 +245,29 @@ test("Key 撤销状态不可通过 PATCH 修改，停用后可重新启用", asy
   await access.updateKey(key.id, { enabled: true });
   const session = await access.createKeySession(key.secret);
   assert.equal(session.principal.kind, "key");
+});
+
+test("Key 删除会清理会话并记录审计，重复删除返回 404", async () => {
+  const database = makeDatabase();
+  const access = makeService(database);
+  await access.initialize();
+  const key = await access.createKey({ name: "deletable" });
+  const session = await access.createKeySession(key.secret);
+
+  const deleted = await access.deleteKey(key.id);
+  assert.equal(deleted.id, key.id);
+  assert.equal(database.keys.has(key.id), false);
+  assert.equal(database.sessions.size, 0);
+  assert.ok(database.audit.some((entry) => entry.action === "key.delete"));
+
+  await assert.rejects(
+    () => access.deleteKey(key.id),
+    (error) => error.status === 404 && error.code === "key_not_found",
+  );
+  await assert.rejects(
+    () => access.checkScope(session.principal.scope, "authorization"),
+    (error) => error.status === 401,
+  );
 });
 
 test("撤销后 Key 不可编辑、不可轮换，旧会话不可继续使用", async () => {
@@ -492,6 +580,51 @@ test("管理端一次提交集成配置，秘密仅存在密文中", async () =>
   assert.equal(access.getSettings().version, version, "非法配置不落库，也不修改当前运行状态");
 });
 
+test("Sub2API 管理密钥只对原地址有效，换域名、换部署路径或移除地址需要明确处理密钥", async () => {
+  const access = makeService(makeDatabase());
+  await access.initialize();
+  const save = (sub2api) => access.saveSettings({ integrations: { sub2api } });
+  await save({
+    baseUrl: "https://first.invalid/team", adminApiKey: "first-fixture-key",
+    groupIds: [8], proxyId: 4, monitorEnabled: true,
+  });
+  await save({ baseUrl: "https://FIRST.invalid:443/team///" });
+  await save({ priority: 3 });
+  const before = access.getSettings();
+  assert.equal(before.integrations.sub2api.baseUrl, "https://first.invalid/team");
+  assert.equal(before.integrations.sub2api.adminApiKey, "first-fixture-key");
+  assert.deepEqual(before.integrations.sub2api.groupIds, [8]);
+  assert.equal(before.integrations.sub2api.proxyId, 4);
+  assert.equal(before.integrations.sub2api.monitorEnabled, true);
+
+  for (const baseUrl of ["https://second.invalid/team", "https://first.invalid/other", "", null]) {
+    await assert.rejects(save({ baseUrl }), { status: 400, code: "invalid_sub2api_config" });
+    assert.deepEqual(access.getSettings(), before);
+  }
+  await assert.rejects(save({ baseUrl: "", adminApiKey: "orphan-fixture-key" }), { status: 400 });
+  await assert.rejects(save({ baseUrl: "https://second.invalid", adminApiKey: { configured: true } }),
+    { status: 400 });
+  assert.deepEqual(access.getSettings(), before);
+
+  const replaced = await save({ baseUrl: "https://second.invalid", adminApiKey: "second-fixture-key" });
+  assert.deepEqual(replaced.integrations.sub2api.adminApiKey, { configured: true });
+  const next = access.getSettings().integrations.sub2api;
+  assert.equal(next.adminApiKey, "second-fixture-key");
+  assert.deepEqual(next.groupIds, []);
+  assert.equal(next.proxyId, 0);
+  assert.equal(next.monitorEnabled, false);
+
+  await save({ baseUrl: "https://second.invalid/team", adminApiKey: null });
+  assert.deepEqual(access.getSettings().integrations.sub2api, { baseUrl: "https://second.invalid/team" });
+  await save({ adminApiKey: "team-fixture-key", groupIds: [10], proxyId: 6, monitorEnabled: true });
+  await save({ baseUrl: null, adminApiKey: null });
+  assert.deepEqual(access.getSettings().integrations.sub2api, {});
+  for (const baseUrl of ["https://user:private@fixture.test", "https://fixture.test?key=private", "https://fixture.test/#"]) {
+    await assert.rejects(save({ baseUrl }), (error) => error.status === 400 && !error.message.includes("private"));
+  }
+  assert.deepEqual(access.getSettings().integrations.sub2api, {});
+});
+
 test("集成秘密返回配置状态，省略字段不会覆盖已保存代理和请求头", async () => {
   const database = makeDatabase();
   const access = makeService(database);
@@ -516,6 +649,47 @@ test("集成秘密返回配置状态，省略字段不会覆盖已保存代理�
   assert.equal(access.getSettings().integrations.proxyUrl, "http://proxy-user:proxy-pass@fixture.test:8080/");
   assert.equal(access.getSettings().integrations.mail.headers.authorization, "Bearer fixture-mail-token");
   assert.equal(access.getSettings().integrations.mail.method, "GET");
+});
+
+test("代理池开关默认关闭、只接受布尔值，并在 bootstrap 中只暴露能力状态", async () => {
+  const database = makeDatabase();
+  const access = makeService(database);
+  await access.initialize();
+
+  const initial = access.bootstrap(null);
+  assert.equal(initial.features.proxyEnabled, false);
+  assert.equal(initial.features.proxyConfigured, false);
+  assert.equal(initial.features.proxyAvailable, false);
+  assert.equal(initial.features.proxyRequired, true);
+  assert.equal(JSON.stringify(initial).includes("proxy-pass"), false);
+
+  await assert.rejects(
+    () => access.saveSettings({ integrations: { proxyEnabled: "true" } }),
+    (error) => error.status === 400,
+  );
+
+  const enabledWithoutPool = await access.saveSettings({
+    integrations: { proxyEnabled: true },
+  });
+  assert.equal(enabledWithoutPool.integrations.proxyEnabled, true);
+  assert.equal(access.getSettings().integrations.proxyEnabled, true);
+  assert.equal(access.bootstrap(null).features.proxyAvailable, false);
+
+  const enabled = await access.saveSettings({
+    integrations: {
+      proxyUrl: "http://proxy-user:proxy-pass@fixture.test:8080",
+      proxyEnabled: true,
+    },
+  });
+  assert.equal(enabled.integrations.proxyEnabled, true);
+  assert.equal(enabled.integrations.proxyUrl.configured, true);
+  assert.equal(access.bootstrap(null).features.proxyAvailable, true);
+  assert.equal(JSON.stringify(enabled).includes("proxy-pass"), false);
+  assert.equal(JSON.stringify(access.bootstrap(null)).includes("proxy-pass"), false);
+
+  const disabled = await access.saveSettings({ integrations: { proxyEnabled: false } });
+  assert.equal(disabled.integrations.proxyEnabled, false);
+  assert.equal(access.bootstrap(null).features.proxyAvailable, false);
 });
 
 test("Key 会话注销必须带 CSRF", async () => {

@@ -1,7 +1,10 @@
 import { mergeDownloadPayloads, splitBatches } from "../lib/job-batches.mjs";
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 const MODULE_ACCESS_CODES = new Set(["module_forbidden", "module_denied"]);
+const ACTIVITY_EVENTS = ["pointerdown", "keydown", "input", "wheel", "click"];
+const RENEW_INTERVAL_MS = 60_000;
 const DEFAULT_ACCESS = Object.freeze({
   identity: { kind: "visitor" },
   modules: {},
@@ -15,13 +18,14 @@ const DEFAULT_ACCESS = Object.freeze({
 export function createConsoleClient({
   fetchImpl = (...args) => globalThis.fetch(...args),
   bootstrapTimeoutMs = 8_000,
+  now = () => Date.now(),
 } = {}) {
   let bootstrapFlight;
   let sessionFlight;
   let sessionController;
   let bootstrapGeneration = 0;
   let identityGeneration = 0;
-  let sessionMutationController = null;
+  let sessionMutation = null;
   let capabilityRefreshFlight;
   const identityRequests = new Set();
   let access = { ...DEFAULT_ACCESS };
@@ -36,7 +40,8 @@ export function createConsoleClient({
       limits: next?.limits || {},
       features: next?.features || {},
     };
-    const identityChanged = identityKey(access) !== identityKey(nextAccess);
+    // 同一账号在另一标签页重新登录时，工作区不变，但旧会话的响应已失效。
+    const identityChanged = identityKey(access) !== identityKey(nextAccess) || access.csrf !== nextAccess.csrf;
     access = nextAccess;
     if (identityChanged) invalidateIdentityRequests();
     for (const listener of listeners) listener(access);
@@ -103,7 +108,54 @@ export function createConsoleClient({
         });
       bootstrapFlight = { generation, promise };
     }
-    return withAbort(bootstrapFlight.promise, signal);
+    const flight = bootstrapFlight;
+    const result = await withAbort(flight.promise, signal);
+    return flight === bootstrapFlight ? access : result;
+  }
+
+  function watchActivity(documentRef) {
+    let nextRenewal = 0;
+    let activeRequest;
+    let session;
+    // 只有可见页面的真实输入触发续期。轮询、页面加载和定时器均不代表用户活动。
+    async function onActivity(event) {
+      if (!event.isTrusted || event.repeat || documentRef.visibilityState !== "visible") return;
+      if (sessionMutation || !access.csrf || !["admin", "key"].includes(access.identity.kind)) return;
+      if (session !== access.csrf) {
+        session = access.csrf;
+        nextRenewal = 0;
+      }
+      const current = now();
+      if (activeRequest || current < nextRenewal) return;
+      const generation = identityGeneration;
+      const tracked = trackIdentityRequest();
+      activeRequest = tracked.controller;
+      nextRenewal = current + RENEW_INTERVAL_MS;
+      try {
+        const { expiresAt } = await rawJson("/api/auth/session/renew", {
+          method: "POST",
+          headers: headersFor({ method: "POST" }),
+          signal: tracked.signal,
+        });
+        if (generation !== identityGeneration || tracked.signal.aborted || session !== access.csrf) return;
+        // 只更新期限，避免表格、设置和正在编辑的表单因身份广播而重新初始化。
+        access = { ...access, identity: { ...access.identity, expiresAt } };
+      } catch (error) {
+        if (generation !== identityGeneration || tracked.signal.aborted) return;
+        if (error.status === 401) publishInvalid(error.code || "session_invalid");
+        else nextRenewal = current + 5_000;
+      } finally {
+        tracked.cleanup();
+        activeRequest = undefined;
+      }
+    }
+    for (const name of ACTIVITY_EVENTS) {
+      documentRef.addEventListener(name, onActivity, { capture: true, passive: true });
+    }
+    return () => {
+      for (const name of ACTIVITY_EVENTS) documentRef.removeEventListener(name, onActivity, true);
+      activeRequest?.abort();
+    };
   }
 
   async function refreshCapabilities({ signal } = {}) {
@@ -117,7 +169,15 @@ export function createConsoleClient({
   }
 
   async function ensureSession({ signal } = {}) {
-    await bootstrap({ signal });
+    // 访客初始化与身份切换共用同一串行边界，避免并发响应互相覆盖 Cookie。
+    for (;;) {
+      if (sessionMutation) {
+        await withAbort(sessionMutation.done, signal);
+        continue;
+      }
+      await bootstrap({ signal });
+      if (!sessionMutation) break;
+    }
     if (access.identity.kind === "invalid") {
       const error = new Error("当前会话已失效，请重新输入 Key");
       error.code = access.identity.reason || "session_invalid";
@@ -206,7 +266,7 @@ export function createConsoleClient({
       tracked.cleanup();
       throw error;
     }
-    if (response.status === 401 && !isAuth) {
+    if (response.status === 401 && !isAuth && generation === identityGeneration) {
       identityRequests.delete(tracked.controller);
       publishInvalid("session_invalid");
     }
@@ -218,8 +278,11 @@ export function createConsoleClient({
       void response.body?.cancel().catch(() => {});
       throw discardError();
     }
-    if (!response.body) {
+    if (!response.body || NULL_BODY_STATUSES.has(response.status)
+      || String(options.method || "GET").toUpperCase() === "HEAD") {
       tracked.cleanup();
+      // 无响应体状态直接释放传输流，避免把空流传给不允许 body 的 Response 构造器。
+      void response.body?.cancel().catch(() => {});
       return response;
     }
     // 生命周期覆盖完整响应体，NDJSON/下载也在切换身份时中止，而不只等到响应头。
@@ -317,7 +380,7 @@ export function createConsoleClient({
 
   function beginSessionMutation(signal) {
     signal?.throwIfAborted();
-    sessionMutationController?.abort(discardError());
+    sessionMutation?.controller.abort(discardError());
     sessionController?.abort(discardError());
     sessionController = undefined;
     sessionFlight = undefined;
@@ -328,12 +391,15 @@ export function createConsoleClient({
     const controller = new AbortController();
     const onAbort = () => controller.abort(signal.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
-    sessionMutationController = controller;
+    let settle;
+    const mutation = { controller, done: new Promise((resolve) => { settle = resolve; }) };
+    sessionMutation = mutation;
     return {
       signal: controller.signal,
       cleanup: () => {
         signal?.removeEventListener("abort", onAbort);
-        if (sessionMutationController === controller) sessionMutationController = null;
+        if (sessionMutation === mutation) sessionMutation = null;
+        settle();
       },
     };
   }
@@ -385,14 +451,20 @@ export function createConsoleClient({
         body: JSON.stringify({ ids: batch }),
         signal,
       });
-      if (!Array.isArray(data.accounts)) throw new Error("授权结果格式不正确，请重新生成后重试");
       payloads.push(data);
+    }
+    const merged = mergeDownloadPayloads(payloads);
+    if (merged.type === "authorization-results") {
+      return {
+        ...merged,
+        exported_at: new Date().toISOString(),
+      };
     }
     return {
       type: "sub2api-data",
       version: 1,
       exported_at: new Date().toISOString(),
-      ...mergeDownloadPayloads(payloads),
+      ...merged,
     };
   }
 
@@ -400,6 +472,7 @@ export function createConsoleClient({
     bootstrap,
     ensureSession,
     ensureModule,
+    watchActivity,
     request,
     json,
     loginWithKey,
@@ -483,6 +556,7 @@ const client = createConsoleClient();
 export const bootstrapConsole = client.bootstrap;
 export const ensureConsoleSession = client.ensureSession;
 export const ensureConsoleModule = client.ensureModule;
+export const watchSessionActivity = client.watchActivity;
 export const consoleFetch = client.request;
 export const consoleJson = client.json;
 export const loginWithKey = client.loginWithKey;

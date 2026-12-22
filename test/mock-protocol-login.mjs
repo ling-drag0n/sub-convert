@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline/promises";
@@ -94,7 +93,6 @@ try {
   }
 
   if (["proxy-risk-retry@example.com", "proxy-risk-always@example.com", "direct-risk-retry@example.com"].includes(args.email)) {
-    console.log(`[proxy-session-attempt] ${crypto.randomUUID()}`);
     const attemptPath = mockAttemptPath("proxy-risk");
     let attempt = 0;
     try {
@@ -124,7 +122,6 @@ try {
       process.exitCode = 1;
       return;
     }
-    console.log(`[proxy-session-attempt] ${crypto.randomUUID()}`);
     await writeCompleted(args.sub2apiOut, args.email, "proxy-connected");
     return;
   }
@@ -276,7 +273,12 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test") {
       id_token: `${tokenPrefix}-id-${email}`,
       refresh_token: `${tokenPrefix}-refresh-${email}`,
     },
-    extra: { email },
+    extra: {
+      email,
+      chatgpt_user_id: `test-user-${email}`,
+      workspace_id: `test-account-${email}`,
+      workspaces: [{ id: `test-account-${email}`, name: "测试空间", kind: "personal" }],
+    },
     concurrency: 10,
     priority: 1,
     rate_multiplier: 1,

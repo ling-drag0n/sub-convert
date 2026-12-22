@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createChallengeQueue, runEmailQueue } from "../web/src/studio/lib/concurrency.mjs";
+import {
+  createChallengeQueue,
+  normalizeReloginConcurrency,
+  parseReloginConcurrency,
+  resolveConcurrencyLimit,
+  runEmailQueue
+} from "../web/src/studio/lib/concurrency.mjs";
 import { createRequestPacer } from "../web/src/studio/lib/request-pacer.mjs";
 
 test("邮箱队列限制并发、串行处理同一邮箱，并保留逐项结果顺序", async () => {
@@ -33,6 +39,46 @@ test("邮箱队列限制并发、串行处理同一邮箱，并保留逐项结�
   assert.equal(results[2].value, 2);
 });
 
+test("并发数接受任意正整数，不再固定为 1 或 2", async () => {
+  assert.equal(parseReloginConcurrency("3"), 3);
+  assert.equal(parseReloginConcurrency(8), 8);
+  assert.equal(parseReloginConcurrency("1.5"), null);
+  assert.equal(parseReloginConcurrency("0"), null);
+  assert.equal(parseReloginConcurrency(""), null);
+  assert.throws(() => normalizeReloginConcurrency(""), /并发数/);
+  assert.equal(parseReloginConcurrency(Number.MAX_SAFE_INTEGER + 1), null);
+
+  let active = 0;
+  let maximum = 0;
+  const results = await runEmailQueue(
+    Array.from({ length: 8 }, (_, index) => ({ email: `user-${index}@example.test` })),
+    async item => {
+      active += 1;
+      maximum = Math.max(maximum, active);
+      await delay(2);
+      active -= 1;
+      return item.email;
+    },
+    { concurrency: 8 }
+  );
+  assert.equal(maximum, 8);
+  assert.equal(results.filter(result => result.status === "fulfilled").length, 8);
+  await assert.rejects(
+    runEmailQueue([], async () => {}, { concurrency: 0 }),
+    { name: "TypeError" }
+  );
+});
+
+test("可输入并发上限取工作区与实际资源池的较小值，不另设 1/2 或 20 的前端上限", () => {
+  const access = {
+    identity: { kind: "key", maxConcurrency: 8 },
+    limits: { protocol: 6, network: 12, guestConcurrency: 1 },
+  };
+  assert.equal(resolveConcurrencyLimit(access, "relogin"), 6);
+  assert.equal(resolveConcurrencyLimit(access, "probe"), 8);
+  assert.equal(resolveConcurrencyLimit({ ...access, identity: { kind: "visitor" } }, "relogin"), 1);
+  assert.equal(resolveConcurrencyLimit({ identity: {}, limits: {} }, "relogin"), undefined);
+});
 test("停止邮箱队列后不再启动等待项", async () => {
   let stopped = false;
   const started = [];

@@ -8,6 +8,7 @@ import { createAdminFixture } from "./helpers/admin-fixture.mjs";
 test("SQLite 真实 HTTP：管理员、设置、Key、任务取消和重启恢复", { timeout: 30_000 }, async (t) => {
   const children = new Map();
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     databaseDriver: "sqlite",
     spawnImpl(_file, args) {
       const child = new EventEmitter();

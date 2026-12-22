@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { createDatabaseFixture, seedPublicAccess } from "./helpers/database-fixture.mjs";
+import { createDatabaseFixture, seedAuthorizationProxy, seedPublicAccess } from "./helpers/database-fixture.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-job-output-"));
@@ -17,6 +17,7 @@ const databaseFixture = await createDatabaseFixture(null, { poolMax: 4, startDat
 const masterKey = Buffer.alloc(32, 0x2a);
 await fs.writeFile(masterKeyFile, masterKey.toString("base64url"));
 await seedPublicAccess(databaseFixture.pool);
+await seedAuthorizationProxy(databaseFixture.pool, masterKey);
 await databaseFixture.releaseSetup();
 await fs.writeFile(behaviorFile, "valid:initial\n");
 await fs.writeFile(
@@ -141,6 +142,26 @@ try {
   assert.equal(await fs.readFile(firstPublishedPath, "utf8"), firstPublishedContent);
   assert.deepEqual(await runFiles(reloginOutputDirectory), []);
 
+  const selection = [relogin.id, valid.id];
+  const combined = await post("/api/jobs/download-batch", { ids: selection });
+  assert.equal(combined.status, 200);
+  assert.deepEqual((await combined.json()).accounts.map((account) => account.credentials.email), [
+    "relogin@example.com", "valid@example.com",
+  ]);
+  const publishedPath = path.join(validOutputDirectory, validPublished[0]);
+  const original = JSON.parse(await fs.readFile(publishedPath, "utf8"));
+  const mixed = structuredClone(original);
+  mixed.accounts.push({ credentials: { email: "unrelated@example.test" } });
+  const substituted = structuredClone(original);
+  substituted.accounts[0].credentials.chatgpt_account_id = "other-workspace";
+  for (const raw of [JSON.stringify(mixed), JSON.stringify(substituted), "PRIVATE_FIXTURE not JSON"]) {
+    await fs.writeFile(publishedPath, raw);
+    for (const response of [await download(valid.id), await post("/api/jobs/download-batch", { ids: selection })]) {
+      assert.equal(response.status, 409);
+      assert.doesNotMatch(await response.text(), /unrelated@example\.test|other-workspace|PRIVATE_FIXTURE|initial-access/);
+    }
+  }
+
   console.log("job output generation tests passed");
 } catch (error) {
   error.message = `${error.message}\nConsole output:\n${logs}`;
@@ -172,11 +193,11 @@ async function createJob(email) {
   return JSON.parse(text).job;
 }
 
-async function post(pathname) {
+async function post(pathname, body = {}) {
   return fetch(`${baseUrl}${pathname}`, {
     method: "POST",
     headers: requestHeaders("POST"),
-    body: "{}",
+    body: JSON.stringify(body),
   });
 }
 

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-
-const PROFILE_PATTERN = /^chrome(\d+)([a-z]?)$/i;
+import {
+  canonicalBrowserProfile,
+  parseBrowserProfile,
+} from "./browser-profile.mjs";
 const DEFAULT_LOCALE = "zh-CN";
 const DEFAULT_TIMEZONE = "Asia/Shanghai";
 const PROFILE_HTTP_IDENTITIES = Object.freeze({
@@ -105,6 +107,20 @@ const DESKTOP_TRAITS = Object.freeze([
     deviceMemory: 16,
   }),
 ]);
+const MOBILE_TRAITS = Object.freeze({
+  ios: Object.freeze({
+    screen: Object.freeze({ width: 390, height: 844 }),
+    devicePixelRatio: 3,
+    hardwareConcurrency: 6,
+    deviceMemory: 4,
+  }),
+  android: Object.freeze({
+    screen: Object.freeze({ width: 412, height: 915 }),
+    devicePixelRatio: 2.625,
+    hardwareConcurrency: 8,
+    deviceMemory: 8,
+  }),
+});
 
 export function createAttemptIdentity({
   attemptId,
@@ -122,16 +138,16 @@ export function createAttemptIdentity({
     );
   }
 
-  const normalizedProfile = String(profile || "").trim().toLowerCase();
-  const profileMatch = PROFILE_PATTERN.exec(normalizedProfile);
-  if (!profileMatch) {
+  const normalizedProfile = canonicalBrowserProfile(profile);
+  const descriptor = parseBrowserProfile(normalizedProfile);
+  if (!descriptor) {
     throw identityError(
       "ENVIRONMENT_PROFILE_REQUIRED",
-      "profile must be an explicit desktop Chrome profile such as chrome146",
+      "profile must be an explicit concrete curl_cffi browser profile",
     );
   }
 
-  const browserMajorVersion = Number(profileMatch[1]);
+  const browserMajorVersion = descriptor.major;
   const normalizedLocale = String(locale || DEFAULT_LOCALE).trim() || DEFAULT_LOCALE;
   const normalizedLanguages = normalizeLanguages(languages, normalizedLocale);
   const normalizedAcceptLanguage =
@@ -146,49 +162,77 @@ export function createAttemptIdentity({
     normalizedTimezone,
   ].join("\x1f");
   const digest = createHash("sha256").update(seed, "utf8").digest("hex");
-  const trait = DESKTOP_TRAITS[pickIndex(digest, 0, DESKTOP_TRAITS.length)];
-  const usesMacOs = browserMajorVersion >= 119;
+  const trait = descriptor.mobile
+    ? MOBILE_TRAITS[descriptor.platform]
+    : DESKTOP_TRAITS[pickIndex(digest, 0, DESKTOP_TRAITS.length)];
+  const usesMacOs = !descriptor.mobile && (
+    descriptor.platform === "macos" || descriptor.family === "safari" || browserMajorVersion >= 119
+  );
+  const os = descriptor.platform === "ios"
+    ? "ios"
+    : descriptor.platform === "android"
+      ? "android"
+      : usesMacOs ? "macos" : "windows";
+  const platformToken = descriptor.platform === "ios"
+    ? `iPhone; CPU iPhone OS ${descriptor.version.join("_")} like Mac OS X`
+    : descriptor.platform === "android"
+      ? "Linux; Android 13; Pixel 7"
+      : usesMacOs
+        ? "Macintosh; Intel Mac OS X 10_15_7"
+        : "Windows NT 10.0; Win64; x64";
+  const platform = descriptor.platform === "ios"
+    ? "iPhone"
+    : descriptor.platform === "android"
+      ? "Linux armv8l"
+      : usesMacOs ? "MacIntel" : "Win32";
+  const osVersion = descriptor.platform === "ios"
+    ? [...descriptor.version, ...Array(Math.max(0, 3 - descriptor.version.length)).fill(0)].join(".")
+    : descriptor.platform === "android"
+      ? "13.0.0"
+      : usesMacOs ? "15.7.0" : "10.0";
+  const fullVersion = descriptor.family === "safari"
+    ? descriptor.version.join(".")
+    : `${browserMajorVersion}.0.0.0`;
   const httpIdentity = PROFILE_HTTP_IDENTITIES[normalizedProfile] || {
-    fullVersion: `${browserMajorVersion}.0.0.0`,
-    secChUa:
-      `"Chromium";v="${browserMajorVersion}", ` +
-      `"Not-A.Brand";v="24", "Google Chrome";v="${browserMajorVersion}"`,
+    fullVersion,
+    secChUa: descriptor.family === "edge"
+      ? `"Chromium";v="${browserMajorVersion}", "Microsoft Edge";v="${browserMajorVersion}"`
+      : `"Chromium";v="${browserMajorVersion}", "Not-A.Brand";v="24", "Google Chrome";v="${browserMajorVersion}"`,
   };
-  const platformToken = usesMacOs
-    ? "Macintosh; Intel Mac OS X 10_15_7"
-    : "Windows NT 10.0; Win64; x64";
-  const platform = usesMacOs ? "macOS" : "Windows";
-  const osVersion = usesMacOs ? "15.7.0" : "10.0";
-  const userAgentData = {
-    brands: parseBrands(httpIdentity.secChUa),
-    mobile: false,
-    platform,
-    architecture: "x86",
+  const chromium = descriptor.chromium;
+  const secChUa = chromium ? httpIdentity.secChUa : undefined;
+  const secChUaMobile = chromium ? (descriptor.mobile ? "?1" : "?0") : undefined;
+  const secChUaPlatform = chromium
+    ? `"${descriptor.platform === "android" ? "Android" : usesMacOs ? "macOS" : "Windows"}"`
+    : undefined;
+  const userAgentData = chromium ? {
+    brands: parseBrands(secChUa),
+    mobile: descriptor.mobile,
+    platform: descriptor.platform === "android" ? "Android" : usesMacOs ? "macOS" : "Windows",
+    architecture: descriptor.mobile ? "arm" : "x86",
     bitness: "64",
-    model: "",
+    model: descriptor.mobile ? "Pixel 7" : "",
     platformVersion: osVersion,
     uaFullVersion: httpIdentity.fullVersion,
-  };
+  } : null;
 
   return freezeIdentity({
     attemptId: normalizedAttemptId,
     profile: normalizedProfile,
-    browser: "chrome",
+    browser: descriptor.family,
     browserMajorVersion,
-    userAgent:
-      `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 ` +
-      `(KHTML, like Gecko) Chrome/${httpIdentity.fullVersion} Safari/537.36`,
-    secChUa: httpIdentity.secChUa,
-    secChUaMobile: "?0",
-    secChUaPlatform: `"${platform}"`,
+    userAgent: buildUserAgent(descriptor, platformToken, fullVersion),
+    secChUa,
+    secChUaMobile,
+    secChUaPlatform,
     userAgentData,
     acceptLanguage: normalizedAcceptLanguage,
     locale: normalizedLocale,
     languages: normalizedLanguages,
     timezoneId: normalizedTimezone,
-    os: usesMacOs ? "macos" : "windows",
+    os,
     osVersion,
-    platform: usesMacOs ? "MacIntel" : "Win32",
+    platform,
     screen: trait.screen,
     devicePixelRatio: trait.devicePixelRatio,
     hardwareConcurrency: trait.hardwareConcurrency,
@@ -199,12 +243,39 @@ export function createAttemptIdentity({
   });
 }
 
+export function browserHeadersForIdentity(identity) {
+  if (!identity) return {};
+  const headers = {
+    "user-agent": identity.userAgent,
+    "accept-language": identity.acceptLanguage,
+  };
+  if (identity.secChUa) headers["sec-ch-ua"] = identity.secChUa;
+  if (identity.secChUaMobile) headers["sec-ch-ua-mobile"] = identity.secChUaMobile;
+  if (identity.secChUaPlatform) headers["sec-ch-ua-platform"] = identity.secChUaPlatform;
+  return headers;
+}
+
 function parseBrands(secChUa) {
   const brands = [];
   for (const match of String(secChUa || "").matchAll(/"([^"]+)";v="([^"]+)"/g)) {
     brands.push(Object.freeze({ brand: match[1], version: match[2] }));
   }
   return brands;
+}
+
+function buildUserAgent(descriptor, platformToken, fullVersion) {
+  if (descriptor.family === "safari") {
+    const version = descriptor.version.join(".");
+    return descriptor.mobile
+      ? `Mozilla/5.0 (${platformToken}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${version} Mobile/15E148 Safari/604.1`
+      : `Mozilla/5.0 (${platformToken}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${version} Safari/605.1.15`;
+  }
+  if (descriptor.family === "firefox" || descriptor.family === "tor") {
+    return `Mozilla/5.0 (${platformToken}; rv:${descriptor.major}.0) Gecko/20100101 Firefox/${descriptor.major}.0`;
+  }
+  const edge = descriptor.family === "edge" ? ` Edg/${fullVersion}` : "";
+  const mobile = descriptor.mobile ? " Mobile" : "";
+  return `Mozilla/5.0 (${platformToken}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${fullVersion}${mobile} Safari/537.36${edge}`;
 }
 
 function normalizeLanguages(value, locale) {
@@ -245,8 +316,10 @@ function uuidFromDigest(digest) {
 function freezeIdentity(identity) {
   Object.freeze(identity.screen);
   Object.freeze(identity.languages);
-  Object.freeze(identity.userAgentData.brands);
-  Object.freeze(identity.userAgentData);
+  if (identity.userAgentData) {
+    Object.freeze(identity.userAgentData.brands);
+    Object.freeze(identity.userAgentData);
+  }
   return Object.freeze(identity);
 }
 

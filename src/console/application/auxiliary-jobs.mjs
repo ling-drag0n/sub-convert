@@ -8,6 +8,7 @@ import {
   normalizeProxyUrl,
 } from "../domain/job-policy.mjs";
 import { recordOperation, touchJob, transitionStage } from "../domain/job-state.mjs";
+import { updateJobMailIntegration } from "./integration-settings.mjs";
 import {
   fileExists,
   generateStrongPassword,
@@ -49,6 +50,7 @@ export function createAuxiliaryJobs({
       throw httpError(409, "邮箱登录检查点已丢失，请先重新登录");
     }
     await applyProxyUpdate(job, options);
+    if (!resumeAuthorization) await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
     mail.stop(job);
     sms.release(job, "idle");
     await resetRun(job, { preserveEnvironment: resumeAuthorization });
@@ -79,6 +81,7 @@ export function createAuxiliaryJobs({
       throw httpError(409, "邮箱登录检查点已丢失，请先重新登录");
     }
     await applyProxyUpdate(job, options);
+    if (!resumeAuthorization) await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
     mail.stop(job);
     sms.release(job, "idle");
     await resetRun(job, { preserveEnvironment: resumeAuthorization });
@@ -312,7 +315,12 @@ export function createAuxiliaryJobs({
 
   async function applyProxyUpdate(job, options) {
     if (!Object.hasOwn(options, "proxyUrl")) return;
-    job.proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    const proxyUrl = normalizeProxyUrl(options.proxyUrl);
+    if (proxyUrl === job.proxyUrl) return;
+    if (!job.resultSaved && job.loginCheckpointAvailable) {
+      throw httpError(409, "继续登录检查点需要保持原代理；请先重新授权，再修改代理");
+    }
+    job.proxyUrl = proxyUrl;
     await persistence.saveCredentials(job.email, job, job.scope);
   }
 
@@ -320,8 +328,6 @@ export function createAuxiliaryJobs({
     job.proxyRiskRetryCount = 0;
     job.proxyConnectionFailureCount = 0;
     job.proxyRiskRestarting = false;
-    job.proxySessionAttemptIds?.clear?.();
-    job.proxyAttemptParserTail = "";
     job.lastError = null;
     job.parserTail = "";
   }
@@ -344,4 +350,5 @@ function releaseEnvironment(job) {
   if (job.status === "resume_available") return;
   job.environmentAttemptId = null;
   job.environmentProfileId = null;
+  job.environmentProxyTemplate = null;
 }

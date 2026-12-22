@@ -45,6 +45,7 @@ test("resetRun 清理旧模式，取消排队中的 2FA 时使用 queuedMode", a
   assert.equal(resetJob.queuedMode, null);
   assert.equal(resetJob.environmentAttemptId, null);
   assert.equal(resetJob.environmentProfileId, null);
+  assert.equal(resetJob.environmentProxyTemplate, null);
 });
 
 test("resetRun 保留同一授权检查点的浏览器环境", async () => {
@@ -52,12 +53,14 @@ test("resetRun 保留同一授权检查点的浏览器环境", async () => {
   const job = createJob({
     environmentAttemptId: "environment-attempt-1",
     environmentProfileId: "browser-profile-1",
+    environmentProxyTemplate: "http://user:{sid}@proxy.fixture.test:8080",
   });
 
   await fixture.commands.resetRun(job, { preserveEnvironment: true });
 
   assert.equal(job.environmentAttemptId, "environment-attempt-1");
   assert.equal(job.environmentProfileId, "browser-profile-1");
+  assert.equal(job.environmentProxyTemplate, "http://user:{sid}@proxy.fixture.test:8080");
 });
 
 test("恢复检查点时保留有效短信订单并恢复为 number_acquired", async () => {
@@ -88,12 +91,14 @@ test("恢复检查点重试保留浏览器环境", async () => {
     status: "resume_available",
     environmentAttemptId: "environment-attempt-1",
     environmentProfileId: "browser-profile-1",
+    environmentProxyTemplate: "http://user:{sid}@proxy.fixture.test:8080",
   });
 
   await fixture.commands.retry(job);
 
   assert.equal(job.environmentAttemptId, "environment-attempt-1");
   assert.equal(job.environmentProfileId, "browser-profile-1");
+  assert.equal(job.environmentProxyTemplate, "http://user:{sid}@proxy.fixture.test:8080");
 });
 
 test("非恢复授权重试创建新的浏览器环境", async () => {
@@ -108,6 +113,28 @@ test("非恢复授权重试创建新的浏览器环境", async () => {
 
   assert.equal(job.environmentAttemptId, null);
   assert.equal(job.environmentProfileId, null);
+});
+
+test("恢复检查点显式切换代理时丢弃旧检查点并创建新授权", async () => {
+  const fixture = createFixture();
+  const job = createJob({
+    status: "resume_available",
+    proxyUrl: "http://old.proxy.fixture.test:8080",
+    environmentAttemptId: "environment-attempt-old",
+    environmentProfileId: "browser-profile-old",
+    environmentProxyTemplate: "http://user:{sid}@old.proxy.fixture.test:8080",
+  });
+
+  await fixture.commands.retry(job, {
+    proxyUrl: "http://new.proxy.fixture.test:8080",
+  });
+
+  assert.equal(job.proxyUrl, "http://new.proxy.fixture.test:8080/");
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  assert.equal(job.environmentProxyTemplate, null);
+  assert.equal(job.loginCheckpointAvailable, false);
+  assert.equal(fixture.calls.enqueues.at(-1)[1], "full");
 });
 
 test("仅邮箱更新保留完整水合的凭据，不隐式读取或回填旧值", async () => {
@@ -258,6 +285,32 @@ test("重新登录等待旧执行器停止后才提交新操作", async () => {
   assert.equal(job.child, null);
 });
 
+test("恢复检查点时忽略页面新邮件配置，保留原任务快照", async () => {
+  const fixture = createFixture();
+  const original = { source: "default", config: { method: "GET", url: "https://original.test", headers: {} } };
+  const job = createJob({
+    status: "resume_available", mailIntegration: original,
+    environmentAttemptId: "original-attempt", environmentProfileId: "chrome146",
+  });
+  await fixture.commands.retry(job, {
+    mailIntegration: { source: "personal", config: { method: "GET", url: "https://new.test", headers: {} } },
+  });
+  assert.equal(job.mailIntegration, original);
+  assert.equal(job.environmentAttemptId, "original-attempt");
+});
+
+test("新的完整授权使用显式邮件配置，未指定则继续保留任务快照", async () => {
+  const fixture = createFixture();
+  const original = { source: "default", config: { method: "GET", url: "https://original.test", headers: {} } };
+  const next = { source: "personal", config: { method: "GET", url: "https://new.test", headers: {} } };
+  const job = createJob({ status: "failed", mailIntegration: original });
+  await fixture.commands.retry(job, { mailIntegration: next });
+  assert.equal(job.mailIntegration, next);
+  job.status = "failed";
+  await fixture.commands.retry(job);
+  assert.equal(job.mailIntegration, next);
+});
+
 function createFixture({
   stopExecution = async (job) => { job.child?.kill("SIGTERM"); },
   ...overrides
@@ -340,6 +393,7 @@ function createJob(overrides = {}) {
     proxyConnectionFailureCount: 0,
     environmentAttemptId: null,
     environmentProfileId: null,
+    environmentProxyTemplate: null,
     proxyRiskRestarting: false,
     proxyAttemptParserTail: "",
     proxySessionAttemptIds: new Set(),
@@ -375,8 +429,7 @@ function createJob(overrides = {}) {
     attempt: 1,
     completedAt: null,
     autoRepairOperation: null,
-    autoRepairPendingAccountIds: [],
-    autoRepairPendingBackend: null,
+    sub2apiBindings: [],
     ...overrides,
   };
 }

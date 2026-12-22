@@ -1,4 +1,12 @@
 export async function saveDownloadResponse(response, fallbackName, documentRef = globalThis.document) {
+  if (!response.ok) {
+    const data = await response.json().catch((error) => {
+      if (error.name === "AbortError") throw error;
+      return null;
+    });
+    throw new Error(typeof data?.error === "string" ? data.error
+      : data?.error?.message || `下载失败：HTTP ${response.status}`);
+  }
   const blob = await response.blob();
   const objectUrl = URL.createObjectURL(blob);
   const link = documentRef.createElement("a");

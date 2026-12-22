@@ -11,11 +11,13 @@ await run([
   "test/database-adapters.mjs", "test/database-backends.mjs",
   "test/access-atomicity.mjs", "test/database-cli.mjs",
   "test/monitor-policy.mjs",
+  "test/integration-settings.mjs", "test/personal-settings.mjs", "test/personal-integrations.mjs",
   "test/sqlite-application.mjs", "test/production-console.mjs",
 ]);
 for (const filename of [
   "test/reference-browser.mjs", "test/authorization-settings-browser.mjs",
   "test/authorization-actions-browser.mjs", "test/admin-ui-browser.mjs",
+  "test/relogin-layout-browser.mjs",
 ]) await run([filename]);
 console.log("SQLite storage, HTTP, production and browser verification passed");
 

@@ -4,6 +4,7 @@ import test from "node:test";
 import { createSecretBox, loadMasterKey } from "../src/console/infrastructure/secret-box.mjs";
 import { createDatabaseJobPersistence } from "../src/console/infrastructure/database-job-persistence.mjs";
 import { createJobRecordStore } from "../src/console/infrastructure/job-record-store.mjs";
+import { createDatabaseFixture } from "./helpers/database-fixture.mjs";
 
 test("secret box encrypts values and authenticates AAD", () => {
   const box = createSecretBox(Buffer.alloc(32, 0x41));
@@ -55,15 +56,59 @@ test("database persistence inserts scoped encrypted job and credentials", async 
   await assert.rejects(() => persistence.loadCredentials("a@example.com"), /scope is required/);
 });
 
+test("历史任务发出前按工作区一次核对已发布结果，拒绝删除、替换和跨区快照", async (t) => {
+  const fixture = await createDatabaseFixture(t);
+  const scope = "key:private";
+  const jobs = new Map();
+  const selected = ["a", "b"].map((id) => ({
+    id, scope, email: `${id}@example.test`, workspaceId: "space", status: "completed",
+    resultSaved: true, resultOperationId: `version-${id}`, outputPath: `result-${id}.json`,
+  }));
+  let reads = 0;
+  const database = {
+    async query(text, params) {
+      if (/^\s*SELECT/i.test(text)) {
+        reads += 1;
+        assert.deepEqual(params, [scope, "a", "b"]);
+      }
+      return fixture.database.query(text, params);
+    },
+    transaction: fixture.database.transaction.bind(fixture.database),
+  };
+  const persistence = createDatabaseJobPersistence({
+    jobs, secrets: createSecretBox(fixture.masterKey), recordStore: createJobRecordStore({ database }),
+  });
+  for (const job of [...selected].reverse()) await persistence.insert({ ...job });
+  assert.equal(await persistence.resultsCurrent(selected), true);
+  assert.equal(reads, 1);
+  jobs.set("a", { ...selected[0], deleted: true });
+  assert.equal(await persistence.resultsCurrent(selected), false);
+  jobs.clear();
+  for (const change of [{ resultSaved: false }, { resultOperationId: "new" },
+    { outputPath: "other.json" }, { workspaceId: "other" }, { email: "other@example.test" }]) {
+    await persistence.saveMetadata({ ...selected[0], ...change });
+    assert.equal(await persistence.resultsCurrent(selected), false);
+  }
+  await persistence.saveMetadata({ ...selected[0] });
+  assert.equal(await persistence.resultsCurrent(selected), true);
+  await persistence.remove(["a"], scope);
+  assert.equal(await persistence.resultsCurrent(selected), false);
+  await persistence.insert({ ...selected[0], scope: "key:other" });
+  assert.equal(await persistence.resultsCurrent(selected), false);
+  const previous = reads;
+  assert.equal(await persistence.resultsCurrent([selected[0], { ...selected[1], scope: "key:other" }]), false);
+  assert.equal(reads, previous);
+});
+
 test("database pagination binds filters, limit and offset exactly once", async () => {
   const calls = [];
   const db = {
     async query(text, values) {
       calls.push({ text: String(text), values });
-      if (String(text).includes("COUNT(*) OVER")) return { rows: [], rowCount: 0 };
       if (String(text).includes("COUNT(*) AS total")) {
-        return { rows: [{ total: 0, active: 0, queued: 0, completed: 0 }], rowCount: 1 };
+        return { rows: [{ total: 100, active: 0, queued: 0, completed: 0 }], rowCount: 1 };
       }
+      if (String(text).includes("ORDER BY updated_at")) return { rows: [], rowCount: 0 };
       return { rows: [], rowCount: 0 };
     },
     async transaction() { throw new Error("unused"); },
@@ -78,19 +123,25 @@ test("database pagination binds filters, limit and offset exactly once", async (
   assert.deepEqual(pageCall.values, ["key:key-1", "a@example.com", 20, 40]);
   const summaryCall = calls.find((call) => call.text.includes("COUNT(*) AS total"));
   assert.deepEqual(summaryCall.values, ["key:key-1", "a@example.com"]);
+  assert.equal(calls.filter((call) => call.text.includes("COUNT(*) AS total")).length, 1);
+  assert.equal(calls.filter((call) => call.text.includes("ORDER BY updated_at")).length, 1);
+  assert.equal(calls.some((call) => call.text.includes("COUNT(*) OVER")), false);
 });
 
 test("database pagination clamps an out-of-range page to the last page", async () => {
   let pageCalls = 0;
+  let summaryCalls = 0;
   const db = {
     async query(text, values) {
       const sql = String(text);
       if (sql.includes("COUNT(*) AS total")) {
+        summaryCalls += 1;
+        assert.deepEqual(values, ["key:key-1"]);
         return { rows: [{ total: 1, active: 0, queued: 0, completed: 1 }], rowCount: 1 };
       }
-      if (sql.includes("COUNT(*) OVER")) {
+      if (sql.includes("ORDER BY updated_at")) {
         pageCalls += 1;
-        if (pageCalls === 1) return { rows: [], rowCount: 0 };
+        assert.deepEqual(values, ["key:key-1", 20, 0]);
         return {
           rows: [{
             id: "job-1",
@@ -100,10 +151,6 @@ test("database pagination clamps an out-of-range page to the last page", async (
             created_at: "2026-12-06T00:00:00.000Z",
             updated_at: "2026-12-06T00:00:00.000Z",
             view: { resultSaved: true },
-            total_count: 1,
-            active_count: 0,
-            queued_count: 0,
-            completed_count: 1,
           }],
           rowCount: 1,
         };
@@ -120,7 +167,8 @@ test("database pagination clamps an out-of-range page to the last page", async (
   const result = await persistence.query("key:key-1", 99);
   assert.equal(result.pagination.page, 1);
   assert.equal(result.jobs[0].id, "job-1");
-  assert.equal(pageCalls, 2);
+  assert.equal(summaryCalls, 1);
+  assert.equal(pageCalls, 1);
 });
 
 test("database reads do not recover auxiliary result files or write metadata", async () => {

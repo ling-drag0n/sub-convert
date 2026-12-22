@@ -198,9 +198,15 @@ function parseDelimitedLogin(input, onError = () => {}) {
   if (!a) return;
   const c = i.shift() || "",
     u = i.shift() || "",
+    r = i.shift() || "",
     d = normalizeVerificationCode(u);
   if (u && !d) {
     onError("2FA 验证码必须是 6 位数字");
+    return null;
+  }
+  const m = r ? normalizeInboxUrl(r, o) : "";
+  if (r && !m) {
+    onError(/^https?:\/\//i.test(r) ? "邮箱收件箱链接必须是 HTTPS URL" : "邮箱收件箱链接无效");
     return null;
   }
   const f = normalizeVerificationCode(c),
@@ -212,7 +218,7 @@ function parseDelimitedLogin(input, onError = () => {}) {
     mfaCode: d || f,
     mfaLookupCode: "",
     emailCode: "",
-    inboxUrl: "",
+    inboxUrl: m,
     authMode: PASSWORD_MFA_MODE
   };
 }
@@ -298,7 +304,12 @@ function parseLoginObject(input, onError = () => {}) {
   } else w = resolveLoginMode("", y);
   const x = normalizeVerificationCode(loginText(input.otp_code, input.otpCode, input.verification_code, input.verificationCode, input.credentials?.otp_code, input.credentials?.otpCode, input.credentials?.verification_code, input.credentials?.verificationCode));
   let C = normalizeVerificationCode(loginText(input.email_code, input.emailCode, input.email_otp_code, input.emailOtpCode, input.credentials?.email_code, input.credentials?.emailCode, input.credentials?.email_otp_code, input.credentials?.emailOtpCode, s?.emailCode));
-  if (!S && x && !y && !g && !m && (w = PASSWORD_MFA_MODE), [PASSWORD_MODE, PASSWORD_MFA_MODE].includes(w) && x) {
+  if (!S) {
+    if (d) w = PASSWORD_MFA_MODE;
+    else if (y || C) w = EMAIL_OTP_MODE;
+    else w = PASSWORD_MFA_MODE;
+  }
+  if ([PASSWORD_MODE, PASSWORD_MFA_MODE].includes(w) && x) {
     if (m && m !== x) {
       onError("同一账号包含冲突的 2FA 验证码");
       return;
@@ -306,7 +317,6 @@ function parseLoginObject(input, onError = () => {}) {
     m ||= x;
   }
   w === EMAIL_OTP_MODE && !C && (C = x);
-  S || (y || C ? w = EMAIL_OTP_MODE : w = PASSWORD_MFA_MODE);
   const q = loginText(input.account_id, input.chatgpt_account_id, input.workspace_id, input.credentials?.account_id, input.credentials?.chatgpt_account_id),
     L = !!(input.access_token || input.refresh_token || input.id_token || input.credentials?.access_token || input.credentials?.refresh_token);
   return {
@@ -318,6 +328,7 @@ function parseLoginObject(input, onError = () => {}) {
     emailCode: C,
     inboxUrl: y,
     authMode: w,
+    ...(o ? { authModeExplicit: true } : {}),
     accountId: q,
     raw: L ? input : undefined
   };
@@ -663,7 +674,11 @@ function finalizeLabeledLogin(e, t, n, o, i = "") {
     const S = !!(u || d || f),
       w = !!(g || p);
     let x = h;
-    if (!x && S !== w && (x = S ? PASSWORD_MFA_MODE : EMAIL_OTP_MODE), !x) {
+    if (!x) {
+      if (S) x = PASSWORD_MFA_MODE;
+      else if (w) x = EMAIL_OTP_MODE;
+    }
+    if (!x) {
       a("“验证码”标签存在歧义，请明确使用“2FA 验证码”或“邮箱验证码”");
       return;
     }
@@ -686,15 +701,11 @@ function finalizeLabeledLogin(e, t, n, o, i = "") {
   }
   const b = !!(u || d || f),
     m = !!(g || p);
-  if (!h && b && m) {
-    a("同一标签记录同时包含密码/2FA 与邮箱验证码字段，请拆分记录或明确保留一种登录模式");
-    return;
-  }
   if (!b && !m && h !== EMAIL_OTP_MODE) {
     a("标签记录只包含邮箱，缺少密码、2FA、邮箱验证码或收件箱链接");
     return;
   }
-  h ||= m ? EMAIL_OTP_MODE : PASSWORD_MFA_MODE;
+  h ||= u ? PASSWORD_MFA_MODE : m ? EMAIL_OTP_MODE : PASSWORD_MFA_MODE;
   const _ = loginText(s.accountId);
   if (_ && loginUtf8Length(_) > 256) {
     a("账号 ID 长度超过限制");
@@ -709,6 +720,7 @@ function finalizeLabeledLogin(e, t, n, o, i = "") {
     emailCode: p,
     inboxUrl: g,
     authMode: h,
+    ...(i || s.authMode ? { authModeExplicit: true } : {}),
     accountId: _,
     sourceName: t,
     sourcePath: `$line[${e.lineIndex}]`
@@ -829,6 +841,7 @@ function findLoginConflicts(e, t, n) {
     let c = o.get(s);
     c || (c = new Map(), o.set(s, c));
     for (const u of MERGEABLE_LOGIN_FIELDS) {
+      if (u === "authMode" && !a.authModeExplicit) continue;
       const d = typeof a?.[u] == "string" ? a[u].trim() : "";
       if (!d) continue;
       let f = c.get(u);
@@ -853,8 +866,14 @@ function deduplicateLoginCandidates(e) {
       d = i?.emailCode || n.emailCode || "",
       f = i?.inboxUrl || n.inboxUrl || "",
       p = resolveLoginMode(i?.authMode || n.authMode, f);
-    let g;
-    p === EMAIL_OTP_MODE && f ? g = EMAIL_OTP_MODE : p === ONLINE_MFA_MODE ? g = ONLINE_MFA_MODE : s || c || a ? g = PASSWORD_MFA_MODE : f || d ? g = EMAIL_OTP_MODE : g = p;
+    const explicitMode = i?.authModeExplicit ? i.authMode : n.authModeExplicit ? n.authMode : "";
+    let mode;
+    if (explicitMode) mode = explicitMode;
+    else if (p === ONLINE_MFA_MODE) mode = ONLINE_MFA_MODE;
+    else if (a) mode = PASSWORD_MFA_MODE;
+    else if (f || d) mode = EMAIL_OTP_MODE;
+    else if (s || c) mode = PASSWORD_MFA_MODE;
+    else mode = p;
     t.set(o, {
       uid: `relogin:${o}`,
       email: o,
@@ -864,7 +883,8 @@ function deduplicateLoginCandidates(e) {
       mfaLookupCode: u,
       emailCode: d,
       inboxUrl: f,
-      authMode: g,
+      authMode: mode,
+      ...(explicitMode ? { authModeExplicit: true } : {}),
       accountId: i?.accountId || n.accountId || "",
       raw: undefined,
       sourceName: i?.sourceName || n.sourceName || "pasted-data",
@@ -961,7 +981,8 @@ function parseReloginInput(input, sourceName = "pasted-data", options = {}) {
   const u = findLoginConflicts(i, sourceName, a),
     d = deduplicateLoginCandidates(u).map(f => c ? {
       ...f,
-      authMode: c
+      authMode: c,
+      authModeExplicit: true
     } : f);
   !d.length && !a.length && a.push({
     sourceName: sourceName,
@@ -991,6 +1012,15 @@ function serializeLoginCandidate(candidate) {
   if (t === PASSWORD_MODE) return `${candidate.email}----${candidate.password}----`;
   if (t === ONLINE_MFA_MODE) return `${candidate.email}----${candidate.password}----`;
   const n = normalizeVerificationCode(candidate?.mfaCode);
+  if (candidate?.inboxUrl) {
+    return [
+      candidate.email,
+      candidate.password,
+      candidate.mfaSecret || "",
+      n,
+      candidate.inboxUrl
+    ].join("----");
+  }
   return `${candidate.email}----${candidate.password}----${candidate.mfaSecret || n}${n && candidate?.mfaSecret ? `----${n}` : ""}`;
 }
 function isReloginFailurePayload(payload) {

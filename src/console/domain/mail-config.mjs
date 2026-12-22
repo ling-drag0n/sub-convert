@@ -39,8 +39,11 @@ export function normalizeMailRequestConfig(value) {
     headers[name] = text;
   }
   const url = String(config.url || "").trim();
-  if (method === "POST" && !validMailUrl(url)) {
-    throw httpError(400, "POST 邮件接码模式必须配置有效的 HTTP 或 HTTPS 请求 URL");
+  if ((url || method === "POST") && !validMailUrl(url)) {
+    throw httpError(400, "邮件接码模式必须配置有效的 HTTP 或 HTTPS 请求 URL");
+  }
+  if (url && (new URL(url).username || new URL(url).password)) {
+    throw httpError(400, "邮件接码 URL 不接受内嵌账号密码，请使用请求头");
   }
   return { method, url: validMailUrl(url) ? url : null, headers };
 }

@@ -1,8 +1,9 @@
 // 来源指纹见 ../../reference/provenance.json；此模块是独立维护的产品源码。
 import { createRequestPacer } from "../lib/request-pacer.mjs";
-import { EMAIL_OTP_MODE, ONLINE_MFA_MODE, PASSWORD_MFA_MODE, PASSWORD_MODE, PHONE_CHANNELS, isReloginFailurePayload, normalizePhoneNumber, normalizePhoneVerificationCode, normalizeVerificationCode, resolveLoginMode } from "../domain/relogin-input.mjs";
+import { ONLINE_MFA_MODE, PASSWORD_MFA_MODE, PASSWORD_MODE, PHONE_CHANNELS, isReloginFailurePayload, normalizePhoneNumber, normalizePhoneVerificationCode, normalizeVerificationCode, resolveLoginMode } from "../domain/relogin-input.mjs";
 import { normalizeReloginError } from "../domain/relogin-errors.mjs";
 import { studioFetch as fetch } from "../../api/studio-client.mjs";
+import { normalizeAuthorizationMode } from "../../../../shared/authorization-mode.mjs";
 const RELOGIN_ENDPOINT = "/api/v1/relogin";
 const defaultReloginPacer = createRequestPacer();
 let pageClientId;
@@ -117,6 +118,7 @@ async function requestRelogin(body, options = {}) {
 }
 async function startRelogin(candidate, options = {}) {
   const n = resolveLoginMode(candidate?.authMode, candidate?.inboxUrl),
+    authorizationMode = normalizeAuthorizationMode(options.authorizationMode),
     o = options.startPacer || defaultReloginPacer,
     i = Date.now(),
     a = n === ONLINE_MFA_MODE ? normalizeVerificationCode(candidate.mfaLookupCode) : [PASSWORD_MODE, PASSWORD_MFA_MODE].includes(n) ? normalizeVerificationCode(candidate.mfaCode) : "",
@@ -127,15 +129,18 @@ async function startRelogin(candidate, options = {}) {
       password: [PASSWORD_MODE, PASSWORD_MFA_MODE, ONLINE_MFA_MODE].includes(n) ? candidate.password : undefined,
       mfa_secret: [PASSWORD_MODE, PASSWORD_MFA_MODE].includes(n) && candidate.mfaSecret || undefined,
       mfa_code: n === ONLINE_MFA_MODE ? normalizeVerificationCode(candidate.mfaLookupCode) || undefined : [PASSWORD_MODE, PASSWORD_MFA_MODE].includes(n) && normalizeVerificationCode(candidate.mfaCode) || undefined,
-      inbox_url: n === EMAIL_OTP_MODE ? candidate.inboxUrl : undefined,
+      inbox_url: candidate.inboxUrl || undefined,
       account_id: candidate.accountId || undefined,
+      proxy_url: options.proxyUrl || null,
+      integrations: options.integrations || undefined,
+      authorization_mode: authorizationMode,
       ...(candidate.phoneBindingMode || options.phoneBindingMode ? {
         phone_binding_mode: candidate.phoneBindingMode || options.phoneBindingMode
       } : {})
     }, {
       ...options,
       onRatePolicy: options.rateAware ? o.policy : undefined,
-      sensitiveValues: [candidate.email, candidate.password, candidate.mfaSecret, candidate.mfaCode, candidate.mfaLookupCode, candidate.emailCode, candidate.inboxUrl]
+      sensitiveValues: [candidate.email, candidate.password, candidate.mfaSecret, candidate.mfaCode, candidate.mfaLookupCode, candidate.emailCode, candidate.inboxUrl, options.proxyUrl]
     }),
     c = await (options.rateAware ? o.run(s, {
       signal: options.signal,
@@ -150,7 +155,7 @@ async function startRelogin(candidate, options = {}) {
       }
     }) : s());
   if (c?.status === "challenge_required" && c?.challenge?.id) return c;
-  if (!c?.credential?.access_token || !c?.credential?.refresh_token || !c?.credential?.id_token) throw new Error("重登响应缺少完整 OAuth 凭据");
+  validateReloginResult(c, authorizationMode);
   return c;
 }
 async function resumeEmailCode(challengeId, code, options = {}) {
@@ -159,13 +164,14 @@ async function resumeEmailCode(challengeId, code, options = {}) {
   const i = await requestRelogin({
     action: "resume",
     challenge_id: String(challengeId || ""),
-    email_code: o
+    email_code: o,
+    authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
   }, {
     ...options,
     sensitiveValues: [challengeId, o]
   });
   if (i?.status === "challenge_required" && i?.challenge?.id) return i;
-  if (!i?.credential?.access_token || !i?.credential?.refresh_token || !i?.credential?.id_token) throw new Error("重登响应缺少完整 OAuth 凭据");
+  validateReloginResult(i, normalizeAuthorizationMode(options.authorizationMode));
   return i;
 }
 async function resumePhoneChallenge(challengeId, type, input, options = {}) {
@@ -182,7 +188,8 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
       challenge_id: String(challengeId || ""),
       challenge_type: "phone_number",
       phone_number: u,
-      phone_channel: d
+      phone_channel: d,
+      authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
     };
     s.push(u);
   } else if (i === "phone_otp") {
@@ -192,7 +199,8 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
       action: "resume",
       challenge_id: String(challengeId || ""),
       challenge_type: "phone_otp",
-      phone_code: u
+      phone_code: u,
+      authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
     };
     s.push(u);
   } else throw new Error("不支持的手机号验证挑战");
@@ -201,7 +209,7 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
     sensitiveValues: s
   });
   if (c?.status === "challenge_required" && c?.challenge?.id) return c;
-  if (!c?.credential?.access_token || !c?.credential?.refresh_token || !c?.credential?.id_token) throw new Error("重登响应缺少完整 OAuth 凭据");
+  validateReloginResult(c, normalizeAuthorizationMode(options.authorizationMode));
   return c;
 }
 async function cancelReloginChallenge(challengeId, options = {}) {
@@ -215,4 +223,78 @@ async function cancelReloginChallenge(challengeId, options = {}) {
     timeoutMs: options.timeoutMs || 1e4
   }));
 }
-export { cancelReloginChallenge, getPageClientId, readReloginResponse, resumeEmailCode, resumePhoneChallenge, startRelogin };
+async function switchReloginWorkspace(jobId, workspaceId, options = {}) {
+  const normalizedJobId = String(jobId || "").trim();
+  const normalizedWorkspaceId = String(workspaceId || "").trim();
+  if (!normalizedJobId) throw new Error("空间切换缺少原重登任务标识");
+  if (!normalizedWorkspaceId) throw new Error("空间切换缺少工作区标识");
+  const response = await requestRelogin({
+    action: "workspace",
+    job_id: normalizedJobId,
+    workspace_id: normalizedWorkspaceId,
+    proxy_url: options.proxyUrl || undefined,
+    integrations: options.integrations || undefined,
+    authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
+  }, {
+    ...options,
+    sensitiveValues: [
+      normalizedJobId,
+      normalizedWorkspaceId,
+      options.proxyUrl
+    ]
+  });
+  if (response?.status === "challenge_required" && response?.challenge?.id) {
+    return response;
+  }
+  if (String(response?.workspace_id || "").trim() !== normalizedWorkspaceId) {
+    throw new Error("工作区切换响应与请求目标不一致");
+  }
+  validateReloginResult(response, normalizeAuthorizationMode(options.authorizationMode));
+  return response;
+}
+function validateReloginResult(response, expectedMode = "oauth") {
+  const mode = normalizeAuthorizationMode(
+    response?.authorization_mode || response?.authorizationMode || expectedMode
+  );
+  if (mode !== expectedMode) {
+    throw new Error(`重登响应授权方式不一致：请求 ${expectedMode}，响应 ${mode}`);
+  }
+  if (mode === "web") {
+    const bundle = response?.web_session;
+    const session = bundle?.session;
+    const sessionToken = session?.accessToken || session?.access_token
+      || session?.credentials?.access_token || session?.credentials?.accessToken
+      || session?.tokens?.access_token || session?.tokens?.accessToken;
+    if (
+      !response?.credential?.access_token ||
+      bundle?.type !== "chatgpt-web-session" ||
+      bundle?.authorization_mode !== "web" ||
+      !session || typeof session !== "object" || Array.isArray(session) ||
+      !Object.keys(session).length || !Array.isArray(bundle.cookies) ||
+      sessionToken !== response.credential.access_token ||
+      bundle.credentials?.access_token !== response.credential.access_token ||
+      ["refresh_token", "refreshToken", "id_token", "idToken"].some((key) => response.credential[key])
+    ) {
+      throw new Error("重登响应缺少完整 Web Session");
+    }
+    return response;
+  }
+  if (
+    !response?.credential?.access_token ||
+    !response?.credential?.refresh_token ||
+    !response?.credential?.id_token
+  ) {
+    throw new Error("重登响应缺少完整 OAuth 凭据");
+  }
+  return response;
+}
+export {
+  cancelReloginChallenge,
+  getPageClientId,
+  readReloginResponse,
+  resumeEmailCode,
+  resumePhoneChallenge,
+  startRelogin,
+  switchReloginWorkspace,
+  validateReloginResult
+};

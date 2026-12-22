@@ -10,10 +10,12 @@ import { readConsoleConfig } from "./config.mjs";
 import { createJobLocks } from "./application/job-locks.mjs";
 import { createJobService } from "./application/job-service.mjs";
 import { createInputParser } from "./application/input-parser.mjs";
+import { createIntegrationSettings } from "./application/integration-settings.mjs";
 import { createJobOutcomes } from "./application/job-outcomes.mjs";
 import { createMailAutomation } from "./application/mail-automation.mjs";
 import { createSmsAutomation } from "./application/sms-automation.mjs";
 import { createSub2ApiService } from "./application/sub2api-service.mjs";
+import { createProxyPoolProbe } from "./application/proxy-pool-probe.mjs";
 import { createJobRepository } from "./infrastructure/job-repository.mjs";
 import { createDatabaseMonitorStore } from "./infrastructure/database-monitor-store.mjs";
 import { createDatabaseJobPersistence } from "./infrastructure/database-job-persistence.mjs";
@@ -21,8 +23,9 @@ import { createJobRecordStore } from "./infrastructure/job-record-store.mjs";
 import { createAccessStore } from "./infrastructure/access-store.mjs";
 import { createDatabase, readDatabaseConfig } from "./infrastructure/database.mjs";
 import { createSecretBox, loadMasterKey } from "./infrastructure/secret-box.mjs";
-import { createMailboxFetch } from "./infrastructure/mailbox-fetch.mjs";
+import { createIntegrationFetch } from "./infrastructure/integration-fetch.mjs";
 import { createProtocolRunner } from "./infrastructure/protocol-runner.mjs";
+import { createProtocolCapacity } from "./infrastructure/protocol-capacity.mjs";
 import { closeHttpServer, consoleUrls, listen } from "./infrastructure/http-server.mjs";
 import { createConsoleHttpHandler } from "./http/console-handler.mjs";
 import { createConsoleApi, consoleFeatures } from "./http/console-api.mjs";
@@ -31,6 +34,8 @@ import { newSmsState, normalizeProxyUrl, restoredSmsState, sanitizeJob } from ".
 import { validMailUrl } from "./domain/mail-config.mjs";
 import { isActiveStatus } from "./domain/job-state.mjs";
 import { DirectTlsProfileCatalog } from "../tls-transport.mjs";
+import { createPromotionService } from "./application/promotion-service.mjs";
+import { createPromotionClient } from "./infrastructure/promotion-client.mjs";
 
 // 每个实例拥有独立状态与资源；创建时不监听端口、不运行任务、不启动计时器。
 export async function createConsoleApplication(options = {}) {
@@ -41,6 +46,7 @@ export async function createConsoleApplication(options = {}) {
   const repository = createJobRepository({ outputRoot: config.outputRoot });
   const secrets = options.secretBox || createSecretBox(await loadMasterKey({ env, key: options.masterKey }));
   const tlsProfileCatalog = options.fingerprintCatalog || new DirectTlsProfileCatalog();
+  const protocolCapacity = options.protocolCapacity || createProtocolCapacity({ env });
   let backendUnavailable = false;
   let admission;
   const database = options.database || createDatabase({
@@ -50,7 +56,7 @@ export async function createConsoleApplication(options = {}) {
       backendUnavailable = true;
       tasks.pause();
       // 不在出错查询里等待会再次写库的收尾，避免故障清理递归死锁。
-      void Promise.allSettled([admission?.close(), sub2api.close(), studio?.close(), tasks.close()]);
+      void Promise.allSettled([admission?.close(), sub2api.close(), studio?.close(), tasks.close(), proxyProbe.close(), promotions.close(), protocolCapacity.close()]);
     },
   });
   const accessStore = createAccessStore({ database });
@@ -62,9 +68,14 @@ export async function createConsoleApplication(options = {}) {
     fingerprintProfiles: () => tlsProfileCatalog.list(),
   });
   const fingerprints = Object.freeze({
-    select: () => access.selectFingerprintProfile({
+    select: (options = {}) => access.selectFingerprintProfile({
       random: options.fingerprintRandom || Math.random,
+      excludeProfile: options.excludeProfile || null,
     }),
+  });
+  const integrations = createIntegrationSettings({ getSettings: () => access.getSettings() });
+  const proxyProbe = options.proxyProbe || createProxyPoolProbe({
+    getProfiles: () => tlsProfileCatalog.list(),
   });
   let lifecycle = "created";
   let closing = false;
@@ -76,15 +87,16 @@ export async function createConsoleApplication(options = {}) {
   let handle = null;
   let studio = null;
   let address = null;
+  let capacityLogSignature = "";
   const isClosing = () => closing || lifecycle === "closed";
   const mail = createMailAutomation({
     submitCode: (...args) => tasks.submitMail(...args),
-    fetchForJob: (_job, configured) => createMailboxFetch({
-      trustedUrl: configured ? access.getSettings().integrations.mail?.url : "",
+    fetchForRequest: ({ source, configured, url }) => options.integrationFetchImpl || createIntegrationFetch({
+      trustedUrl: configured && source === "default" ? url : "",
     }),
   });
   const input = createInputParser({
-    getMailRequestConfig: mail.getConfig, validateMailApiUrl: validMailUrl, loginTotpSecret: LOGIN_TOTP_SECRET,
+    validateMailApiUrl: validMailUrl, loginTotpSecret: LOGIN_TOTP_SECRET,
   });
   const persistence = createDatabaseJobPersistence({
     jobs, outputRoot: config.outputRoot, repository,
@@ -97,11 +109,13 @@ export async function createConsoleApplication(options = {}) {
     persistence, withLock: locks.run,
     submitInputLocked: (...args) => tasks.submitAutomationLocked(...args),
     providerOptions: config.smsProviderOptions,
+    personalFetchImpl: options.integrationFetchImpl,
     pollIntervalMs: config.smsPollIntervalMs, timeoutMs: config.smsPollTimeoutMs,
   });
   const tasks = createJobService({
-    jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access, fingerprints,
+    jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access, fingerprints, integrations,
     networkCount: (scope) => admission?.count(scope) || 0,
+    getProtocolCapacity: (options) => protocolCapacity.snapshot(options),
     runner: createProtocolRunner({
       spawnImpl: options.spawnImpl,
       terminateImpl: options.terminateProtocolProcess,
@@ -117,16 +131,22 @@ export async function createConsoleApplication(options = {}) {
     withLock: tasks.withLock,
     relogin: (job, body, context) => tasks.relogin(job, body, monitorPrincipal, context),
     async *iterate() {
-      for (let page = 1, pages = 1; page <= pages; page += 1) {
-        const result = await persistence.query(monitorPrincipal.scope, page);
-        pages = result.pagination.totalPages;
-        for (const job of result.jobs) yield await tasks.get(job.id, monitorPrincipal);
-      }
+      let afterId = "";
+      let rows;
+      do {
+        rows = await persistence.scanIds(monitorPrincipal.scope, afterId);
+        for (const row of rows) {
+          try { yield await tasks.get(row.id, monitorPrincipal); }
+          catch (error) { if (error.status !== 404) throw error; }
+        }
+        afterId = rows.at(-1)?.id || afterId;
+      } while (rows.length === 200);
     },
   };
   const sub2api = createSub2ApiService({
     config, tasks: monitorTasks, persistence, outcomes, isClosing,
     fetchImpl: options.fetchImpl,
+    personalFetchImpl: options.integrationFetchImpl,
     runBackgroundNetwork: async (operation) => admission.run({
       principal: await access.checkScope(monitorPrincipal.scope, "sub2api_upload"),
       module: "sub2api_upload", operation,
@@ -144,26 +164,27 @@ export async function createConsoleApplication(options = {}) {
     env, access, admission, fetchImpl: options.fetchImpl,
     loadMfaSecret: async (email, principal) => (await persistence.loadCredentials(email, principal.scope)).totpSecret || null,
   });
+  const promotions = createPromotionService({
+    tasks, outcomes, persistence, access, admission, fingerprints,
+    client: options.promotionClient || createPromotionClient(),
+  });
   let reconcileTimer;
-  let appliedMailConfig;
   let appliedMonitorConfig;
-  function applyMailConfig() {
-    const value = access.getSettings().integrations.mail || {};
-    const serialized = JSON.stringify(value);
-    if (serialized !== appliedMailConfig) {
-      mail.configure(value);
-      appliedMailConfig = serialized;
-    }
-  }
+  let monitorConfigApply = Promise.resolve();
   async function applyMonitorConfig() {
-    const settings = access.getSettings();
-    const value = settings.integrations.sub2api;
-    const enabled = value?.monitorEnabled === true && settings.policies.sub2api_upload !== "off";
-    const serialized = JSON.stringify({ enabled, config: value });
-    if (serialized !== appliedMonitorConfig) {
-      await sub2api.configure({ enabled, config: value });
-      appliedMonitorConfig = serialized;
-    }
+    const run = monitorConfigApply.then(async () => {
+      const settings = access.getSettings();
+      const value = settings.integrations.sub2api;
+      const enabled = value?.monitorEnabled === true && settings.policies.sub2api_upload !== "off";
+      const serialized = JSON.stringify({ enabled, config: value });
+      if (serialized !== appliedMonitorConfig) {
+        appliedMonitorConfig = undefined;
+        await sub2api.configure({ enabled, config: value });
+        appliedMonitorConfig = serialized;
+      }
+    });
+    monitorConfigApply = run.catch(() => {});
+    return run;
   }
   const unsubscribe = access.subscribe(async (reason) => {
     if (reason?.scope && (reason.rotate || reason.revoked)) {
@@ -171,9 +192,11 @@ export async function createConsoleApplication(options = {}) {
       // cancelScope 同步失效运行代次，然后才等待锁内清理。
       await tasks.cancelScope(reason.scope);
     }
-    applyMailConfig();
-    await applyMonitorConfig();
-    await Promise.all([tasks.reconcile(), admission.reconcile()]);
+    try {
+      await applyMonitorConfig();
+    } finally {
+      await Promise.all([tasks.reconcile(), admission.reconcile()]);
+    }
   });
 
   function dispose() {
@@ -184,7 +207,7 @@ export async function createConsoleApplication(options = {}) {
       unsubscribe();
       const httpClosed = closeHttpServer(server);
       const results = await Promise.allSettled([
-        sub2api.close(), mail.close(), sms.close(), studio?.close(), admission.close(),
+        sub2api.close(), mail.close(), sms.close(), studio?.close(), admission.close(), proxyProbe.close(), promotions.close(), protocolCapacity.close(),
       ]);
       results.push(...await Promise.allSettled([tasks.close()]));
       results.push(...await Promise.allSettled([persistence.close(), web?.close(), httpClosed]));
@@ -210,16 +233,19 @@ export async function createConsoleApplication(options = {}) {
       try {
         await database.start();
         await access.initialize();
-        applyMailConfig();
         web = await createWebServer({ root: config.webRoot, production: config.production, hmrPort: config.hmrPort });
         if (isClosing()) throw lifecycleError();
         studio = createStudioCompat({
           readJson, sendJson, withEmailJobLock: tasks.withLock, access,
           startStudio: tasks.startStudio,
+          startWorkspace: tasks.startWorkspace,
           submitJobInput: tasks.submitLocked, cancelJob: tasks.cancelStudio,
           publicJob: tasks.present, network, sanitize: redactSensitive,
         });
-        const api = createConsoleApi({ access, tasks, sms, sub2api, outcomes, studio, admission });
+        const api = createConsoleApi({
+          access, tasks, sms, sub2api, outcomes, studio, admission, proxyProbe,
+          integrations, promotions,
+        });
         handle = createConsoleHttpHandler({
           web, host: config.host, port: config.port, sendJson,
           handleApi: (req, res, url) => {
@@ -236,10 +262,29 @@ export async function createConsoleApplication(options = {}) {
         server = http.createServer(handle);
         await repository.ensureRoot();
         await sub2api.initialize();
-        await applyMonitorConfig();
+        try {
+          await applyMonitorConfig();
+        } catch (error) {
+          if (error.code !== "sub2api_monitor_config_failed") throw error;
+          // 巡检状态写入失败只暂停巡检，保留管理入口供修复存储后重新保存配置。
+          if (options.logStartup !== false) console.error(`[monitor] ${error.message}`);
+        }
         await persistence.restore();
+        await promotions.recover();
         if (isClosing()) throw lifecycleError();
         address = await listen(server, config.port, config.host);
+        if (isClosing()) throw lifecycleError();
+        await protocolCapacity.start(() => {
+          tasks.schedule();
+          const state = protocolCapacity.snapshot({
+            configuredLimit: access.getSettings().limits.protocol, active: tasks.countActive(),
+          });
+          const signature = `${state.configuredLimit}:${state.limit}:${state.reason}`;
+          if (options.logStartup !== false && signature !== capacityLogSignature) {
+            console.log(`[capacity] protocol configured=${state.configuredLimit} effective=${state.limit} reason=${state.reason}`);
+            capacityLogSignature = signature;
+          }
+        });
         if (isClosing()) throw lifecycleError();
         lifecycle = "started";
         tasks.start();
@@ -283,6 +328,9 @@ export async function createConsoleApplication(options = {}) {
         jobCount: jobs.size, activeJobCount: [...jobs.values()].filter((job) => isActiveStatus(job.status)).length,
         backendReady: database.healthy && !backendUnavailable, networkActive: admission.activeCount(),
         database: database.metrics(),
+        protocolCapacity: protocolCapacity.snapshot({
+          configuredLimit: access.getSettings().limits.protocol, active: tasks.countActive(),
+        }),
       };
     },
   };

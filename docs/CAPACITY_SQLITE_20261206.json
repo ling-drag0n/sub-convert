@@ -1,6 +1,6 @@
 {
   "status": "passed",
-  "testedAt": "2026-12-06T08:18:48.690Z",
+  "testedAt": "2026-12-19T16:54:46.548Z",
   "database": "sqlite",
   "sqliteVersion": "3.51.3",
   "nodeVersion": "v22.23.2",
@@ -17,14 +17,14 @@
     "exclusiveLock": true
   },
   "maximumWaiting": 99,
-  "seedMs": 892.22,
-  "elapsedMs": 27809.96,
-  "p50Ms": 2763.52,
-  "p95Ms": 2901.86,
-  "eventLoopP95Ms": 20.48,
-  "cpuUserMs": 22157,
-  "cpuSystemMs": 6719,
-  "rssBytes": 88711168,
+  "seedMs": 971.96,
+  "elapsedMs": 19841.98,
+  "p50Ms": 1904.06,
+  "p95Ms": 2155.68,
+  "eventLoopP95Ms": 16.51,
+  "cpuUserMs": 14453,
+  "cpuSystemMs": 5157,
+  "rssBytes": 124616704,
   "errors": [],
   "upstream": "none — metadata HTTP only; not OAuth throughput"
 }

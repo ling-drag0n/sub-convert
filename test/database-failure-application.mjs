@@ -10,6 +10,7 @@ test("真实应用失去实例锁后停止后台工作，静态页面仍可使�
 }, async (t) => {
   let active = 0;
   const f = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl() {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();

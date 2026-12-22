@@ -1,20 +1,9 @@
-const HTTP_PROTOCOLS = new Set(["http:", "https:"]);
+import { normalizeSub2ApiTarget } from "../../../shared/sub2api-target.mjs";
 
 export function normalizeSub2ApiConfig(value) {
   const config = value && typeof value === "object" ? value : {};
-  const baseUrl = String(config.baseUrl || "").trim().replace(/\/+$/, "");
+  const baseUrl = normalizeSub2ApiTarget(config.baseUrl);
   const adminApiKey = String(config.adminApiKey || "").trim();
-  if (!baseUrl) throw inputError(400, "请填写 Sub2API 后端地址");
-
-  let parsed;
-  try {
-    parsed = new URL(baseUrl);
-  } catch {
-    throw inputError(400, "Sub2API 后端地址格式不正确");
-  }
-  if (!HTTP_PROTOCOLS.has(parsed.protocol)) {
-    throw inputError(400, "Sub2API 后端地址必须使用 HTTP 或 HTTPS");
-  }
   if (!adminApiKey || adminApiKey.length > 512 || /[\r\n]/.test(adminApiKey)) {
     throw inputError(400, "请填写有效的 Sub2API 管理员 API Key");
   }
@@ -30,7 +19,7 @@ export function normalizeSub2ApiConfig(value) {
   const proxyText = String(config.proxyId || "").trim();
   const proxyId = proxyText ? parsePositiveInteger(proxyText, "代理 ID") : 0;
   const concurrency = parseOptionalInteger(config.concurrency, "并发数", 0, 10_000);
-  const loadFactor = parseOptionalInteger(config.loadFactor, "负载因子", 0, 10_000);
+  const loadFactor = parseOptionalInteger(config.loadFactor, "负载因子", 1, 10_000);
   const priority = parseOptionalInteger(config.priority, "优先级", 0, 10_000);
   const modelWhitelist = parseModelWhitelist(config.modelWhitelist);
   const codexFingerprintMode = String(config.codexFingerprintMode || "session").trim().toLowerCase();
@@ -52,7 +41,11 @@ export function normalizeSub2ApiConfig(value) {
 }
 
 export function getAutoRepairEligibility(job) {
+  if (job?.authorizationMode === "web" || job?.resultAuthorizationMode === "web") {
+    return { eligible: false, reason: "Web 授权结果不支持 Sub2API OAuth 自动修复" };
+  }
   if (job?.autoRepairBlocked) return { eligible: false, reason: "账号已确认封禁、删除或永久停用" };
+  if (job?.verificationFailure) return { eligible: false, reason: "登录验证尚未完成，请先在官方页面检查验证提示" };
   if (!job?.lastAuthAutomated) {
     return { eligible: false, reason: job?.lastAuthAutomationReason || "上次授权不是全自动完成" };
   }
@@ -69,10 +62,6 @@ export function getAutoRepairEligibility(job) {
     return { eligible: false, reason: "2FA 密钥在当前系统上无法恢复" };
   }
   return { eligible: true, reason: "上次完整登录全自动完成，所需资料仍可用" };
-}
-
-export function monitorBackendIdentity(config) {
-  return cryptoDigest(String(config?.baseUrl || "")).slice(0, 24);
 }
 
 export function isSub2ApiAccountInMonitoredGroups(account, groupIds) {
@@ -94,6 +83,16 @@ export function sub2ApiAccountEmail(account, isEmail = defaultEmailValidator) {
   const match = String(account?.name || "").toLowerCase()
     .match(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
   return match && isEmail(match[0]) ? match[0] : null;
+}
+
+export function sub2ApiAccountIdentity(account) {
+  const credentials = account?.credentials || {};
+  const extra = account?.extra || {};
+  return {
+    workspaceId: String(credentials.chatgpt_account_id || credentials.account_id
+      || extra.chatgpt_account_id || extra.workspace_id || extra.account_id || "").trim(),
+    userId: String(credentials.chatgpt_user_id || extra.chatgpt_user_id || "").trim(),
+  };
 }
 
 function parsePositiveInteger(value, label) {
@@ -128,12 +127,6 @@ function parseModelWhitelist(value) {
 
 function defaultEmailValidator(value) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || ""));
-}
-
-function cryptoDigest(value) {
-  let hash = 2166136261;
-  for (const char of value) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
-  return Math.abs(hash).toString(16).padStart(8, "0").repeat(8);
 }
 
 function inputError(status, message) {

@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
 import { createStudioNetwork as createStudioNetworkFactory } from "../src/studio-network.mjs";
+
+const fixtureLockRoot = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-network-locks-"));
+let fixtureNetworkId = 0;
+after(() => fs.rm(fixtureLockRoot, { recursive: true, force: true }));
 
 const fixtureAccess = { require() {} };
 const fixtureAdmission = {
@@ -14,6 +21,10 @@ function createStudioNetwork(options = {}) {
     access: fixtureAccess,
     admission: fixtureAdmission,
     ...options,
+    env: {
+      ...options.env,
+      SUB_CONVERT_OAUTH_LOCK_ROOT: path.join(fixtureLockRoot, String(fixtureNetworkId++)),
+    },
   });
 }
 

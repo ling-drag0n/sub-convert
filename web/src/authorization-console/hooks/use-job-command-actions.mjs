@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { consoleJson } from "../../api/console-client.mjs";
 import { splitBatches } from "../../lib/job-batches.mjs";
 import { proxyOverride } from "../model/settings.mjs";
+import { createUploadReport } from "../model/upload-report.mjs";
 
 function supportsBatchAction(job, action) {
   if (action === "canReauthorize") return Boolean(job.canRegenerate || job.canRetry);
@@ -14,7 +15,7 @@ function supportsBatchAction(job, action) {
 export function useJobCommandActions({
   selection: { selectedIds, capabilities, clear: clearSelection, remove: removeSelection },
   query: { setJobs, stats },
-  settings: { accountProxyUrl, sub2apiReady, openSub2Api },
+  settings: { accountProxyUrl, integrations, authorizationMode, sub2apiReady },
   ui: { setError, setNotice },
   state: { batchAction, setBatchAction },
   request,
@@ -35,7 +36,12 @@ export function useJobCommandActions({
       for (const ids of splitBatches(eligible)) {
         const data = await consoleJson(path, {
           method: "POST",
-          body: JSON.stringify({ ids, ...proxyOverride(accountProxyUrl) }),
+          body: JSON.stringify({
+            ids,
+            integrations: { mail: integrations?.mail },
+            ...(action === "canForceRelogin" && authorizationMode ? { authorizationMode } : {}),
+            ...proxyOverride(accountProxyUrl),
+          }),
           signal: controller.signal,
         });
         if (!request.isCurrent("batch-action", controller)) return;
@@ -61,6 +67,8 @@ export function useJobCommandActions({
     }
   }, [
     accountProxyUrl,
+    authorizationMode,
+    integrations,
     batchAction,
     capabilities,
     clearSelection,
@@ -117,8 +125,8 @@ export function useJobCommandActions({
   ]);
 
   const cancelAll = useCallback(async () => {
-    const runningCount = (stats.active || 0) + (stats.queued || 0);
-    if (!runningCount || batchAction || !globalThis.confirm(`确定停止全部 ${runningCount} 条进行中和排队任务吗？`)) return;
+    if (!(stats.active || stats.queued) || batchAction) return;
+    if (!globalThis.confirm("确定停止所有工作区正在执行和排队的任务吗？这也会停止其他用户和筛选范围外的任务。")) return;
     const controller = request.start("batch-action");
     if (!controller) return;
     setBatchAction("cancel-all");
@@ -138,54 +146,51 @@ export function useJobCommandActions({
 
   const uploadSelected = useCallback(async (jobs) => {
     if (!sub2apiReady) {
-      setNotice("管理员尚未完整配置 Sub2API 目标");
+      setNotice("请先完成 Sub2API 上传配置", "warning");
       return;
     }
     if (batchAction) return;
     const controller = request.start("batch-action");
     if (!controller) return;
     const selected = [...new Map(jobs.map((job) => [job.id, job])).values()];
-    const eligible = selected.filter((job) => job.canDownload).map((job) => job.id);
-    const completedIds = [];
-    let uploaded = 0;
-    let failed = 0;
-    let skipped = selected.length - eligible.length;
+    const eligible = selected.filter((job) => job.canDownload
+      && (job.resultAuthorizationMode || job.authorizationMode) !== "web").map((job) => job.id);
+    const report = createUploadReport(selected.length, eligible.length);
+    let interruptedCount = 0;
+    let interruption;
     setBatchAction("upload");
     setNotice("");
+    setError("");
     try {
       for (const batch of splitBatches(eligible)) {
+        interruptedCount = batch.length;
         const data = await consoleJson("/api/sub2api/upload", {
           method: "POST",
-          body: JSON.stringify({ ids: batch }),
+          body: JSON.stringify({
+            ids: batch,
+            integrations: { sub2api: integrations?.sub2api },
+          }),
           signal: controller.signal,
         });
         if (!request.isCurrent("batch-action", controller)) return;
-        const result = data.result || {};
-        const batchFailed = Number(result.account_failed ?? result.failed ?? 0);
-        const batchSkipped = Number(data.skipped || 0);
-        uploaded += Number(result.account_created ?? result.success ?? data.uploaded ?? 0);
-        failed += batchFailed;
-        skipped += batchSkipped;
-        if (!batchFailed && !batchSkipped) completedIds.push(...batch);
+        report.record(batch, data);
+        interruptedCount = 0;
       }
-      setNotice(`已上传 ${uploaded} 条${failed ? `，失败 ${failed} 条` : ""}${skipped ? `，跳过未完成任务 ${skipped} 条` : ""}`);
-      if (completedIds.length) removeSelection?.(completedIds);
-      setError("");
     } catch (error) {
-      if (request.isCurrent("batch-action", controller)) {
-        if (completedIds.length) removeSelection?.(completedIds);
-        setError(completedIds.length
-          ? `已处理 ${completedIds.length} 条，剩余 ${selected.length - completedIds.length} 条失败：${error.message}`
-          : error.message);
-      }
+      interruption = error;
     } finally {
       const current = request.isCurrent("batch-action", controller);
       request.finish("batch-action", controller);
-      if (current) setBatchAction("");
+      if (current) {
+        const { message, tone } = report.feedback(interruption, interruptedCount);
+        if (report.completedIds.length) removeSelection(report.completedIds);
+        setNotice(message, tone);
+        setBatchAction("");
+      }
     }
   }, [
     batchAction,
-    openSub2Api,
+    integrations,
     removeSelection,
     request,
     setBatchAction,

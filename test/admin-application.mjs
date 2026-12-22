@@ -10,7 +10,7 @@ import { createSecretBox } from "../src/console/infrastructure/secret-box.mjs";
 const enabled = Boolean(process.env.SUB_CONVERT_TEST_DATABASE_URL);
 
 test("真实应用：权限矩阵、工作区隔离、下载、凭据和持久恢复", { timeout: 60_000, skip: !enabled }, async (t) => {
-  const f = await createAdminFixture();
+  const f = await createAdminFixture({ authorizationProxy: true });
   t.after(() => f.close());
   const visitor = f.client();
   assert.equal((await visitor.request("/")).status, 200);
@@ -108,6 +108,7 @@ test("真实应用：并发限额、跨 Key 邮箱互斥、撤权取消与同邮
   const activeEmails = new Map();
   let live = 0, maximum = 0;
   const f = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl(_file, args, options) {
       assert.equal(options.env.DATABASE_URL, undefined);
       assert.equal(options.env.SUB_CONVERT_MASTER_KEY_FILE, undefined);
@@ -189,6 +190,7 @@ test("真实应用：协议与网络共用 Key 并发，停用 Key 中止在途�
 }, async (t) => {
   let live = 0, outbound = 0, aborted = false;
   const f = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl() {
       const child = new EventEmitter();
       child.stdout = new EventEmitter(); child.stderr = new EventEmitter();

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   createDatabaseFixture,
   seedAdminAccount,
+  seedAuthorizationProxy,
   seedPublicAccess,
   writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
@@ -18,6 +19,7 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-sms-provider-"));
 const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
 await seedPublicAccess(databaseFixture.pool);
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 await seedAdminAccount(databaseFixture.pool);
 const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
 await databaseFixture.releaseSetup();

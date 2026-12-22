@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   createDatabaseFixture,
   seedAdminAccount,
+  seedAuthorizationProxy,
   seedPublicAccess,
   writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
@@ -21,6 +22,7 @@ const outputRoot = path.join(tempRoot, "output");
 const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
 await seedPublicAccess(databaseFixture.pool);
 await seedAdminAccount(databaseFixture.pool);
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 const masterKeyFile = await writeMasterKeyFile(tempRoot, databaseFixture.masterKey);
 const secretBox = createSecretBox(databaseFixture.masterKey);
 const restoredId = "11111111-1111-4111-8111-111111111111";

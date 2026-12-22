@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { validateOAuthResult } from "./oauth-result.mjs";
+import { validateAuthorizationResult } from "./web-session-result.mjs";
+import { WEB_SESSION_BUNDLE_TYPE, normalizeAuthorizationMode } from "../shared/authorization-mode.mjs";
 
 export function createRunOutputPath(outputPath, runId) {
   return `${outputPath}.run-${runId}.tmp`;
@@ -43,31 +45,47 @@ export function validateSub2ApiOutput(data, expectedEmail = "", options = {}) {
   if (!Array.isArray(data.accounts) || data.accounts.length === 0) {
     throw new JobOutputValidationError("导入文件缺少账号列表");
   }
+  if (data.accounts.length !== 1) {
+    throw new JobOutputValidationError("单任务导入文件只能包含一个账号", {
+      code: "JOB_OUTPUT_ACCOUNT_MISMATCH",
+    });
+  }
 
   const wantedEmail = String(expectedEmail || "").trim().toLowerCase();
-  const account = data.accounts.find((candidate) => {
-    const accountEmail = extractAccountEmail(candidate);
-    return !wantedEmail || accountEmail === wantedEmail;
-  });
-  if (!account) {
+  const [account] = data.accounts;
+  const accountEmail = extractAccountEmail(account);
+  if (!accountEmail || (wantedEmail && accountEmail !== wantedEmail)) {
     throw new JobOutputValidationError(
-      wantedEmail ? `导入文件中的账号与 ${wantedEmail} 不匹配` : "导入文件缺少可识别的账号身份",
+      wantedEmail ? "导入文件中的账号与当前任务不匹配" : "导入文件缺少可识别的账号身份",
       { code: "JOB_OUTPUT_ACCOUNT_MISMATCH" },
     );
   }
-  const hasCredentialMaterial = data.accounts.some((candidate) => (
-    candidate?.credentials?.access_token
-    || candidate?.credentials?.refresh_token
-    || candidate?.credentials?.id_token
-    || candidate?.tokens?.access_token
-  )) || data.access_token || data.tokens?.access_token;
-  const credentials = options.requireComplete === false && !hasCredentialMaterial
-    ? null
-    : validateOAuthResult(data, {
-      email: wantedEmail,
+  const credentials = validateOAuthResult(data, {
+    email: wantedEmail || accountEmail,
+    accountId: options.accountId,
+    requireComplete: options.requireComplete !== false,
+  });
+  return { data, account, credentials };
+}
+
+export function validateAuthorizationOutput(data, expectedEmail = "", options = {}) {
+  const mode = options.authorizationMode ?? options.authorization_mode
+    ?? (data?.type === WEB_SESSION_BUNDLE_TYPE ? "web" : "oauth");
+  const authorizationMode = normalizeAuthorizationMode(mode);
+  if (authorizationMode === "oauth") {
+    // 保留旧 Sub2API 输出的账号数量、邮箱和结构校验，避免通用授权
+    // 校验器把被篡改的 accounts 数组误当成可下载结果。
+    return validateSub2ApiOutput(data, expectedEmail, {
+      accountId: options.accountId,
       requireComplete: options.requireComplete !== false,
     });
-  return { data, account, credentials };
+  }
+  return validateAuthorizationResult(data, {
+    authorizationMode,
+    email: expectedEmail,
+    accountId: options.accountId,
+    requireComplete: options.requireComplete !== false,
+  });
 }
 
 export async function readValidatedOutput(filePath, expectedEmail = "", options = {}) {
@@ -75,7 +93,7 @@ export async function readValidatedOutput(filePath, expectedEmail = "", options 
   try {
     raw = await fs.readFile(filePath, "utf8");
   } catch (error) {
-    throw new JobOutputValidationError(`导入文件无法读取：${error.message}`, {
+    throw new JobOutputValidationError("导入文件无法读取", {
       code: error.code || "OUTPUT_READ_FAILED",
     });
   }
@@ -83,10 +101,10 @@ export async function readValidatedOutput(filePath, expectedEmail = "", options 
   let data;
   try {
     data = JSON.parse(raw);
-  } catch (error) {
-    throw new JobOutputValidationError(`导入文件 JSON 不完整：${error.message}`);
+  } catch {
+    throw new JobOutputValidationError("导入文件 JSON 不完整");
   }
-  const validated = validateSub2ApiOutput(data, expectedEmail, options);
+  const validated = validateAuthorizationOutput(data, expectedEmail, options);
   return { ...validated, raw, buffer: Buffer.from(raw, "utf8") };
 }
 
@@ -95,11 +113,17 @@ export async function publishRunOutput({
   outputPath,
   runId,
   expectedEmail,
+  expectedAccountId = "",
+  authorizationMode = "oauth",
   seedHash = null,
   isCurrent,
 }) {
   if (!runId) throw new TypeError("publishRunOutput requires runId");
-  const validated = await readValidatedOutput(tempPath, expectedEmail, { requireComplete: true });
+  const validated = await readValidatedOutput(tempPath, expectedEmail, {
+    authorizationMode,
+    requireComplete: authorizationMode !== "web",
+    accountId: expectedAccountId,
+  });
   if (!isCurrent()) return null;
   if (seedHash && crypto.createHash("sha256").update(validated.raw).digest("hex") === seedHash) {
     throw new JobOutputValidationError("协议进程退出时没有生成新的导入文件", {

@@ -6,6 +6,9 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createStudioCompat } from "../src/studio-compat.mjs";
+import { parseReloginInput } from "../web/src/studio/domain/relogin-input.mjs";
+import { resumeEmailCode, startRelogin } from "../web/src/studio/api/relogin.mjs";
+import { describeReloginFailure } from "../web/src/studio/domain/relogin-errors.mjs";
 
 async function fixture(options = {}) {
   const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "studio-races-"));
@@ -18,6 +21,8 @@ async function fixture(options = {}) {
   let sequence = 0;
   let locked = false;
   let inputCalls = 0;
+  let receivedCredentials;
+  let receivedStartOptions;
   async function withEmailJobLock(email, operation) {
     const previous = locks.get(email) || Promise.resolve();
     const current = previous.catch(() => {}).then(async () => {
@@ -36,13 +41,19 @@ async function fixture(options = {}) {
     readJson: async (req) => { let body = ""; for await (const chunk of req) body += chunk; return JSON.parse(body); },
     sendJson, withEmailJobLock,
     access: { require() {} },
-    startStudio: async (email) => withEmailJobLock(email, async () => {
+    startStudio: async (email, credentials, _principal, startOptions = {}) => withEmailJobLock(email, async () => {
       assert.equal(locked, true);
+      receivedCredentials = structuredClone(credentials);
+      receivedStartOptions = structuredClone(startOptions);
       const id = String(++sequence);
       const job = {
         id, operationId: `operation-${id}`, email,
         status: options.working ? "working" : "email_otp", outputPath,
+        authorizationMode: startOptions.authorizationMode || options.authorizationMode || "oauth",
       };
+      if (options.verificationFailure) {
+        Object.assign(job, { status: "failed", verificationFailure: options.verificationFailure, lastError: "登录已停止" });
+      }
       jobs.set(job.id, job);
       return job;
     }),
@@ -92,7 +103,9 @@ async function fixture(options = {}) {
     return response.headers.get("content-type").includes("ndjson") ? JSON.parse(body.trim().split("\n").at(-1)).payload : JSON.parse(body);
   };
   return {
-    post, result, jobs, get inputCalls() { return inputCalls; },
+    post, result, jobs, base, get inputCalls() { return inputCalls; },
+    get receivedCredentials() { return receivedCredentials; },
+    get receivedStartOptions() { return receivedStartOptions; },
     async close() {
       await adapter.close();
       await new Promise((resolve) => server.close(resolve));
@@ -101,6 +114,85 @@ async function fixture(options = {}) {
     },
   };
 }
+
+test("Studio 未显式传授权目标时沿用已有 Web 任务模式", async () => {
+  const f = await fixture({ authorizationMode: "web" });
+  try {
+    const started = await f.result(await f.post({
+      action: "start", email: "web-mode@example.test", auth_mode: "email_otp",
+    }));
+    assert.equal(f.receivedStartOptions.authorizationMode, undefined);
+    assert.equal(started.challenge.reason, "web_session_required");
+    assert.equal(started.authorization_mode, "web");
+  } finally {
+    await f.close();
+  }
+});
+
+test("续传拒绝更改授权模式，原验证仍能按既定模式完成", async () => {
+  const f = await fixture({ completeOnInput: true });
+  try {
+    const started = await f.result(await f.post({
+      action: "start", email: "race@example.test", auth_mode: "email_otp",
+    }));
+    const invalid = await f.post({
+      action: "resume", challenge_id: started.challenge.id,
+      email_code: "123456", authorization_mode: "web",
+    });
+    assert.equal(invalid.status, 409);
+    assert.equal((await f.result(invalid)).error.code, "authorization_mode_mismatch");
+    assert.equal(f.inputCalls, 0);
+    const valid = await f.result(await f.post({
+      action: "resume", challenge_id: started.challenge.id,
+      email_code: "123456", authorization_mode: "oauth",
+    }));
+    assert.equal(valid.status, "completed");
+    assert.equal(valid.authorization_mode, "oauth");
+  } finally { await f.close(); }
+});
+
+test("重登接口和前端区分安全验证与校验未完成，均不自动重试", async (t) => {
+  for (const [code, label] of [
+    ["security_challenge_required", "需要安全验证"],
+    ["security_verification_incomplete", "登录安全校验未完成"],
+  ]) {
+    const f = await fixture({ verificationFailure: code });
+    t.after(() => f.close());
+    const payload = await f.result(await f.post({
+      action: "start", email: "review@example.test", auth_mode: "email_otp",
+    }));
+    assert.equal(payload.error.code, code);
+    assert.equal(payload.error.retryable, false);
+    const description = describeReloginFailure(payload);
+    assert.equal(description.label, label);
+    assert.match(description.suggestion, /官方登录页/);
+  }
+});
+
+test("混合账密与收件箱从前端进入同一任务，备用邮箱挑战可原地完成", { timeout: 5000 }, async () => {
+  const f = await fixture({ completeOnInput: true });
+  try {
+    const { candidates, issues } = parseReloginInput(JSON.stringify({
+      email: "race@example.test",
+      password: "FIXTURE_PASSWORD",
+      totp_secret: "JBSWY3DPEHPK3PXP",
+      inbox_url: "https://mail.fixture.test/inbox",
+    }));
+    assert.deepEqual(issues, []);
+    assert.equal(candidates[0].authMode, "password_2fa");
+    const options = { fetchImpl: (_url, init) => fetch(`${f.base}/api/v1/relogin`, init) };
+    const started = await startRelogin(candidates[0], options);
+    assert.equal(f.receivedCredentials.password, "FIXTURE_PASSWORD");
+    assert.equal(f.receivedCredentials.totpSecret, "JBSWY3DPEHPK3PXP");
+    assert.equal(f.receivedCredentials.mailApiUrl, "https://mail.fixture.test/inbox");
+    assert.equal(started.challenge.type, "email_otp");
+    const resumed = await resumeEmailCode(started.challenge.id, "123456", options);
+    assert.equal(resumed.status, "completed");
+    assert.equal(f.jobs.size, 1, "备用验证续传不能创建第二个授权任务");
+    assert.equal([...f.jobs.values()][0].status, "completed");
+    assert.equal(f.inputCalls, 1);
+  } finally { await f.close(); }
+});
 
 test("并发重复 resume 只接受一次且不会取消已取得锁的请求", { timeout: 5000 }, async () => {
   const f = await fixture();

@@ -1,3 +1,5 @@
+import { writeClipboardText } from "../../lib/clipboard.mjs";
+
 // 所有下载与复制动作的基础设施。业务 controller 只提供数据与文件名。
 export function createWorkspaceDownloads({
   documentRef = globalThis.document,
@@ -57,22 +59,7 @@ export function createWorkspaceDownloads({
   }
 
   async function copyText(value) {
-    const text = String(value ?? "");
-    if (navigatorRef?.clipboard?.writeText) {
-      await navigatorRef.clipboard.writeText(text);
-      return true;
-    }
-    const textarea = documentRef.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    documentRef.body?.append(textarea);
-    textarea.select();
-    const copied = documentRef.execCommand?.("copy") === true;
-    textarea.remove();
-    if (!copied) throw new Error("当前浏览器不支持复制");
-    return true;
+    return writeClipboardText(value, { documentRef, navigatorRef });
   }
 
   function revokeAll() {

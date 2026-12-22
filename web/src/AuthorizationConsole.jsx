@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Check, CircleAlert, X } from "lucide-react";
+import React, { useCallback, useRef, useState } from "react";
+import { Feedback } from "./ui/Feedback.jsx";
 import { useModalFocus } from "./hooks/use-modal-focus.js";
 import { useConsoleBootstrap } from "./authorization-console/hooks/use-console-bootstrap.mjs";
 import { useJobActions } from "./authorization-console/hooks/use-job-actions.mjs";
@@ -13,31 +13,36 @@ import { ConfigurationPanel } from "./authorization-console/components/Configura
 import { JobTable } from "./authorization-console/components/JobTable.jsx";
 import { Pagination } from "./authorization-console/components/Pagination.jsx";
 import { SelectionToolbar } from "./authorization-console/components/SelectionToolbar.jsx";
-import { TaskToolbar } from "./authorization-console/components/TaskToolbar.jsx";
+import { TaskFilters, TaskToolbar } from "./authorization-console/components/TaskToolbar.jsx";
+import { usePersonalSettings } from "./personal-settings.mjs";
 import "./console.css";
 const POLL_INTERVAL_MS = 900;
 export default function AuthorizationConsole({ onSnapshot, onConvert }) {
+  const bootstrap = useConsoleBootstrap();
+  const { identity } = bootstrap;
+  const scope = `${identity.kind}:${identity.scope || identity.id || ""}`;
+  return <TaskWorkspace key={scope} scope={scope} bootstrap={bootstrap} onSnapshot={onSnapshot} onConvert={onConvert} />;
+}
+function TaskWorkspace({ scope, bootstrap, onSnapshot, onConvert }) {
   const viewRootRef = useRef(null);
   const [email, setEmail] = useState("");
-  const [batchOpen, setBatchOpen] = useState(false);
-  const [batchText, setBatchText] = useState("");
+  const [batchOpen, setBatchOpen] = useState(false), [batchText, setBatchText] = useState("");
   const [batchError, setBatchError] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterText, setFilterText] = useState("");
   const [filterError, setFilterError] = useState("");
-  const [emailFilter, setEmailFilter] = useState([]);
   const [page, setPage] = useState(1);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [accountProxyUrl, setAccountProxyUrl] = useState("");
-  const bootstrap = useConsoleBootstrap();
-  const { ready, features, identity, modules, error: bootstrapError, retry: retryBootstrap } = bootstrap;
-  const scope = `${identity.kind}:${identity.scope || identity.id || ""}`;
-  useEffect(() => setAccountProxyUrl(""), [scope]);
+  const [error, setError] = useState(""), [authorizationMode, setAuthorizationMode] = useState("oauth");
+  const [notice, showNotice] = useState(null);
+  const setNotice = useCallback((message, tone = "ok") => {
+    showNotice(message ? { message, tone } : null);
+  }, []);
+  const { ready: bootstrapReady, features, identity, modules, error: bootstrapError, retry: retryBootstrap } = bootstrap;
+  const ready = bootstrapReady && !["visitor", "invalid"].includes(identity.kind);
+  const personalSettings = usePersonalSettings(scope);
+  const accountProxyUrl = String(personalSettings.proxyUrl || "");
   const query = useJobQuery({
-    ready: ready && !["visitor", "invalid"].includes(identity.kind), scope, page, emailFilter,
-    onSnapshot,
-    onPageClamp: setPage,
+    ready, scope, page, setPage, onSnapshot,
     intervalMs: POLL_INTERVAL_MS,
   });
   const selection = useJobSelection({
@@ -45,20 +50,20 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
     selectionIndex: query.selectionIndex,
     page,
     setPage,
-    scope,
+    scope: query.selectionScope,
   });
   const settings = useSettingsController({
     ready,
     features,
     identity,
+    scope,
     setError,
     setNotice,
     accountProxyUrl,
-    setAccountProxyUrl,
   });
   const actions = useJobActions({
     form: { email, setEmail, batchText, setBatchText },
-    query: { page, setPage, setJobs: query.setJobs, stats: query.stats },
+    query: { page, setPage, setJobs: query.setJobs, stats: query.stats, reload: query.reload },
     selection: {
       selectedIds: selection.selectedIds,
       selectedJobs: selection.selectedJobs,
@@ -68,8 +73,9 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
     },
     settings: {
       accountProxyUrl,
-      sub2apiReady: Boolean(features.sub2apiConfigured),
-      openSub2Api: settings.openSub2Api,
+      integrations: settings.integrationPayload,
+      authorizationMode,
+      sub2apiReady: settings.sub2apiReady,
     },
     ui: { setBatchError, setError, setNotice },
   });
@@ -90,32 +96,19 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
   }
   function openFilter() {
     setFilterError("");
-    setFilterText(emailFilter.join("\n"));
+    setFilterText(query.filters.emails.join("\n"));
     setFilterOpen(true);
   }
   function applyFilter(event) {
     event.preventDefault();
     try {
-      const next = parseEmailFilter(filterText);
-      setEmailFilter(next);
-      selection.clear();
-      selection.setExpandedJobId(null);
-      setPage(1);
+      query.changeFilters({ emails: parseEmailFilter(filterText) });
       setFilterError("");
       setFilterOpen(false);
     } catch (filterError) {
       setFilterError(filterError.message);
     }
   }
-  function clearFilter() {
-    setEmailFilter([]);
-    setFilterText("");
-    selection.clear();
-    selection.setExpandedJobId(null);
-    setPage(1);
-    setFilterError("");
-  }
-
   async function submitBatch(event) {
     const created = await actions.createBatch(event);
     if (created) {
@@ -123,15 +116,10 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
       setBatchOpen(false);
     }
   }
-
   function toggleLogs(jobId) {
     selection.setExpandedJobId((current) => (current === jobId ? null : jobId));
   }
-
-  const mailSummary = settings.formatMailRequestSummary(settings.mailSettings);
-  const sub2apiReady = Boolean(features.sub2apiConfigured);
   const showSelection = Boolean(features.bulkActions && query.jobs.length);
-
   return (
     <section ref={viewRootRef} className="authorization-console" aria-label="授权任务控制台">
       <AuthorizationHeader stats={query.stats} />
@@ -140,46 +128,51 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
           email={email}
           ready={ready && modules.authorization === true}
           busy={actions.busy}
-          emailFilter={emailFilter}
-          pagination={query.pagination}
+          filtered={query.filtered}
+          pagination={query.pagination} promotionOptions={query.promotionOptions}
           onEmailChange={setEmail}
           onCreate={actions.createJob}
           onOpenBatch={openBatch}
-          onOpenFilter={openFilter}
-          onClearFilter={clearFilter}
         />
         <ConfigurationPanel
           ready={ready}
           activeSmsProvider={settings.activeSmsProvider}
           mailSettings={settings.mailSettings}
-          mailSummary={mailSummary}
+          mailSummary={settings.mailSummary}
+          mailSource={settings.mailSource}
           sub2apiSettings={settings.sub2apiSettings}
+          sub2apiSource={settings.sub2apiSource}
+          sub2apiSummary={settings.sub2apiSummary}
           monitorStatus={settings.monitorStatus}
+          monitorError={settings.monitorError}
           features={features}
-          isAdmin={identity?.kind === "admin"}
+          mailAvailable={modules.authorization === true || modules.account_setup === true}
+          smsSource={settings.smsSource}
           smsProviderAvailable={settings.smsDefinitions.length > 0}
           accountProxyUrl={accountProxyUrl}
+          authorizationMode={authorizationMode}
+          onAuthorizationModeChange={setAuthorizationMode}
+          authorizationModeDisabled={actions.busy || actions.batchBusy}
           onOpenSms={settings.openSms}
           onOpenMail={settings.openMail}
           onOpenSub2Api={settings.openSub2Api}
           onCheckMonitor={settings.checkMonitor}
-          onProxyChange={setAccountProxyUrl}
+          onProxyChange={settings.setAccountProxyUrl}
         />
         {visibleError && (
-          <div className="global-error" role="alert">
-            <CircleAlert size={17} />
-            <span>{visibleError}</span>
-            {bootstrapError && <button type="button" className="selection-text-button" onClick={retryBootstrap}>重试连接</button>}
-            <button type="button" onClick={() => setError("")} title="关闭" aria-label="关闭错误提示"><X size={16} /></button>
-          </div>
+          <Feedback
+            message={visibleError}
+            actions={bootstrapError && <button type="button" className="selection-text-button" onClick={retryBootstrap}>重试连接</button>}
+            onClose={error ? () => setError("") : undefined}
+          />
         )}
         {notice && (
-          <div className="global-success" role="status">
-            <Check size={17} />
-            <span>{notice}</span>
-            <button type="button" onClick={() => setNotice("")} title="关闭" aria-label="关闭成功提示"><X size={16} /></button>
-          </div>
+          <Feedback tone={notice.tone} message={notice.message} onClose={() => setNotice("")} />
         )}
+        <TaskFilters
+          ready={ready} filters={query.filters} promotionOptions={query.promotionOptions}
+          onChange={query.changeFilters} onOpenFilter={openFilter}
+        />
         {showSelection && (
           <SelectionToolbar
             features={features}
@@ -193,8 +186,8 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
             onTogglePage={selection.togglePage}
             onClear={selection.clear}
             onCancelAll={actions.cancelAll}
-            onDownload={actions.downloadSelected}
-            onConvert={() => onConvert?.(selection.selectedJobs.filter((job) => job.canDownload).map((job) => job.id))}
+            onDownload={actions.downloadSelected} onCopySession={actions.copySessions} onCopyAt={actions.copyAccessTokens} onCheckPromotions={actions.checkPromotionsSelected}
+            onConvert={() => onConvert?.(selection.selectedJobs.filter((job) => job.canDownload && (job.resultAuthorizationMode || job.authorizationMode) !== "web").map((job) => job.id))}
             onUpload={() => actions.uploadSelected(selection.selectedJobs)}
             onReauthorize={actions.reauthorizeSelected}
             onSetupTotp={actions.setupTotpSelected}
@@ -206,7 +199,11 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
         )}
         <JobTable
             jobs={query.jobs}
-            filtered={emailFilter.length > 0}
+            filtered={query.filtered}
+            loading={ready && !query.pagination}
+            retrying={Boolean(query.error)}
+            sort={query.sort}
+            onSort={query.toggleSort}
             allPageSelected={selection.pageAllSelected}
             onTogglePage={selection.togglePage}
             selectedJobIds={selection.selectedIds}
@@ -218,14 +215,17 @@ export default function AuthorizationConsole({ onSnapshot, onConvert }) {
             smsProviderAvailable={settings.smsDefinitions.length > 0}
             smsProvider={settings.activeSmsProvider}
             onUpload={actions.uploadSelected}
-            sub2apiUploadAvailable={Boolean(features.sub2apiUpload && sub2apiReady)}
+            sub2apiUploadAvailable={Boolean(features.sub2apiUpload && settings.sub2apiReady)}
             totpSetupAvailable={Boolean(features.totpSetup)}
             passwordAddAvailable={Boolean(features.passwordAdd)}
             forceReloginAvailable={Boolean(features.forceRelogin)}
             retryAvailable={features.retry === true}
             regenerateAvailable={features.regenerate === true}
             accountProxyUrl={accountProxyUrl}
-            onConvert={(ids) => onConvert?.(ids)}
+            integrations={settings.integrationPayload}
+            authorizationMode={authorizationMode}
+            onConvert={(ids) => onConvert?.(ids)} onCheckPromotion={actions.checkPromotion}
+            promotionCheckingIds={actions.promotionCheckingIds} promotionsAvailable={features.promotions !== false}
         />
         {features.pagination && <Pagination pagination={query.pagination} onPageChange={setPage} />}
       </section>

@@ -9,6 +9,27 @@ import { createJobExecution } from "../src/console/application/job-execution.mjs
 import { createJobQueue } from "../src/console/application/job-queue.mjs";
 import { isActiveStatus, occupiesActiveSlot } from "../src/console/domain/job-state.mjs";
 
+test("缺少代理时执行器拒绝启动协议进程", async (t) => {
+  const fixture = await createFixture({ getProxyPoolImpl: () => null });
+  t.after(fixture.cleanup);
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  assert.equal(fixture.runner.calls.length, 0);
+  assert.equal(fixture.job.status, "failed");
+  assert.match(fixture.job.lastError, /请填写授权代理/);
+  assert.equal(fixture.job.environmentAttemptId, null);
+});
+
+test("恢复环境缺少冻结代理时拒绝启动，不重新分配代理", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  fixture.job.environmentAttemptId = "checkpoint-attempt";
+  fixture.job.environmentProfileId = "chrome146";
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  assert.equal(fixture.runner.calls.length, 0);
+  assert.equal(fixture.calls.fingerprintSelections, 0);
+  assert.match(fixture.job.lastError, /请填写授权代理/);
+});
+
 test("执行器启动完整授权，合并 stdout/stderr 并原子发布新结果", { timeout: 5_000 }, async (t) => {
   const fixture = await createFixture();
   t.after(fixture.cleanup);
@@ -64,6 +85,61 @@ test("执行器启动完整授权，合并 stdout/stderr 并原子发布新结�
 
 });
 
+test("密码优先的实际提交日志同步到自动授权记录，不依赖密码页提示", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job } = fixture;
+  job.password = "fixture-password";
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stdout.emit("data", Buffer.from("[login] Password-first: submitting configured "));
+  child.stdout.emit("data", Buffer.from("password on the current authentication session.\n"));
+
+  assert.equal(job.authAutomationAttempt.requirements.password, true);
+  assert.equal(job.authAutomationAttempt.automatic.password, true);
+  assert.equal(job.authAutomationAttempt.requirements.emailOtp, false);
+});
+
+test("自动 TOTP 后转邮箱验证码时保持可输入，stderr 不破坏分块提示", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job } = fixture;
+  job.mailApiUrl = "";
+  job.totpSecret = "FIXTURE_TOTP_SECRET";
+  await execution.prepare(job, "full", "queue-1");
+
+  child.stdout.emit("data", Buffer.from(
+    "[mfa] TOTP 2FA challenge reached.\n"
+    + "[mfa] Generated a 6-digit code from the configured 2FA key.\n"
+    + "[login] Upstream requires email verification after the TOTP submission.\n"
+    + "[email-otp-requested-at] 2026-12-19T22:34:30.740Z\n"
+    + "[3/5] Email OTP page reached. Enter code, or type r to resend.\n"
+    + "Email OTP (r=resend, ",
+  ));
+  child.stderr.emit("data", Buffer.from("[info] fixture diagnostic\n"));
+  child.stdout.emit("data", Buffer.from("q=quit): "));
+
+  assert.equal(job.status, "email_otp");
+  assert.equal(job.prompt, "请输入邮箱验证码");
+  assert.equal(job.mailOtpRequestedAt, Date.parse("2026-12-19T22:34:30.740Z"));
+  assert.equal(job.authAutomationAttempt.requirements.emailOtp, true);
+  assert.equal(job.authAutomationAttempt.automatic.mfa, true);
+  child.stderr.emit("data", Buffer.from("[info] waiting for user input\n"));
+  assert.equal(job.status, "email_otp");
+});
+
+test("协议退出时处理没有末尾换行的完整错误，不丢失失败原因", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job } = fixture;
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from("[error] fixture unterminated failure"));
+  child.emit("close", 1, null);
+  await fixture.failed;
+  assert.equal(job.status, "failed");
+  assert.equal(job.lastError, "fixture unterminated failure");
+});
+
 test("刷新令牌成功生成新结果时释放环境", { timeout: 5_000 }, async (t) => {
   const fixture = await createFixture();
   t.after(fixture.cleanup);
@@ -105,7 +181,7 @@ test("完成元数据保存期间取消，不触发成功通知且 stop 不等�
   fixture.job.status = "canceling";
   await fixture.execution.stop(fixture.job);
   release();
-  await fixture.flush();
+  await waitForRunFinalization(fixture.execution, fixture.job);
   assert.equal(fixture.calls.success.length, 0);
   assert.equal(fixture.job.status, "canceling");
   assert.equal(fixture.job.outputPath, previousOutput);
@@ -385,6 +461,21 @@ test("旧 run 的 seed 写入完成后不覆盖新 run 的指纹或临时文件"
   }
 });
 
+test("短信发送失败后重新出现手机号提示时保留换号文案和错误", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job } = fixture;
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from(
+    "[warn] Could not send SMS to +60111111111: suspicious behavior\n",
+  ));
+  child.stdout.emit("data", Buffer.from("Phone number, E.164 format (p=quit): "));
+  assert.equal(job.status, "phone");
+  assert.match(job.prompt, /更换手机号/);
+  assert.match(job.phoneError, /手机号触发了风控/);
+  assert.equal(job.currentPhone, "+60111111111");
+});
+
 test("协议观察器将手机号失效提交通过邮箱锁转发到命令层", async () => {
   const fixture = await createFixture();
   const { execution, child, job, calls } = fixture;
@@ -420,7 +511,7 @@ test("代理重试终止时旧 close 不会恢复检查点或重复失败通知"
   child.stdout.emit("data", Buffer.from("[proxy-risk-retry] PROXY_RISK_CONTROL\n"));
   await fixture.flush();
   assert.equal(job.status, "failed");
-  assert.match(job.lastError, /没有可识别的会话编号/);
+  assert.match(job.lastError, /未配置 \{sid\} 会话模板/);
   assert.equal(calls.failure.length, 1);
   assert.equal(calls.enqueues.length, 0);
   assert.equal(calls.schedules, 1);
@@ -476,6 +567,128 @@ test("代理连接失败复用原 Attempt", async () => {
   assert.equal(job.environmentProfileId, profile);
   assert.equal(calls.fingerprintSelections, 1);
   assert.equal(await fs.stat(job.checkpointPath).then(() => true, () => false), true);
+  await fixture.cleanup();
+});
+
+test("关闭默认代理池不改变已有 Attempt，下一轮新环境则被拒绝", async (t) => {
+  let pool = "http://fixture-{sid}:pass@proxy.fixture:8080";
+  const fixture = await createFixture({
+    getProxyPoolImpl: () => pool,
+    config: { proxyRetryBaseMs: 1, proxyRetryMaxMs: 1 },
+  });
+  t.after(fixture.cleanup);
+  const { execution, job, child, runner } = fixture;
+  await execution.prepare(job, "full", "queue-1");
+  const attempt = job.environmentAttemptId;
+  const template = job.environmentProxyTemplate;
+  pool = null;
+  child.stdout.emit("data", Buffer.from("[proxy-risk-retry] PROXY_CONNECTION_RETRY\n"));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await fixture.flush();
+  assert.equal(fixture.calls.enqueues.length, 1);
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+  await execution.prepare(job, "full", "queue-2");
+  assert.equal(runner.calls.length, 2);
+  assert.equal(job.environmentAttemptId, attempt);
+  assert.equal(job.environmentProxyTemplate, template);
+  await writeOutput(job.runOutputPath, job.email);
+  runner.started[1].emit("close", 0, null);
+  await fixture.succeeded;
+  assert.equal(job.environmentAttemptId, null);
+  job.status = "starting";
+  job.queueRunId = "queue-3";
+  await execution.prepare(job, "full", "queue-3");
+  assert.equal(runner.calls.length, 2);
+  assert.match(job.lastError, /请填写授权代理/);
+});
+
+test("代理池新 Attempt 选择下一条模板，同一 Attempt 的协议环境保持模板不变", async () => {
+  const fixture = await createFixture({
+    getProxyPoolImpl: () => [
+      "http://user:{sid}@proxy-a.example:8080",
+      "http://user:{sid}@proxy-b.example:8080",
+    ].join("\n"),
+  });
+  const { execution, child, job, runner } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  const firstTemplate = job.environmentProxyTemplate;
+  const firstAttempt = job.environmentAttemptId;
+  assert.match(firstTemplate, /proxy-a\.example/);
+  assert.equal(runner.calls[0].options.env.CHATGPT_PROXY_URL, firstTemplate);
+
+  child.stdout.emit("data", Buffer.from("[proxy-risk-retry] PROXY_RISK_CONTROL\n"));
+  await fixture.flush();
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProxyTemplate, null);
+
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+  await execution.prepare(job, "full", "queue-2");
+  assert.notEqual(job.environmentAttemptId, firstAttempt);
+  assert.match(job.environmentProxyTemplate, /proxy-b\.example/);
+  assert.notEqual(runner.calls.at(-1).options.env.CHATGPT_PROXY_URL, firstTemplate);
+  await fixture.cleanup();
+});
+
+test("取消期间延迟返回的指纹选择不会绑定环境或启动协议进程", async () => {
+  let resolveProfile;
+  const profilePending = new Promise((resolve) => { resolveProfile = resolve; });
+  const fixture = await createFixture({
+    selectProfileImpl: () => profilePending,
+    getProxyPoolImpl: () => "http://user:{sid}@proxy-a.example:8080",
+  });
+  const { execution, job, runner } = fixture;
+
+  const preparing = execution.prepare(job, "full", "queue-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  job.status = "canceled";
+  job.queueRunId = null;
+  resolveProfile("chrome146");
+  await preparing;
+
+  assert.equal(runner.calls.length, 0);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  assert.equal(job.environmentProxyTemplate, null);
+  await fixture.cleanup();
+});
+
+test("旧队列代次的延迟指纹选择不会覆盖新 Attempt，也不会消耗代理池节点", async () => {
+  let resolveOldProfile;
+  const oldProfilePending = new Promise((resolve) => { resolveOldProfile = resolve; });
+  let selections = 0;
+  const fixture = await createFixture({
+    selectProfileImpl: () => {
+      selections += 1;
+      return selections === 1 ? oldProfilePending : "chrome145";
+    },
+    getProxyPoolImpl: () => [
+      "http://user:{sid}@proxy-a.example:8080",
+      "http://user:{sid}@proxy-b.example:8080",
+    ].join("\n"),
+  });
+  const { execution, job, runner } = fixture;
+
+  const oldPreparing = execution.prepare(job, "full", "queue-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+
+  await execution.prepare(job, "full", "queue-2");
+  const newAttempt = job.environmentAttemptId;
+  assert.equal(job.environmentProfileId, "chrome145");
+  assert.match(job.environmentProxyTemplate, /proxy-a\.example/);
+  assert.equal(runner.calls.length, 1);
+
+  resolveOldProfile("chrome146");
+  await oldPreparing;
+
+  assert.equal(job.environmentAttemptId, newAttempt);
+  assert.equal(job.environmentProfileId, "chrome145");
+  assert.match(job.environmentProxyTemplate, /proxy-a\.example/);
+  assert.equal(runner.calls.length, 1);
   await fixture.cleanup();
 });
 
@@ -539,6 +752,27 @@ test("Sentinel 环境构造失败销毁环境", async () => {
   await fixture.cleanup();
 });
 
+test("安全校验信息不完整时终止本轮，不自动恢复检查点或发布迟到结果", async (t) => {
+  const fixture = await createFixture({ childOptions: { closeOnSigterm: false } });
+  t.after(() => fixture.cleanup());
+  const { execution, child, job, calls } = fixture;
+  await execution.prepare(job, "full", "queue-1");
+  await fs.writeFile(job.checkpointPath, "fixture");
+  child.stderr.emit("data", Buffer.from("[verification-stop"));
+  child.stderr.emit("data", Buffer.from("ped:security_verification_incomplete] Review required\n"));
+  child.emit("close", 0, null);
+  await waitForRunFinalization(execution, job);
+  assert.equal(job.status, "failed");
+  assert.equal(job.verificationFailure, "security_verification_incomplete");
+  assert.equal(job.prompt, "登录安全校验未完成");
+  assert.match(job.lastError, /官方登录页/);
+  assert.equal(calls.enqueues.length, 0);
+  assert.equal(calls.failure.length, 1);
+  assert.equal(calls.success.length, 0);
+  assert.equal(job.resultSaved, false);
+  assert.equal(job.environmentAttemptId, null);
+});
+
 test("普通认证错误销毁临时环境", async () => {
   const fixture = await createFixture();
   const { execution, child, job, calls } = fixture;
@@ -552,6 +786,32 @@ test("普通认证错误销毁临时环境", async () => {
   assert.equal(job.environmentAttemptId, null);
   assert.equal(job.environmentProfileId, null);
   await fixture.cleanup();
+});
+
+test("明确浏览器安全验证时终止任务，不更换指纹、重新排队或接受迟到结果", async (t) => {
+    const code = "security_challenge_required";
+    const prompt = "登录需要浏览器安全验证";
+    const fixture = await createFixture({ childOptions: { closeOnSigterm: false } });
+    t.after(() => fixture.cleanup());
+    const { execution, job, child, calls } = fixture;
+    await execution.prepare(job, "full", "queue-1");
+    child.stderr.emit("data", Buffer.from("[verification-stop"));
+    child.stderr.emit("data", Buffer.from(`ped:${code}] fixture\n`));
+    child.stderr.emit("data", Buffer.from(`[verification-stopped:${code}] fixture\n`));
+    child.emit("close", 0, null);
+    await waitForRunFinalization(execution, job);
+    assert.equal(job.status, "failed");
+    assert.equal(job.verificationFailure, code);
+    assert.equal(job.prompt, prompt);
+    assert.match(job.lastError, /官方登录页/);
+    assert.doesNotMatch(job.logs, /正在更换|重新分配代理/);
+    assert.equal(calls.fingerprintSelections, 1);
+    assert.equal(calls.enqueues.length, 0);
+    assert.equal(calls.submissions.length, 0);
+    assert.equal(calls.success.length, 0);
+    assert.equal(calls.failure.length, 1);
+    assert.equal(job.resultSaved, false);
+    assert.equal(job.environmentAttemptId, null);
 });
 
 test("辅助任务 Sentinel 环境构造失败销毁环境", async () => {
@@ -632,7 +892,7 @@ test("取消后的旧 run 晚写会清理其捕获的临时输出", async () => 
   job.runId = "replacement-run";
   await fs.writeFile(oldTempPath, "late-canceled-output");
   child.emit("close", 0, null);
-  await fixture.flush();
+  await waitForRunFinalization(execution, job);
 
   assert.equal(job.status, "canceled");
   await assert.rejects(fs.stat(oldTempPath), { code: "ENOENT" });
@@ -888,6 +1148,146 @@ test("代理退避期间操作代次变化后不会再次入队", async () => {
   await fixture.cleanup();
 });
 
+test("terminate 延迟超过 closeGraceMs 时仍等待真实退出，不误报超时", { timeout: 2_000 }, async () => {
+  let terminateCalls = 0;
+  const fixture = await createFixture({
+    config: { closeGraceMs: 20 },
+    terminateImpl: async (target) => {
+      terminateCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      target.emit("close", 0, null);
+    },
+  });
+
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  await fixture.execution.close();
+
+  assert.equal(terminateCalls, 1);
+  assert.equal(fixture.child.killed, undefined);
+  await fixture.cleanup();
+});
+
+test("root close 后仍等待 runner 的进程树清理完成", async () => {
+  let releaseCleanup;
+  const cleanup = new Promise((resolve) => { releaseCleanup = resolve; });
+  const fixture = await createFixture({
+    waitForCleanupImpl: () => cleanup,
+  });
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  fixture.child.emit("close", 1, null);
+
+  let settled = false;
+  const closing = fixture.execution.close().then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(settled, false);
+
+  releaseCleanup();
+  await closing;
+  assert.equal(settled, true);
+  await fixture.cleanup();
+});
+
+test("terminate 或 cleanup 永不 settle 时按最终 deadline 结束关机", { timeout: 2_000 }, async () => {
+  for (const phase of ["terminate", "cleanup"]) {
+    const fixture = await createFixture({
+      config: { closeGraceMs: 10, protocolCleanupTimeoutMs: 30 },
+      ...(phase === "terminate" ? {
+        terminateImpl: (target) => {
+          target.emit("close", 1, null);
+          return new Promise(() => {});
+        },
+      } : { waitForCleanupImpl: () => new Promise(() => {}) }),
+    });
+    await fixture.execution.prepare(fixture.job, "full", "queue-1");
+    if (phase === "cleanup") fixture.child.emit("close", 1, null);
+    await assert.rejects(fixture.execution.close(), {
+      code: phase === "terminate" ? "ERR_PROTOCOL_TERMINATE_TIMEOUT" : "ERR_PROTOCOL_CLEANUP_TIMEOUT",
+    });
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("后代清理未验证时显式保留诊断，不把 root 退出冒充整树确认", async () => {
+  const fixture = await createFixture({
+    waitForCleanupImpl: async () => ({ status: "root-exited", cleanupVerified: false, descendantsVerified: false }),
+  });
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  fixture.child.emit("close", 1, null);
+  await waitForRunFinalization(fixture.execution, fixture.job);
+  assert.match(fixture.job.logs, /\[process-cleanup\].*cleanupVerified=false/);
+  await fixture.cleanup();
+});
+
+test("进程树清理失败会让 stop 和 close 显式失败", async () => {
+  for (const operation of ["stop", "close"]) {
+    const fixture = await createFixture({
+      waitForCleanupImpl: () => Promise.reject(new Error("fixture cleanup failed")),
+    });
+    await fixture.execution.prepare(fixture.job, "full", "queue-1");
+    fixture.child.emit("close", 1, null);
+
+    const action = operation === "stop"
+      ? fixture.execution.stop(fixture.job)
+      : fixture.execution.close();
+    await assert.rejects(action, /fixture cleanup failed/);
+    await fs.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("重复 stop 和 close 只调用一次 terminate", async () => {
+  let terminateCalls = 0;
+  const stopFixture = await createFixture({
+    terminateImpl: async (target) => {
+      terminateCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      target.emit("close", 1, null);
+    },
+  });
+  await stopFixture.execution.prepare(stopFixture.job, "full", "queue-1");
+  await Promise.all([
+    stopFixture.execution.stop(stopFixture.job),
+    stopFixture.execution.stop(stopFixture.job),
+  ]);
+  assert.equal(terminateCalls, 1);
+  await stopFixture.cleanup();
+
+  terminateCalls = 0;
+  const closeFixture = await createFixture({
+    terminateImpl: async (target) => {
+      terminateCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      target.emit("close", 1, null);
+    },
+  });
+  await closeFixture.execution.prepare(closeFixture.job, "full", "queue-1");
+  await Promise.all([
+    closeFixture.execution.close(),
+    closeFixture.execution.close(),
+  ]);
+  assert.equal(terminateCalls, 1);
+  await closeFixture.cleanup();
+});
+
+test("SIGABRT 诊断记录包含退出上下文并限制脱敏 stderr", async () => {
+  const password = "fixture-password-with-secrets";
+  const fixture = await createFixture();
+  fixture.job.password = password;
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+  const noisyTail = `${"x".repeat(5_000)} password=${password} https://fixture.test/login?token=query-secret&next=1`;
+  fixture.child.stderr.emit("data", Buffer.from(noisyTail));
+  fixture.child.emit("close", 134, "SIGABRT");
+  await waitForRunFinalization(fixture.execution, fixture.job);
+
+  assert.match(fixture.job.logs, /\[process-diagnostic\]/);
+  assert.match(fixture.job.logs, /mode=full/);
+  assert.match(fixture.job.logs, /stage=starting/);
+  assert.match(fixture.job.logs, /signal=SIGABRT/);
+  assert.match(fixture.job.logs, /code=134/);
+  assert.ok(fixture.job.logs.length <= 80_000);
+  assert.doesNotMatch(fixture.job.logs, /fixture-password-with-secrets|query-secret/);
+  await fixture.cleanup();
+});
+
 async function createFixture({
   config = {},
   baseline = async () => {},
@@ -898,6 +1298,9 @@ async function createFixture({
   childOptions = {},
   saveMetadataImpl = async () => {},
   selectProfileImpl = async () => "chrome146",
+  getProxyPoolImpl = (job) => job.proxyUrl || "http://fixture-{sid}:password@proxy.example:8080",
+  terminateImpl = null,
+  waitForCleanupImpl = null,
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "sub2api-execution-"));
   const child = createChild(childOptions);
@@ -926,7 +1329,11 @@ async function createFixture({
       return next;
     },
     terminate(target, signal) {
+      if (terminateImpl) return terminateImpl(target, signal);
       return target.kill(signal);
+    },
+    waitForCleanup(target) {
+      return waitForCleanupImpl ? waitForCleanupImpl(target) : Promise.resolve();
     },
   };
   const persistence = {
@@ -1001,10 +1408,11 @@ async function createFixture({
     auxiliary,
     runner,
     commands,
-    selectFingerprintProfile: async () => {
+    selectFingerprintProfile: async (options = {}) => {
       calls.fingerprintSelections += 1;
-      return selectProfileImpl();
+      return selectProfileImpl(options);
     },
+    getProxyPool: getProxyPoolImpl,
     withLock,
     enqueue: (...args) => calls.enqueues.push(args),
     schedule: () => { calls.schedules += 1; scheduleImpl?.(); },
@@ -1094,6 +1502,7 @@ function createJob(root) {
     proxyRiskRestarting: false,
     environmentAttemptId: null,
     environmentProfileId: null,
+    environmentProxyTemplate: null,
     currentPhone: null,
     phoneError: null,
     smsStatus: "idle",

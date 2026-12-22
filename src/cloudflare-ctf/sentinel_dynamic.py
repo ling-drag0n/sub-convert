@@ -40,14 +40,24 @@ def validate_browser_identity(
     """Validate the small identity contract shared by TLS and Sentinel runtime."""
 
     identity = dict(browser_identity or {})
-    profile = str(identity.get("profile") or "").strip()
-    match = re.fullmatch(r"chrome(\d+)[a-z]?", profile, re.IGNORECASE)
+    profile = str(identity.get("profile") or "").strip().lower()
+    identity["profile"] = profile
+    match = re.fullmatch(
+        r"(?P<family>edge|chrome|safari|firefox|tor)"
+        r"(?P<version>\d+[a-z]?)"
+        r"(?:_(?P<platform>android|ios|macos))?",
+        profile,
+        re.IGNORECASE,
+    )
     if not match:
         raise TlsProfileMismatchError(
-            "TLS_PROFILE_MISMATCH: Sentinel runtime requires the selected Chrome profile"
+            "TLS_PROFILE_MISMATCH: Sentinel runtime requires a concrete curl_cffi profile"
         )
 
-    expected_major = int(match.group(1))
+    family = match.group("family").lower()
+    version_token = match.group("version")
+    expected_major = int(re.match(r"\d+", version_token).group(0))
+    expected_version = safari_version(version_token) if family == "safari" else str(expected_major)
     supplied_user_agent = str(user_agent or "").strip()
     identity_user_agent = str(identity.get("userAgent") or "").strip()
     if not supplied_user_agent or not identity_user_agent:
@@ -58,22 +68,41 @@ def validate_browser_identity(
         raise TlsProfileMismatchError(
             "TLS_PROFILE_MISMATCH: TLS user-agent and Sentinel user-agent differ"
         )
-    user_agent_match = re.search(r"\bChrome/(\d+)", supplied_user_agent)
-    if not user_agent_match or int(user_agent_match.group(1)) != expected_major:
+    browser_pattern = {
+        "chrome": rf"\bChrome/{expected_major}(?:\.\d+)*(?=[\s;)]|$)",
+        "edge": rf"\bEdg/{expected_major}(?:\.\d+)*(?=[\s;)]|$)",
+        "safari": (
+            rf"\bVersion/{re.escape(expected_version)}(?:\.\d+)?\s+"
+            r"(?:Mobile/[A-Za-z0-9]+\s+)?Safari/\d"
+        ),
+        "firefox": rf"\bFirefox/{expected_major}(?:\.\d+)*(?=[\s;)]|$)",
+        "tor": rf"\bFirefox/{expected_major}(?:\.\d+)*(?=[\s;)]|$)",
+    }[family]
+    if not re.search(browser_pattern, supplied_user_agent):
         raise TlsProfileMismatchError(
-            "TLS_PROFILE_MISMATCH: Chrome version differs between profile and user-agent"
+            "TLS_PROFILE_MISMATCH: browser version differs between profile and user-agent"
         )
 
-    expected_platform = "MacIntel" if expected_major >= 119 else "Win32"
-    if str(identity.get("platform") or "") != expected_platform:
+    platform = str(identity.get("platform") or "")
+    valid_platforms = (
+        {"iPhone"} if match.group("platform") == "ios"
+        else {"Linux armv8l"} if match.group("platform") == "android"
+        else {"MacIntel"} if match.group("platform") == "macos"
+        else {"MacIntel", "Win32"}
+    )
+    if platform not in valid_platforms:
         raise TlsProfileMismatchError(
-            "TLS_PROFILE_MISMATCH: TLS platform and Sentinel platform differ"
+            "TLS_PROFILE_MISMATCH: TLS platform is inconsistent with the selected profile"
         )
-    expected_ch_ua_platform = '"macOS"' if expected_major >= 119 else '"Windows"'
-    if str(identity.get("secChUaPlatform") or "") != expected_ch_ua_platform:
-        raise TlsProfileMismatchError(
-            "TLS_PROFILE_MISMATCH: Client-Hints platform does not match the profile"
+    if family in {"chrome", "edge"}:
+        expected_ch_ua_platform = (
+            '"Android"' if match.group("platform") == "android"
+            else '"macOS"' if platform == "MacIntel" else '"Windows"'
         )
+        if str(identity.get("secChUaPlatform") or "") != expected_ch_ua_platform:
+            raise TlsProfileMismatchError(
+                "TLS_PROFILE_MISMATCH: Client-Hints platform does not match the profile"
+            )
 
     locale = str(identity.get("locale") or "").strip()
     languages = identity.get("languages")
@@ -121,22 +150,20 @@ def validate_browser_identity(
     return identity
 
 
-def runtime_user_agent_data(identity: dict[str, Any]) -> dict[str, Any]:
+def runtime_user_agent_data(identity: dict[str, Any]) -> dict[str, Any] | None:
     configured = identity.get("userAgentData")
-    if isinstance(configured, dict):
-        return dict(configured)
-    brands = [
-        {"brand": brand, "version": version}
-        for brand, version in re.findall(
-            r'"([^"]+)";v="([^"]+)"',
-            str(identity.get("secChUa") or ""),
+    return dict(configured) if isinstance(configured, dict) else None
+
+
+def safari_version(version_token: str) -> str:
+    """Convert canonical numeric curl_cffi Safari names to dotted versions."""
+
+    digits = re.sub(r"\D", "", version_token)
+    if len(digits) < 3:
+        raise TlsProfileMismatchError(
+            "TLS_PROFILE_MISMATCH: Safari profile version is not concrete"
         )
-    ]
-    return {
-        "brands": brands,
-        "mobile": str(identity.get("secChUaMobile") or "?0") == "?1",
-        "platform": "macOS" if identity["platform"] == "MacIntel" else "Windows",
-    }
+    return ".".join((digits[:2], digits[2], digits[3:]) if len(digits) > 3 else (digits[:2], digits[2]))
 
 
 def session(profile: str, proxy: str | None) -> requests.Session:
@@ -296,6 +323,7 @@ def start_runtime(
 ) -> tuple[subprocess.Popen[str], tempfile.NamedTemporaryFile[str]]:
     identity = validate_browser_identity(browser_identity, user_agent)
     screen = identity["screen"]
+    user_agent_data = runtime_user_agent_data(identity)
     runtime_input = {
         "url": page_url,
         "html": "<!doctype html><html><head></head><body></body></html>",
@@ -305,7 +333,6 @@ def start_runtime(
         "language": identity["locale"],
         "languages": identity["languages"],
         "timezoneId": identity["timezoneId"],
-        "userAgentData": runtime_user_agent_data(identity),
         "cookies": cookies or {},
         "debug": debug,
         "screenWidth": screen["width"],
@@ -317,6 +344,8 @@ def start_runtime(
         "pixelDepth": identity["pixelDepth"],
         **assets,
     }
+    if user_agent_data is not None:
+        runtime_input["userAgentData"] = user_agent_data
     input_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json")
     json.dump(runtime_input, input_file)
     input_file.flush()

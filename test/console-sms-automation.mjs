@@ -167,3 +167,61 @@ test("close cancels price queries and is idempotent while release keeps an indep
   assert.equal(releaseSignal?.aborted, false);
   assert.equal(releaseCalls, 1);
 });
+
+test("个人自定义号码池按工作区分配，后台私人池仅在管理员工作区使用", async (t) => {
+  const automation = createSmsAutomation({
+    persistence: { saveMetadata: async () => {} },
+    submitInputLocked: async () => {},
+    withLock: async (_email, callback) => callback(),
+    personalFetchImpl: async () => new Response("{}"),
+    providerOptions: { fetchImpl: async () => new Response("{}") },
+  });
+  t.after(() => automation.close());
+  const entries = "+15555550101----https://sms.fixture.test/1\n+15555550102----https://sms.fixture.test/2";
+  const makeJob = (scope) => ({ scope, email: `${scope}@fixture.test`, status: "phone", child: {}, logs: "" });
+  const [a, b, c, d, e] = ["key:a", "key:b", "key:a", "admin:admin", "admin:admin"].map(makeJob);
+  await automation.acquire(a, "custom", { entries }, { source: "personal" });
+  await automation.acquire(b, "custom", { entries }, { source: "personal" });
+  await automation.acquire(c, "custom", { entries }, { source: "personal" });
+  assert.equal(a.smsNumber, "+15555550101");
+  assert.equal(b.smsNumber, "+15555550101");
+  assert.equal(c.smsNumber, "+15555550102");
+  await assert.rejects(automation.acquire(makeJob("key:a"), "custom", { entries }, { source: "default" }),
+    { status: 403, code: "private_integration_forbidden" });
+  await automation.acquire(d, "custom", { entries }, { source: "default" });
+  await automation.acquire(e, "custom", { entries }, { source: "default" });
+  assert.equal(d.smsNumber, "+15555550101");
+  assert.equal(e.smsNumber, "+15555550102");
+});
+
+test("同一短信订单的轮询与释放固定使用取号时的客户端", async (t) => {
+  const seen = [];
+  const automation = createSmsAutomation({
+    persistence: { saveMetadata: async () => {} },
+    submitInputLocked: async (job, body) => {
+      if (body.action === "phone_otp") job.status = "working";
+    },
+    withLock: async (_email, callback) => callback(),
+    providerOptions: {
+      smsBowerApiBase: "https://sms.fixture.test",
+      fetchImpl: async (url) => {
+        const query = new URL(url).searchParams;
+        seen.push({ action: query.get("action"), key: query.get("api_key") });
+        if (query.get("action") === "getNumber") return new Response("ACCESS_NUMBER:fixture-order:15555550101");
+        if (query.get("action") === "getStatus") return new Response("STATUS_OK:654321");
+        return new Response("ACCESS_READY");
+      },
+    },
+  });
+  t.after(() => automation.close());
+  const config = { apiKey: "initial-sms-key", service: "dr", country: "1001" };
+  const job = { scope: "key:a", email: "a@fixture.test", status: "phone", child: {}, logs: "" };
+  await automation.acquire(job, "smsbower", config, { source: "personal" });
+  config.apiKey = "changed-sms-key";
+  job.status = "phone_otp";
+  await automation.poll(job);
+  automation.release(job);
+  await automation.close();
+  assert(seen.some(({ action }) => action === "getStatus"));
+  assert(seen.every(({ key }) => key === "initial-sms-key"));
+});

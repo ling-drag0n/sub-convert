@@ -1,243 +1,235 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { bootstrapConsole, consoleJson } from "../../api/console-client.mjs";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { normalizeSub2ApiTarget, sameSub2ApiTarget } from "../../../../shared/sub2api-target.mjs";
+import { consoleJson } from "../../api/console-client.mjs";
+import {
+  hasPersonalConfig,
+  personalIntegration,
+  usePersonalSettings,
+  writePersonalSettings,
+} from "../../personal-settings.mjs";
 import { formatSub2ApiProxy, normalizeSub2ApiSettings } from "../model/settings.mjs";
 import { useMonitorPolling } from "./use-monitor-polling.mjs";
+import { formatMonitorResult } from "../model/formatting.mjs";
 
-function fromAdminSettings(value) {
-  const sub2api = value?.integrations?.sub2api && typeof value.integrations.sub2api === "object"
-    ? value.integrations.sub2api
-    : {};
-  const adminApiKeyConfigured = sub2api.adminApiKey?.configured === true;
-  return {
-    ...normalizeSub2ApiSettings({
-      ...sub2api,
-      adminApiKey: adminApiKeyConfigured ? "" : sub2api.adminApiKey,
-    }),
-    adminApiKeyConfigured,
-  };
+function personalConfig(draft) {
+  const baseUrl = normalizeSub2ApiTarget(draft.baseUrl);
+  const adminApiKey = draft.adminApiKey.trim();
+  if (!adminApiKey) throw new Error("请输入你自己的 Sub2API 管理 API Key");
+  return { ...normalizeSub2ApiSettings(draft), baseUrl, adminApiKey };
 }
 
-export function useSub2ApiSettings({ ready, features, isAdmin = false, setError, setNotice }) {
-  const [settings, setSettings] = useState(() => normalizeSub2ApiSettings({}));
-  const [draft, setDraft] = useState(() => normalizeSub2ApiSettings({}));
+export function useSub2ApiSettings({ ready, features = {}, scope, isAdmin = false, setError, setNotice }) {
+  const allowDefault = isAdmin === true;
+  const personal = usePersonalSettings(scope);
+  const integration = useMemo(
+    () => personalIntegration(personal, "sub2api", { allowDefault }),
+    [allowDefault, personal],
+  );
+  const storedSettings = useMemo(
+    () => normalizeSub2ApiSettings(
+      personal?.sub2api?.config
+        && typeof personal.sub2api.config === "object"
+        && (allowDefault || personal.sub2api.source === "personal")
+        ? personal.sub2api.config
+        : {},
+    ),
+    [allowDefault, personal?.sub2api?.config, personal?.sub2api?.source],
+  );
+  const persistedSource = integration.source;
+  const [draft, setDraft] = useState(storedSettings);
+  const [draftSource, setDraftSource] = useState(persistedSource);
   const [groups, setGroups] = useState([]);
   const [proxies, setProxies] = useState([]);
   const [open, setOpen] = useState(false);
   const [error, setLocalError] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const optionsRequestRef = useRef({ id: 0, controller: null });
-  const saveRequestRef = useRef({ id: 0, controller: null });
-  const monitor = useMonitorPolling({ ready, enabled: Boolean(features.sub2apiMonitor) });
-
-  useEffect(() => {
-    if (!ready || !isAdmin) return undefined;
-    const controller = new AbortController();
-    void consoleJson("/api/admin/settings", {
-      signal: controller.signal,
-      ensureSession: false,
-    }).then((data) => {
-      if (!controller.signal.aborted) setSettings(fromAdminSettings(data));
-    }).catch((requestError) => {
-      if (!controller.signal.aborted) setError(requestError.message);
-    });
-    return () => controller.abort();
-  }, [isAdmin, ready, setError]);
-  useEffect(() => {
-    const monitorEnabled = Boolean(monitor.status.enabled);
-    setSettings((current) => (
-      current.monitorEnabled === monitorEnabled ? current : { ...current, monitorEnabled }
-    ));
-  }, [monitor.status.enabled]);
-  useEffect(() => () => {
-    optionsRequestRef.current.controller?.abort();
-    optionsRequestRef.current = {
-      id: optionsRequestRef.current.id + 1,
-      controller: null,
-    };
-    saveRequestRef.current.controller?.abort();
-    saveRequestRef.current = {
-      id: saveRequestRef.current.id + 1,
-      controller: null,
-    };
-  }, []);
-
-  const invalidateOptionsRequest = useCallback(() => {
-    optionsRequestRef.current.controller?.abort();
-    optionsRequestRef.current = {
-      id: optionsRequestRef.current.id + 1,
-      controller: null,
-    };
+  const optionsRequest = useRef(null);
+  const invalidateOptions = useCallback(() => {
+    optionsRequest.current?.abort();
+    optionsRequest.current = null;
     setLoading(false);
-  }, []);
-
-  const invalidateSaveRequest = useCallback(() => {
-    saveRequestRef.current.controller?.abort();
-    saveRequestRef.current = {
-      id: saveRequestRef.current.id + 1,
-      controller: null,
-    };
-    setSaving(false);
-  }, []);
-
-  const openSettings = useCallback(() => {
-    invalidateOptionsRequest();
-    invalidateSaveRequest();
-    setDraft({ ...settings, monitorEnabled: Boolean(monitor.status.enabled) });
     setGroups([]);
     setProxies([]);
+  }, []);
+  const monitor = useMonitorPolling({ ready, enabled: Boolean(features.sub2apiMonitor && isAdmin) });
+
+  useEffect(() => {
+    if (!open) {
+      setDraft(storedSettings);
+      setDraftSource(persistedSource);
+    }
+  }, [open, persistedSource, storedSettings]);
+  useEffect(() => {
+    setOpen(false);
+    optionsRequest.current?.abort();
+    optionsRequest.current = null;
+    setDraft(storedSettings);
+    setDraftSource(persistedSource);
+    setGroups([]);
+    setProxies([]);
+    setLoading(false);
+    setLocalError("");
+    return () => optionsRequest.current?.abort();
+  }, [allowDefault, scope]);
+
+  const source = allowDefault
+    ? (open ? draftSource : persistedSource)
+    : "personal";
+  const effective = persistedSource === "personal" ? storedSettings : normalizeSub2ApiSettings({});
+  const openSettings = useCallback(() => {
+    invalidateOptions();
+    setDraft(storedSettings);
+    setDraftSource(persistedSource);
     setLocalError("");
     setOpen(true);
-  }, [invalidateOptionsRequest, invalidateSaveRequest, monitor.status.enabled, settings]);
-
+  }, [invalidateOptions, persistedSource, storedSettings]);
   const closeSettings = useCallback(() => {
-    invalidateOptionsRequest();
-    invalidateSaveRequest();
-    setGroups([]);
-    setProxies([]);
+    invalidateOptions();
     setLocalError("");
     setOpen(false);
-  }, [invalidateOptionsRequest, invalidateSaveRequest]);
-
+  }, [invalidateOptions]);
   const setSub2apiOpen = useCallback((nextOpen) => {
     if (nextOpen) openSettings();
     else closeSettings();
   }, [closeSettings, openSettings]);
-
   const update = useCallback((values) => {
-    invalidateOptionsRequest();
-    invalidateSaveRequest();
-    setGroups([]);
-    setProxies([]);
-    setDraft((current) => ({ ...current, ...values }));
-  }, [invalidateOptionsRequest, invalidateSaveRequest]);
+    const next = { ...draft, ...values };
+    const targetChanged = !sameSub2ApiTarget(draft.baseUrl, next.baseUrl);
+    if (targetChanged || draft.adminApiKey.trim() !== next.adminApiKey.trim()) {
+      invalidateOptions();
+      setLocalError("");
+      next.groupIds = [];
+      next.proxyId = "";
+      if (targetChanged && draft.baseUrl.trim()) next.adminApiKey = "";
+    }
+    setDraft(next);
+  }, [draft, invalidateOptions]);
+  const setSource = useCallback((nextSource) => {
+    invalidateOptions();
+    setDraftSource(allowDefault && nextSource === "default" ? "default" : "personal");
+    setLocalError("");
+  }, [allowDefault, invalidateOptions]);
+  const clearPersonal = useCallback(() => {
+    try {
+      invalidateOptions();
+      writePersonalSettings(scope, { sub2api: { source: "personal", config: {} } });
+      setDraft(normalizeSub2ApiSettings({}));
+      setDraftSource("personal");
+      setLocalError("");
+    } catch (clearError) {
+      setLocalError(clearError.message);
+    }
+  }, [invalidateOptions, scope]);
   const toggleGroup = useCallback((groupId, checked) => {
-    invalidateSaveRequest();
     setDraft((current) => {
       const selected = new Set(current.groupIds);
       if (checked) selected.add(String(groupId));
       else selected.delete(String(groupId));
       return { ...current, groupIds: [...selected] };
     });
-  }, [invalidateSaveRequest]);
+  }, []);
   const selectAllGroups = useCallback(() => {
-    invalidateSaveRequest();
-    setDraft((current) => ({ ...current, groupIds: groups.map((group) => String(group.id)) }));
-  }, [groups, invalidateSaveRequest]);
+    setDraft((current) => ({
+      ...current,
+      groupIds: [...new Set([...current.groupIds, ...groups.map((group) => String(group.id))])],
+    }));
+  }, [groups]);
   const clearGroups = useCallback(() => {
-    invalidateSaveRequest();
     setDraft((current) => ({ ...current, groupIds: [] }));
-  }, [invalidateSaveRequest]);
+  }, []);
 
-  const loadOptions = useCallback(async (nextSettings = draft) => {
-    invalidateOptionsRequest();
-    const requestId = optionsRequestRef.current.id + 1;
+  const loadOptions = useCallback(async () => {
+    optionsRequest.current?.abort();
     const controller = new AbortController();
-    optionsRequestRef.current = { id: requestId, controller };
+    optionsRequest.current = controller;
     setLoading(true);
     setLocalError("");
     try {
+      const integration = source === "personal"
+        ? { source: "personal", config: personalConfig(draft) }
+        : { source: "default" };
       const data = await consoleJson("/api/sub2api/options", {
         method: "POST",
-        body: "{}",
+        body: JSON.stringify({ integrations: { sub2api: integration } }),
         signal: controller.signal,
       });
-      if (controller.signal.aborted || optionsRequestRef.current.id !== requestId) return;
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
       setGroups(Array.isArray(data.groups) ? data.groups : []);
       setProxies(Array.isArray(data.proxies) ? data.proxies : []);
+      setLocalError([
+        data.errors?.groups && `号池列表：${data.errors.groups}`,
+        data.errors?.proxies && `代理列表：${data.errors.proxies}`,
+      ].filter(Boolean).join("；"));
     } catch (requestError) {
-      if (controller.signal.aborted || optionsRequestRef.current.id !== requestId) return;
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
       setGroups([]);
       setProxies([]);
       setLocalError(requestError.message);
     } finally {
-      if (optionsRequestRef.current.id === requestId) {
-        optionsRequestRef.current.controller = null;
+      if (optionsRequest.current === controller) {
+        optionsRequest.current = null;
         setLoading(false);
       }
     }
-  }, [draft, invalidateOptionsRequest]);
+  }, [draft, source]);
 
-  const save = useCallback(async (event) => {
+  const save = useCallback((event) => {
     event.preventDefault();
-    if (!isAdmin) {
-      setLocalError("Sub2API 目标由管理员统一管理，访客和 Key 只能使用已授权配置");
-      return;
-    }
-    const baseUrl = String(draft.baseUrl || "").trim();
-    const adminApiKey = String(draft.adminApiKey || "").trim();
-    if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) return setLocalError("请输入 http:// 或 https:// 开头的 Sub2API 后端地址");
-    if (!adminApiKey && !draft.adminApiKeyConfigured) return setLocalError("请输入 Sub2API 管理员 API Key");
-    const next = {
-      ...normalizeSub2ApiSettings(draft),
-      baseUrl: baseUrl.replace(/\/+$/, ""),
-      adminApiKey,
-    };
-    const requestId = saveRequestRef.current.id + 1;
-    const controller = new AbortController();
-    saveRequestRef.current = { id: requestId, controller };
     setSaving(true);
     try {
-      const saved = await consoleJson("/api/admin/settings", {
-        method: "PATCH",
-        ensureSession: false,
-        body: JSON.stringify({
-          integrations: {
-            sub2api: {
-              baseUrl: next.baseUrl,
-              groupIds: next.groupIds,
-              proxyId: next.proxyId,
-              concurrency: next.concurrency === "" ? "" : Number(next.concurrency),
-              loadFactor: next.loadFactor === "" ? "" : Number(next.loadFactor),
-              priority: next.priority === "" ? "" : Number(next.priority),
-              modelWhitelist: next.modelWhitelist,
-              codexFingerprintMode: next.codexFingerprintMode,
-              monitorEnabled: next.monitorEnabled,
-              ...(adminApiKey ? { adminApiKey } : {}),
-            },
-          },
-        }),
-        signal: controller.signal,
+      if (allowDefault && draftSource === "default") {
+        writePersonalSettings(scope, { sub2api: { source: "default", config: storedSettings } });
+        closeSettings();
+        return;
+      }
+      writePersonalSettings(scope, {
+        sub2api: { source: "personal", config: personalConfig(draft) },
       });
-      const nextMonitor = await monitor.load({ signal: controller.signal });
-      if (controller.signal.aborted || saveRequestRef.current.id !== requestId) return;
-      setSettings(fromAdminSettings(saved));
-      await bootstrapConsole({ force: true, signal: controller.signal });
-      monitor.setStatus(nextMonitor);
       closeSettings();
-      setLocalError("");
-    } catch (requestError) {
-      if (!controller.signal.aborted && saveRequestRef.current.id === requestId) {
-        setLocalError(requestError.message);
-      }
+    } catch (saveError) {
+      setLocalError(saveError.message);
     } finally {
-      if (saveRequestRef.current.id === requestId) {
-        saveRequestRef.current.controller = null;
-        setSaving(false);
-      }
+      setSaving(false);
     }
-  }, [closeSettings, draft, isAdmin, monitor]);
+  }, [allowDefault, closeSettings, draft, draftSource, scope, storedSettings]);
 
   const checkMonitor = useCallback(async () => {
     try {
       const data = await monitor.checkNow();
       if (data) {
-        setNotice(formatMonitorResult(data.result));
-        setError("");
+        setNotice?.(formatMonitorResult(data.result));
+        setError?.("");
       }
     } catch (requestError) {
       if (open) setLocalError(requestError.message);
-      else setError(requestError.message);
+      else setError?.(requestError.message);
     }
   }, [monitor, open, setError, setNotice]);
 
+  const personalConfigured = hasPersonalConfig(personal, "sub2api", { allowDefault });
+  const selectedSummary = source === "personal"
+    ? personalConfigured && storedSettings.baseUrl
+      ? `本机配置 · ${storedSettings.baseUrl}`
+      : "本机未配置"
+    : features.sub2apiConfigured ? "管理员后台默认" : "管理员后台未配置";
   return {
-    sub2apiSettings: settings,
+    sub2apiSettings: effective,
     sub2apiDraft: draft,
     sub2apiGroups: groups,
     sub2apiProxies: proxies,
     sub2apiOpen: open,
+    sub2apiSource: source,
+    sub2apiSummary: selectedSummary,
+    sub2apiDefaultConfigured: allowDefault && features.sub2apiConfigured === true,
+    sub2apiPersonalConfigured: personalConfigured,
+    sub2apiReady: persistedSource === "personal"
+      ? personalConfigured && Boolean(storedSettings.baseUrl && storedSettings.adminApiKey)
+      : allowDefault && Boolean(features.sub2apiConfigured),
+    sub2apiIntegration: integration,
     setSub2apiOpen,
+    setSub2apiSource: setSource,
+    clearSub2ApiPersonal: clearPersonal,
     sub2apiError: error,
     sub2apiLoading: loading,
     sub2apiSaving: saving,
@@ -249,21 +241,10 @@ export function useSub2ApiSettings({ ready, features, isAdmin = false, setError,
     loadSub2ApiOptions: loadOptions,
     saveSub2Api: save,
     monitorStatus: monitor.status,
+    monitorError: monitor.error,
     monitorChecking: monitor.checking,
     checkMonitor,
     formatSub2ApiProxy,
+    isAdmin,
   };
-}
-
-function formatMonitorResult(result) {
-  if (!result || typeof result !== "object") return "号池巡检已完成";
-  const parts = [`检查 ${Number(result.checked || 0)} 条异常记录`];
-  if (result.started) parts.push(`已启动自动修复 ${result.started} 条`);
-  if (result.updated) parts.push(`已更新 ${result.updated} 条`);
-  if (result.blocked) parts.push(`永久跳过 ${result.blocked} 条`);
-  if (result.ineligible) parts.push(`需人工 ${result.ineligible} 条`);
-  if (result.missingTask) parts.push(`本地无任务 ${result.missingTask} 条`);
-  if (result.busy) parts.push(`正在运行 ${result.busy} 条`);
-  if (result.cooldown) parts.push(`冷却中 ${result.cooldown} 条`);
-  return parts.join("，");
 }

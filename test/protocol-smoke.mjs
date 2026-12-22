@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { createLoopbackProxy } from "./helpers/loopback-proxy.mjs";
+import { validateSub2ApiOutput } from "../src/job-output.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-protocol-"));
@@ -29,9 +31,11 @@ mockServer.stderr.setEncoding("utf8");
 mockServer.stdout.on("data", (chunk) => { serverLogs = `${serverLogs}${chunk}`.slice(-20_000); });
 mockServer.stderr.on("data", (chunk) => { serverLogs = `${serverLogs}${chunk}`.slice(-20_000); });
 const serverExit = new Promise((resolve) => mockServer.once("exit", resolve));
+let checkpointProxy;
 
 try {
   await waitForServer();
+  checkpointProxy = await createLoopbackProxy(baseUrl);
   const login = await runNode([
     path.join(projectRoot, "src", "protocol-login.mjs"),
     "--email",
@@ -48,20 +52,19 @@ try {
     checkpointPath,
     "--verbose",
   ], [
-    { pattern: /Email OTP \(r=resend/, value: "r" },
-    { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60123456789" },
     { pattern: /Phone OTP \(r=resend/, value: "654321" },
   ]);
   assert.equal(login.code, 0, processFailure("protocol login", login));
-  assert.equal(login.completedInputSteps, 4, processFailure("protocol input", login));
-  assert.match(login.output, /Resend request accepted/);
+  assert.equal(login.completedInputSteps, 2, processFailure("protocol input", login));
   assert.match(login.output, /Saved sub2api import/);
   assert.equal(await fileExists(checkpointPath), false);
 
   const firstExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(firstExport.type, "sub2api-data");
   assert.equal(firstExport.accounts?.[0]?.credentials?.email, "add-phone-page@example.com");
+  assertExportIdentity(firstExport, "add-phone-page@example.com");
+  validateSub2ApiOutput(firstExport, "add-phone-page@example.com");
 
   const passwordAddResultPath = path.join(tempRoot, "password-add-result.json");
   const newPassword = "Added_Test_4826!";
@@ -124,6 +127,9 @@ try {
     CHATGPT_NEW_PASSWORD: "Checkpoint_Test_4826!",
     SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
     SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+    TOSUB2_TLS_PROFILE: environmentProfileId,
+    CHATGPT_PROXY_URL: checkpointProxy.url,
+    NO_PROXY: "*",
   });
   assert.equal(checkpointPasswordAdd.code, 0, processFailure("checkpoint add password", checkpointPasswordAdd));
   assert.equal(checkpointPasswordAdd.completedInputSteps, 1, processFailure("checkpoint add password input", checkpointPasswordAdd));
@@ -170,6 +176,9 @@ try {
     CHATGPT_NEW_PASSWORD: "Attempt_Mismatch_4826!",
     SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
     SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+    TOSUB2_TLS_PROFILE: environmentProfileId,
+    CHATGPT_PROXY_URL: checkpointProxy.url,
+    NO_PROXY: "*",
   });
   assert.equal(attemptMismatch.code, 0, processFailure("attempt mismatch checkpoint", attemptMismatch));
   assert.match(attemptMismatch.output, /Saved login checkpoint cannot be reused: CHECKPOINT_INVALID: checkpoint environment identity does not match/);
@@ -214,6 +223,9 @@ try {
     CHATGPT_NEW_PASSWORD: "Profile_Mismatch_4826!",
     SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: environmentAttemptId,
     SUB_CONVERT_ENVIRONMENT_PROFILE_ID: environmentProfileId,
+    TOSUB2_TLS_PROFILE: environmentProfileId,
+    CHATGPT_PROXY_URL: checkpointProxy.url,
+    NO_PROXY: "*",
   });
   assert.equal(profileMismatch.code, 0, processFailure("profile mismatch checkpoint", profileMismatch));
   assert.match(profileMismatch.output, /Saved login checkpoint cannot be reused: CHECKPOINT_INVALID: checkpoint environment identity does not match/);
@@ -262,6 +274,12 @@ try {
   const refreshedExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(refreshedExport.type, "sub2api-data");
   assert.equal(refreshedExport.accounts?.[0]?.credentials?.refresh_token, "mock-refresh-token");
+  assertExportIdentity(refreshedExport, "add-phone-page@example.com");
+  validateSub2ApiOutput(refreshedExport, "add-phone-page@example.com");
+  assert.notEqual(
+    decodeJwtPayload(firstExport.accounts?.[0]?.credentials?.id_token).sid,
+    decodeJwtPayload(refreshedExport.accounts?.[0]?.credentials?.id_token).sid,
+  );
 
   const riskOutputPath = path.join(tempRoot, "risk-sub2api.json");
   const riskLogin = await runNode([
@@ -279,7 +297,13 @@ try {
     "--verbose",
   ]);
   assert.equal(riskLogin.code, 1, processFailure("risk-control detection", riskLogin));
-  assert.match(riskLogin.output, /\[proxy-risk-retry\]/);
+  assert.match(riskLogin.output, /\[verification-stopped:security_challenge_required\]/);
+  assert.doesNotMatch(riskLogin.output, /\[proxy-risk-retry\]/);
+  assert.equal(
+    (riskLogin.output.match(/> GET .*\/oauth\/authorize\b/g) || []).length,
+    1,
+    "a verification page must stop OAuth after the first authorize request",
+  );
   assert.doesNotMatch(riskLogin.output, /Email OTP \(r=resend/);
   assert.equal(await fileExists(riskOutputPath), false);
 
@@ -298,7 +322,6 @@ try {
     phoneInvalidStateOutputPath,
     "--verbose",
   ], [
-    { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60111111111" },
     { pattern: /Enter another phone number/, value: "+60122222222" },
     { pattern: /Phone OTP \(r=resend/, value: "654321" },
@@ -324,7 +347,6 @@ try {
     phoneChangeInvalidStepOutputPath,
     "--verbose",
   ], [
-    { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60111111111" },
     { pattern: /Phone OTP \(r=resend/, value: "p" },
     { pattern: /Phone number, E\.164 format/, value: "+60122222222" },
@@ -355,7 +377,12 @@ try {
     "--verbose",
   ]);
   assert.equal(unexpectedPageLogin.code, 1, processFailure("unexpected login page", unexpectedPageLogin));
-  assert.match(unexpectedPageLogin.output, /UNEXPECTED_LOGIN_PAGE/);
+  assert.match(unexpectedPageLogin.output, /SESSION_SELECTION_INVALID/);
+  assert.equal(
+    (unexpectedPageLogin.output.match(/> GET .*\/oauth\/authorize\b/g) || []).length,
+    2,
+    "expired OAuth state must restart through OAuth authorize",
+  );
   assert.doesNotMatch(unexpectedPageLogin.output, /Email OTP \(r=resend/);
   assert.equal(await fileExists(unexpectedPageOutputPath), false);
 
@@ -395,11 +422,17 @@ try {
     phoneRiskOutputPath,
     "--verbose",
   ], [
-    { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60123456789" },
   ]);
   assert.equal(phoneRiskLogin.code, 1, processFailure("phone security-check page", phoneRiskLogin));
-  assert.match(phoneRiskLogin.output, /\[proxy-risk-retry\]/);
+  assert.match(phoneRiskLogin.output, /\[verification-stopped:security_challenge_required\]/);
+  assert.doesNotMatch(phoneRiskLogin.output, /\[proxy-risk-retry\]/);
+  assert.equal(
+    (phoneRiskLogin.output.match(/> POST .*\/api\/accounts\/add-phone\/send\b/g) || []).length,
+    1,
+    "a verification page must stop phone verification without channel fallback or retry",
+  );
+  assert.doesNotMatch(phoneRiskLogin.output, /Phone OTP \(r=resend/);
   assert.doesNotMatch(phoneRiskLogin.output, /Enter another phone number/);
   assert.equal(await fileExists(phoneRiskOutputPath), false);
 
@@ -421,24 +454,22 @@ try {
     profileCheckpointPath,
     "--verbose",
   ], [
-    { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60123456789" },
     { pattern: /Phone OTP \(r=resend/, value: "654321" },
   ]);
   assert.equal(profileCompleted.code, 0, processFailure("profile completion", profileCompleted));
-  assert.equal(profileCompleted.completedInputSteps, 3, processFailure("profile input", profileCompleted));
-  assert.match(profileCompleted.output, /age between 20 and 50/);
-  assert.match(profileCompleted.output, /fresh security token/);
-  assert.match(profileCompleted.output, /Account profile completed/);
-  assert.match(profileCompleted.output, /Start Codex OAuth flow/);
+  assert.equal(profileCompleted.completedInputSteps, 2, processFailure("profile input", profileCompleted));
+  assert.match(profileCompleted.output, /Start OAuth authorization/);
   const profileExport = JSON.parse(await fs.readFile(profileOutputPath, "utf8"));
-  assert.equal(profileExport.accounts?.[0]?.credentials?.email, "add-phone-page@example.com");
+  assert.equal(profileExport.accounts?.[0]?.credentials?.email, "account-profile@example.com");
   assert.equal(await fileExists(profileCheckpointPath), false);
+  assert.ok(checkpointProxy.requests.length > 3, "Console checkpoint 流程必须通过代理访问本地上游，即使 NO_PROXY=*");
   console.log("protocol smoke tests passed");
 } catch (error) {
   error.message = `${error.message}\nMock server output:\n${serverLogs}`;
   throw error;
 } finally {
+  await checkpointProxy?.close();
   if (isRunning(mockServer)) mockServer.kill("SIGKILL");
   await Promise.race([serverExit, delay(2_000)]);
   await fs.rm(tempRoot, { recursive: true, force: true });
@@ -536,4 +567,22 @@ function delay(ms) {
 
 function isRunning(processHandle) {
   return processHandle.exitCode === null && processHandle.signalCode === null;
+}
+
+function assertExportIdentity(data, email) {
+  const account = data.accounts?.find((candidate) => candidate?.credentials?.email === email);
+  assert.ok(account, `missing exported account for ${email}`);
+  assert.equal(account.credentials?.chatgpt_account_id, "mock-account-id");
+  assert.equal(account.extra?.account_id, "mock-account-id");
+  assert.equal(account.extra?.chatgpt_account_id, "mock-account-id");
+  assert.notEqual(decodeJwtPayload(account.credentials?.id_token).sid, "mock-account-id");
+  assert.equal(
+    decodeJwtPayload(account.credentials?.id_token)["https://api.openai.com/auth"]?.chatgpt_account_id,
+    "mock-account-id",
+  );
+}
+
+function decodeJwtPayload(token) {
+  const encoded = String(token || "").split(".")[1];
+  return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
 }

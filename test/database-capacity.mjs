@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createAdminFixture } from "./helpers/admin-fixture.mjs";
 
-const fixture = await createAdminFixture();
+const fixture = await createAdminFixture({ authorizationProxy: true });
 try {
   const admin = fixture.client();
   assert.equal((await admin.login()).status, 200);

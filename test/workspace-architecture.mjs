@@ -16,7 +16,7 @@ test("workspace entry remains a composition root", async () => {
   assert.match(source, /createAccountsStore/);
   assert.match(source, /createWorkspaceLifecycle/);
   assert.match(source, /createWorkspaceOperations/);
-  assert.match(source, /createWorkspaceNotifier/);
+  assert.match(source, /createNotifier/);
   assert.match(source, /createWorkspaceDownloads/);
   assert.match(source, /createConvertController/);
   assert.match(source, /createSplitController/);
@@ -31,5 +31,5 @@ test("workspace entry remains a composition root", async () => {
 test("workspace entry is reachable from the real web entry", async () => {
   const source = await fs.readFile(mainPath, "utf8");
   assert.match(source, /import\s+\{\s*mountWorkspace\s*\}\s+from\s+["'][^"']*workspace-controller\.mjs["']/);
-  assert.match(source, /mountWorkspace\(document\.querySelector\("#app"\)\)/);
+  assert.match(source, /mountWorkspace\(document\.querySelector\("#app"\),\s*\{\s*mountProxyInput:\s*mountReloginProxy\s*\}\)/);
 });

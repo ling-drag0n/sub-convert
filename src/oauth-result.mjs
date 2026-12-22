@@ -64,8 +64,15 @@ export function validateOAuthResult(document, { email, accountId = "", requireCo
       value["https://api.openai.com/auth"]?.account_id,
     ]),
   ].map(text).filter(Boolean));
-  if (accountIds.size > 1 || accountId && (accountIds.size !== 1 || !accountIds.has(text(accountId)))) {
+  if (accountIds.size > 1) {
+    throw invalid("account_mismatch", "授权结果内部的账号 ID 不一致");
+  }
+  if (accountId && (accountIds.size !== 1 || !accountIds.has(text(accountId)))) {
     throw invalid("account_mismatch", "授权结果中的账号 ID 与指定账号不一致");
+  }
+  const workspaceId = text(source.extra?.workspace_id);
+  if (workspaceId && accountIds.size && !accountIds.has(workspaceId)) {
+    throw invalid("account_mismatch", "授权结果中的空间 ID 与账号 ID 不一致");
   }
   return {
     ...credential,

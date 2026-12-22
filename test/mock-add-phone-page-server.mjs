@@ -5,13 +5,14 @@ const port = Number(process.argv[2] || 4492);
 const base = `http://127.0.0.1:${port}`;
 const publicBase = process.argv[3] || base;
 
-const idTokenPayload = Buffer.from(JSON.stringify({
-  email: "add-phone-page@example.com",
-  sid: "mock-account-id",
-  sub: "mock-user-id",
-})).toString("base64url");
+let oauthTokenIssueCount = 0;
+const refreshEmailByToken = new Map();
 
 let lastLoginHint = "";
+let lastDeviceId = "";
+let codexState = "";
+let oauthMode = false;
+let oauthNeedsEmail = false;
 let addPasswordMode = false;
 
 const server = http.createServer(async (req, res) => {
@@ -29,8 +30,22 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/api/auth/csrf") return sendJson(res, 200, { csrfToken: "mock-csrf" });
   if (req.method === "POST" && url.pathname === "/api/auth/signin/openai") {
     lastLoginHint = url.searchParams.get("login_hint") || "";
+    lastDeviceId = url.searchParams.get("ext-oai-did") || "";
+    oauthMode = false;
+    oauthNeedsEmail = false;
     addPasswordMode = url.searchParams.get("post_login_add_password") === "true";
     return sendJson(res, 200, { url: `${publicBase}/api/accounts/authorize` });
+  }
+  if (req.method === "POST" && url.pathname === "/api/accounts/authorize/continue") {
+    const payload = parseJson(body);
+    if (!oauthMode || payload?.username?.value !== lastLoginHint) {
+      return sendJson(res, 400, { error: { message: "missing OAuth account context" } });
+    }
+    return sendJson(res, 200, {
+      continue_url: `${publicBase}/email-verification`,
+      page: { type: "email_verification" },
+      "oai-client-auth-session": { email: lastLoginHint },
+    });
   }
   if (req.method === "GET" && url.pathname === "/api/accounts/authorize") {
     if (lastLoginHint === "risk-control@example.com") {
@@ -90,6 +105,12 @@ const server = http.createServer(async (req, res) => {
         method: "GET",
         page: { type: "reset_password_new_password" },
         "oai-client-auth-session": { email_verified: true, post_login_add_password: true },
+      });
+    }
+    if (oauthMode) {
+      return sendJson(res, 200, {
+        continue_url: `${publicBase}/choose-an-account`,
+        "oai-client-auth-session": { email_verified: true },
       });
     }
     return sendJson(res, 200, {
@@ -162,9 +183,35 @@ const server = http.createServer(async (req, res) => {
     });
   }
   if (req.method === "GET" && url.pathname === "/api/auth/callback/openai") return redirect(res, `${publicBase}/`);
-  if (req.method === "GET" && url.pathname === "/web-callback") return redirect(res, `${publicBase}/`);
+  if (req.method === "GET" && url.pathname === "/web-callback") {
+    return redirect(res, oauthNeedsEmail ? `${publicBase}/choose-an-account` : `${publicBase}/`);
+  }
   if (req.method === "GET" && url.pathname === "/oauth/authorize") {
-    return redirect(res, `${publicBase}/choose-an-account`);
+    lastLoginHint = url.searchParams.get("login_hint") || "";
+    lastDeviceId = url.searchParams.get("device_id") || url.searchParams.get("ext-oai-did") || "";
+    codexState = url.searchParams.get("state") || "";
+    oauthMode = true;
+    oauthNeedsEmail = lastLoginHint === "wrong-email-otp@example.com";
+    addPasswordMode = false;
+    res.setHeader("set-cookie", [
+      `oai-auth-state=${encodeURIComponent(codexState)}; Path=/`,
+      `oai-device-id=${encodeURIComponent(lastDeviceId)}; Path=/`,
+    ]);
+    if (lastLoginHint === "risk-control@example.com") {
+      return sendText(res, 403, "<html><title>Just a moment...</title><div id=\"challenge-platform\"></div></html>", "text/html");
+    }
+    if (lastLoginHint === "unexpected-page@example.com") {
+      return redirect(res, `${publicBase}/device-confirmation`);
+    }
+    if (lastLoginHint === "banned@example.com") {
+      return sendJson(res, 403, {
+        error: {
+          message: "Your account has been deactivated.",
+          code: "account_deactivated",
+        },
+      });
+    }
+    return redirect(res, oauthNeedsEmail ? `${publicBase}/email-verification` : `${publicBase}/choose-an-account`);
   }
   if (req.method === "GET" && url.pathname === "/choose-an-account") {
     return sendText(res, 200, '<html><input name="session_id" value="us_1234567890abcdef"></html>', "text/html");
@@ -236,14 +283,32 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && url.pathname === "/api/accounts/workspace/select") {
     const callback = new URL("http://localhost:1455/auth/callback");
     callback.searchParams.set("code", "mock-authorization-code");
-    callback.searchParams.set("state", "mock-state");
+    callback.searchParams.set("state", codexState);
     return sendJson(res, 200, { continue_url: callback.toString() });
   }
   if (req.method === "POST" && url.pathname === "/oauth/token") {
+    oauthTokenIssueCount += 1;
+    const tokenRequest = new URLSearchParams(body);
+    const grantType = tokenRequest.get("grant_type");
+    let refreshToken;
+    let tokenEmail;
+    if (grantType === "refresh_token") {
+      refreshToken = tokenRequest.get("refresh_token") || "mock-refresh-token";
+      tokenEmail = refreshEmailByToken.get(refreshToken) || lastLoginHint || "add-phone-page@example.com";
+    } else {
+      tokenEmail = lastLoginHint || "add-phone-page@example.com";
+      refreshToken = oauthTokenIssueCount === 1
+        ? "mock-refresh-token"
+        : `mock-refresh-token-${oauthTokenIssueCount}`;
+      refreshEmailByToken.set(refreshToken, tokenEmail);
+    }
+    const sid = grantType === "refresh_token"
+      ? `authsess-add-phone-refresh-${oauthTokenIssueCount}`
+      : "authsess-add-phone-initial";
     return sendJson(res, 200, {
       access_token: "mock-access-token",
-      refresh_token: "mock-refresh-token",
-      id_token: `e30.${idTokenPayload}.signature`,
+      refresh_token: refreshToken,
+      id_token: `e30.${encodeIdTokenPayload(sid, tokenEmail)}.signature`,
     });
   }
   return sendJson(res, 404, { error: "not found" });
@@ -280,6 +345,18 @@ function parseJson(value) {
   } catch {
     return null;
   }
+}
+
+function encodeIdTokenPayload(sid, email) {
+  return Buffer.from(JSON.stringify({
+    email,
+    sid,
+    sub: "mock-user-id",
+    "https://api.openai.com/auth": {
+      user_id: "mock-user-id",
+      chatgpt_account_id: "mock-account-id",
+    },
+  })).toString("base64url");
 }
 
 function isAgeBetween(birthdate, minAge, maxAge) {

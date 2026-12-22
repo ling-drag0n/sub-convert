@@ -70,11 +70,21 @@ try {
   const profileListTransport = new TlsFingerprintTransport({ enabled: true, profile: "chrome142" });
   profileListTransport.send = async (message) => {
     assert.equal(message.operation, "list_profiles");
-    return { profiles: ["chrome146", "chrome142", "chrome146", "firefox135", "chrome"] };
+    return {
+      profiles: [
+        "chrome146",
+        "chrome145_android",
+        "chrome142",
+        "firefox135",
+        "safari15_3",
+        "safari153",
+        "chrome",
+      ],
+    };
   };
   assert.deepEqual(
     await profileListTransport.listSupportedProfiles(),
-    ["chrome146", "chrome142"],
+    ["chrome146", "chrome145_android", "chrome142", "safari153", "firefox135"],
   );
   await profileListTransport.close();
 
@@ -85,6 +95,15 @@ try {
   assert.equal(identityHeaders["sec-ch-ua-platform"], '"macOS"');
   assert.match(identityHeaders["sec-ch-ua"], /"Chromium";v="142"/);
   await identityTransport.close();
+
+  const safariTransport = new TlsFingerprintTransport({ enabled: true, profile: "safari153" });
+  const safariResponse = await safariTransport.request("GET", `http://127.0.0.1:${address.port}/identity`);
+  const safariHeaders = (await safariResponse.json()).headers;
+  assert.match(safariHeaders["user-agent"], /Version\/15\.3 Safari\/605\.1\.15/);
+  assert.equal(safariHeaders["sec-ch-ua"], undefined);
+  assert.equal(safariHeaders["sec-ch-ua-mobile"], undefined);
+  assert.equal(safariHeaders["sec-ch-ua-platform"], undefined);
+  await safariTransport.close();
 
   const postResponse = await transport.request("POST", `http://127.0.0.1:${address.port}/post`, {
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -162,7 +181,8 @@ try {
     exhaustedRetry.request("POST", "https://auth.openai.com/api/accounts/add-phone/send", {
       retryRiskControl: true,
     }),
-    /PROXY_RISK_CONTROL.*after 3 same-proxy retries/,
+    (error) => error.code === "security_challenge_required"
+      && /PROXY_RISK_CONTROL.*after 3 same-proxy retries/.test(error.message),
   );
   assert.equal(exhaustedRequests, 4);
 
@@ -191,6 +211,34 @@ try {
   );
   assert.equal(badRequestResponse.status, 400);
   assert.equal(ordinaryBadRequestCount, 1, "ordinary JSON 400 responses must not be retried as proxy risk control");
+
+  const normalEmailPage = new TlsFingerprintTransport({
+    enabled: true,
+    profile: "chrome146",
+    sameProxyRiskRetries: 3,
+    sameProxyRiskRetryDelayMs: 0,
+  });
+  let normalEmailPageRequests = 0;
+  normalEmailPage.send = async (message) => {
+    if (message.operation === "configure") return { profile: "chrome146", identityProfile: "chrome146" };
+    normalEmailPageRequests += 1;
+    return {
+      status: 200,
+      headers: [["content-type", "text/html"], ["cf-mitigated", "challenge"]],
+      body: Buffer.from(
+        '<html><title>Check your email</title><script src="/cdn-cgi/challenge-platform/asset.js"></script><input name="code"></html>',
+      ).toString("base64"),
+      cookies: [],
+    };
+  };
+  await normalEmailPage.configure(fixed);
+  const normalEmailResponse = await normalEmailPage.request(
+    "GET",
+    "https://auth.openai.com/email-verification",
+    { retryRiskControl: true },
+  );
+  assert.equal(normalEmailResponse.status, 200);
+  assert.equal(normalEmailPageRequests, 1, "a normal email verification page must not trigger CF retries");
 
   const solvedChallenge = new TlsFingerprintTransport({
     enabled: true,
@@ -340,7 +388,7 @@ class FakeRequests:
     attempts = []
 
     @classmethod
-    def Session(cls, impersonate, proxy):
+    def Session(cls, impersonate, proxy, **options):
         cls.attempts.append(impersonate)
         if impersonate == "chrome146":
             raise RuntimeError("Impersonating chrome146 is not supported")
@@ -581,7 +629,7 @@ async function testSharedDirectProfileCatalog() {
         async listSupportedProfiles() {
           listCalls += 1;
           await gate;
-          return ["chrome142", "chrome146", "chrome142"];
+          return ["chrome142", "chrome146", "chrome142", "safari15_3", "safari153", "firefox135"];
         },
         async close() {
           closeCalls += 1;
@@ -595,12 +643,15 @@ async function testSharedDirectProfileCatalog() {
   assert.equal(factoryCalls, 1, "20 concurrent jobs must share one TLS profile catalog load");
   assert.equal(listCalls, 1, "the shared catalog must only read local capabilities once");
   releaseList();
-  assert.deepEqual(await Promise.all(pending), Array(20).fill(["chrome146", "chrome142"]));
+  assert.deepEqual(
+    await Promise.all(pending),
+    Array(20).fill(["chrome146", "chrome142", "safari153", "firefox135"]),
+  );
   assert.equal(closeCalls, 1);
   const cached = await catalog.list();
-  assert.deepEqual(cached, ["chrome146", "chrome142"]);
+  assert.deepEqual(cached, ["chrome146", "chrome142", "safari153", "firefox135"]);
   cached.push("chrome999");
-  assert.deepEqual(await catalog.list(), ["chrome146", "chrome142"]);
+  assert.deepEqual(await catalog.list(), ["chrome146", "chrome142", "safari153", "firefox135"]);
   assert.equal(factoryCalls, 1, "a successful catalog load must remain cached");
 
   let retryFactoryCalls = 0;

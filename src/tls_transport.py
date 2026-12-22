@@ -2,16 +2,18 @@
 """Small NDJSON bridge around curl_cffi for browser-like TLS requests."""
 
 import base64
+import errno
 import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
+import traceback
 from typing import get_args
 from urllib.parse import urlparse
 
 try:
-    from curl_cffi import requests
+    from curl_cffi import CurlOpt, requests
     from curl_cffi.requests.impersonate import BrowserTypeLiteral
     IMPORT_ERROR = None
 except Exception as error:  # pragma: no cover - exercised on missing local dependency
@@ -47,9 +49,166 @@ class TlsProfileUnsupportedError(RuntimeError):
         )
 
 
+RESOURCE_UNAVAILABLE_ERRNOS = frozenset({
+    errno.EAGAIN,
+    errno.ENOMEM,
+    errno.EMFILE,
+    errno.ENFILE,
+})
+MAX_ERROR_MESSAGE_LENGTH = 512
+SENSITIVE_FIELD_RE = re.compile(
+    r"(?:token|password|passwd|secret|authorization|cookie|proxy|device.?id|body)",
+    re.IGNORECASE,
+)
+SENSITIVE_QUERY_RE = re.compile(
+    r"(?P<prefix>[?&\s](?:token|password|passwd|secret|authorization|cookie|key|code)=)"
+    r"(?P<value>[^&\s]+)",
+    re.IGNORECASE,
+)
+SENSITIVE_ASSIGNMENT_RE = re.compile(
+    r"(?P<prefix>\b(?:token|password|passwd|secret|authorization|cookie|proxy)"
+    r"\s*[:=]\s*)(?P<value>\S+)",
+    re.IGNORECASE,
+)
+PROXY_CREDENTIAL_RE = re.compile(
+    r"(?P<scheme>https?|socks(?:4|5h?)?)://"
+    r"(?P<credentials>[^/\s@]+:[^/\s@]+)@",
+    re.IGNORECASE,
+)
+
+
+PROFILE_RE = re.compile(
+    r"^(?P<family>edge|chrome|safari|firefox|tor)"
+    r"(?P<version>\d+)(?P<suffix>[a-z]?)"
+    r"(?:_(?P<platform>android|ios|macos))?$",
+    re.IGNORECASE,
+)
+
+
+def canonical_profile(value):
+    profile = str(value or "").strip().lower()
+    return re.sub(r"^safari(\d+)_(\d+)(_ios)?$", r"safari\1\2\3", profile)
+
+
+def profile_sort_key(profile):
+    match = PROFILE_RE.fullmatch(str(profile or "").lower())
+    if not match:
+        return (99, (0,), "")
+    family_order = {"chrome": 0, "edge": 1, "safari": 2, "firefox": 3, "tor": 4}
+    version_text = match.group("version")
+    version = (
+        (int(version_text[:2]), *(int(part) for part in version_text[2:]))
+        if match.group("family") == "safari"
+        else (int(version_text),)
+    )
+    return (
+        family_order.get(match.group("family").lower(), 99),
+        tuple(-part for part in version),
+        match.group("platform") or "",
+    )
+
+
 def write_message(payload):
     sys.stdout.write(json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n")
     sys.stdout.flush()
+
+
+def _sanitize_error_text(value, sensitive_values=()):
+    text = str(value or "")
+    for secret in sorted(
+        {str(item) for item in sensitive_values if item is not None and str(item)},
+        key=len,
+        reverse=True,
+    ):
+        text = text.replace(secret, "<redacted>")
+    text = PROXY_CREDENTIAL_RE.sub(
+        lambda match: f"{match.group('scheme')}://<redacted>@",
+        text,
+    )
+    text = SENSITIVE_QUERY_RE.sub(
+        lambda match: f"{match.group('prefix')}<redacted>",
+        text,
+    )
+    text = SENSITIVE_ASSIGNMENT_RE.sub(
+        lambda match: f"{match.group('prefix')}<redacted>",
+        text,
+    )
+    return text[:MAX_ERROR_MESSAGE_LENGTH]
+
+
+def _sensitive_values(message):
+    values = []
+    if not isinstance(message, dict):
+        return values
+    for key, value in message.items():
+        if not SENSITIVE_FIELD_RE.search(str(key)):
+            continue
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, (int, float)):
+            values.append(str(value))
+        elif isinstance(value, dict):
+            for nested_key, nested_value in value.items():
+                if SENSITIVE_FIELD_RE.search(str(nested_key)) and isinstance(nested_value, str):
+                    values.append(nested_value)
+    headers = message.get("headers")
+    if isinstance(headers, list):
+        for pair in headers:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            if SENSITIVE_FIELD_RE.search(str(pair[0])) and isinstance(pair[1], str):
+                values.append(pair[1])
+    return values
+
+
+def _diagnostic_frames(error):
+    try:
+        extracted = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
+        return [
+            {
+                "file": Path(frame.filename).name,
+                "line": int(frame.lineno),
+                "function": str(frame.name),
+            }
+            for frame in extracted[-5:]
+        ]
+    except Exception:
+        return []
+
+
+def _serialize_error(error, operation, message=None):
+    sensitive_values = _sensitive_values(message)
+    error_text = _sanitize_error_text(
+        f"{type(error).__name__}: {error}",
+        sensitive_values,
+    )
+    diagnostics = {
+        "operation": _sanitize_error_text(str(operation or "unknown"), ())[:80],
+        "exceptionType": type(error).__name__,
+        "frames": _diagnostic_frames(error),
+    }
+    error_errno = getattr(error, "errno", None)
+    if isinstance(error_errno, int) and not isinstance(error_errno, bool):
+        diagnostics["errno"] = error_errno
+    code = getattr(error, "code", "")
+    if code is not None and str(code).strip():
+        code = str(code).strip()[:120]
+    elif isinstance(error, OSError) and error_errno in RESOURCE_UNAVAILABLE_ERRNOS:
+        code = "PYTHON_RESOURCE_UNAVAILABLE"
+    if isinstance(error, OSError) and error_errno in RESOURCE_UNAVAILABLE_ERRNOS:
+        diagnostics["retryable"] = False
+    if not code:
+        code = ""
+    return error_text, code, diagnostics
+
+
+def _curl_cffi_unavailable_error():
+    error = RuntimeError(
+        "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
+        f"({_sanitize_error_text(IMPORT_ERROR)})"
+    )
+    error.code = "PYTHON_CURL_CFFI_UNAVAILABLE"
+    return error
 
 
 class Worker:
@@ -63,29 +222,26 @@ class Worker:
 
     def configure(self, proxy, impersonate, verify_tls=True):
         if IMPORT_ERROR:
-            raise RuntimeError(
-                "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
-                f"({IMPORT_ERROR})"
-            )
-        requested_profile = str(impersonate or "").strip()
+            raise _curl_cffi_unavailable_error()
+        requested_profile = canonical_profile(impersonate)
         if not requested_profile:
             error = RuntimeError("TLS profile must be explicitly selected")
             error.code = "TLS_PROFILE_REQUIRED"
             raise error
-        supported = self._supported_chrome_profiles()
+        supported = self._supported_profiles()
         if requested_profile not in supported:
             raise TlsProfileUnsupportedError(requested_profile, supported)
         self.close()
         self.proxy = proxy or None
         self.verify_tls = bool(verify_tls)
-        session_options = {"impersonate": requested_profile}
-        if self._uses_local_http_proxy():
-            session_options["proxies"] = {
-                "http": self.proxy,
-                "https": self.proxy,
-            }
-        else:
-            session_options["proxy"] = self.proxy
+        session_options = {
+            "impersonate": requested_profile,
+            "proxy": self.proxy,
+            "trust_env": False,
+        }
+        if self.proxy:
+            # 显式任务代理不受宿主 NO_PROXY 影响，连接失败也不回退直连。
+            session_options["curl_options"] = {CurlOpt.NOPROXY: ""}
         if not self.verify_tls:
             session_options["verify"] = False
         try:
@@ -99,32 +255,17 @@ class Worker:
 
     def list_profiles(self):
         if IMPORT_ERROR:
-            raise RuntimeError(
-                "Python curl_cffi is unavailable. Run: python -m pip install -r requirements.txt "
-                f"({IMPORT_ERROR})"
-            )
-        return list(self._supported_chrome_profiles())
-
-    def _uses_local_http_proxy(self):
-        if not self.proxy:
-            return False
-        parsed = urlparse(self.proxy)
-        hostname = (parsed.hostname or "").lower()
-        return parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1", "::1"}
+            raise _curl_cffi_unavailable_error()
+        return list(self._supported_profiles())
 
     @staticmethod
-    def _supported_chrome_profiles():
+    def _supported_profiles():
         values = get_args(BrowserTypeLiteral) if BrowserTypeLiteral is not None else ()
         profiles = {
-            value for value in values
-            if isinstance(value, str) and re.fullmatch(r"chrome\d+[a-z]?", value)
+            canonical_profile(value) for value in values
+            if isinstance(value, str) and PROFILE_RE.fullmatch(canonical_profile(value))
         }
-
-        def sort_key(profile):
-            match = re.fullmatch(r"chrome(\d+)([a-z]?)", profile)
-            return (int(match.group(1)), match.group(2))
-
-        return sorted(profiles, key=sort_key, reverse=True)
+        return sorted(profiles, key=profile_sort_key)
 
     @staticmethod
     def _is_unsupported_impersonate(error):
@@ -268,8 +409,13 @@ def main():
     worker = Worker()
     try:
         for raw_line in sys.stdin:
+            request_id = None
+            operation = "parse"
+            message = None
             try:
                 message = json.loads(raw_line)
+                if not isinstance(message, dict):
+                    raise ValueError("NDJSON message must be an object")
                 request_id = message.get("id")
                 operation = message.get("operation", "request")
                 if operation == "configure":
@@ -297,17 +443,21 @@ def main():
                     result = worker.request(message)
                 write_message({"id": request_id, "ok": True, "result": result})
             except Exception as error:
+                error_text, code, diagnostics = _serialize_error(error, operation, message)
                 payload = {
-                    "id": locals().get("request_id"),
+                    "id": request_id,
                     "ok": False,
-                    "error": f"{type(error).__name__}: {error}",
+                    "error": error_text,
+                    "diagnostics": diagnostics,
                 }
-                code = getattr(error, "code", "")
                 if code:
-                    payload["code"] = str(code)
+                    payload["code"] = code
                 write_message(payload)
     finally:
-        worker.close()
+        try:
+            worker.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
 import {
-  createDatabaseFixture, seedAdminAccount, seedPublicAccess, writeMasterKeyFile,
+  createDatabaseFixture, seedAdminAccount, seedAuthorizationProxy, seedPublicAccess, writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
 import { createSecretBox } from "../src/console/infrastructure/secret-box.mjs";
 
@@ -32,16 +32,25 @@ await databaseFixture.pool.query(
     },
   }, "app-settings"))],
 );
+await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
 await databaseFixture.releaseSetup();
 const sub2apiPort = await findAvailablePort();
 const sub2apiUrl = `http://127.0.0.1:${sub2apiPort}`;
 let uploadedAccounts = [];
+let uploadedImportRequest = null;
 let remoteErrorAccounts = [];
 const updatedRemoteAccounts = new Map();
 const clearedRemoteAccountIds = new Set();
 const scheduledRemoteAccounts = new Map();
 const clearRemoteCounts = new Map();
 const failClearOnce = new Set();
+const importedRemoteIds = new Map();
+const refreshedRemoteCounts = new Map();
+const credentialWriteCounts = new Map();
+function scopedRemoteAccount(account) {
+  const { extra, credentials, ...publicAccount } = account;
+  return { ...publicAccount, credentials: { model_mapping: credentials?.model_mapping || {} } };
+}
 const sub2api = http.createServer(async (req, res) => {
   if (req.headers["x-api-key"] !== "test-admin-key") {
     res.writeHead(401, { "content-type": "application/json" });
@@ -61,13 +70,35 @@ const sub2api = http.createServer(async (req, res) => {
     res.end(JSON.stringify([{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ip_address: "203.0.113.10", status: "active" }]));
     return;
   }
-  if (req.method === "POST" && req.url === "/api/v1/admin/accounts/batch") {
+  if (req.method === "POST" && req.url === "/api/v1/admin/accounts/import/codex-session") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    uploadedAccounts = body.accounts || [];
+    uploadedImportRequest = body;
+    uploadedAccounts = (body.contents || []).map((content) => JSON.parse(content));
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ success: uploadedAccounts.length, failed: 0, results: [] }));
+    res.end(JSON.stringify({
+      code: 0,
+      data: {
+        total: uploadedAccounts.length,
+        created: uploadedAccounts.length,
+        updated: 0,
+        skipped: 0,
+        failed: 0,
+        items: uploadedAccounts.map((account, index) => ({
+          index: index + 1,
+          action: "created",
+          account_id: (() => {
+            const identity = `${account.email}:${account.chatgpt_account_id}`;
+            if (!importedRemoteIds.has(identity)) importedRemoteIds.set(identity,
+              account.email === "password-mail@example.com" ? 91
+                : account.email === "monitor-banned@example.com" ? 92 : 1000 + importedRemoteIds.size);
+            return importedRemoteIds.get(identity);
+          })(),
+          name: account.name,
+        })),
+      },
+    }));
     return;
   }
   if (req.method === "GET" && req.url?.startsWith("/api/v1/admin/accounts?")) {
@@ -78,7 +109,7 @@ const sub2api = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       code: 0,
       message: "success",
-      data: { items, total: items.length, page: 1, page_size: 100, pages: 1 },
+      data: { items: items.map(scopedRemoteAccount), total: items.length, page: 1, page_size: 100 },
     }));
     return;
   }
@@ -92,7 +123,7 @@ const sub2api = http.createServer(async (req, res) => {
       return;
     }
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ code: 0, message: "success", data: account }));
+    res.end(JSON.stringify({ code: 0, message: "success", data: scopedRemoteAccount(account) }));
     return;
   }
   const updateMatch = /^\/api\/v1\/admin\/accounts\/(\d+)$/.exec(req.url || "");
@@ -101,12 +132,30 @@ const sub2api = http.createServer(async (req, res) => {
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const accountId = Number(updateMatch[1]);
+    assert.deepEqual(Object.keys(body), ["credentials"], "受限 PUT 不接受 extra 或账号元数据");
+    assert.deepEqual(Object.keys(body.credentials).sort(), ["access_token", "id_token", "refresh_token"]);
+    credentialWriteCounts.set(accountId, (credentialWriteCounts.get(accountId) || 0) + 1);
     updatedRemoteAccounts.set(accountId, body);
     remoteErrorAccounts = remoteErrorAccounts.map((account) => (
-      Number(account.id) === accountId ? { ...account, ...body } : account
+      Number(account.id) === accountId
+        ? { ...account, credentials: { ...account.credentials, ...body.credentials } } : account
     ));
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ code: 0, message: "success", data: { id: accountId } }));
+    return;
+  }
+  const refreshMatch = /^\/api\/v1\/admin\/accounts\/(\d+)\/refresh$/.exec(req.url || "");
+  if (req.method === "POST" && refreshMatch) {
+    const accountId = Number(refreshMatch[1]);
+    refreshedRemoteCounts.set(accountId, (refreshedRemoteCounts.get(accountId) || 0) + 1);
+    remoteErrorAccounts = remoteErrorAccounts.map((account) => (
+      account.id === accountId ? {
+        ...account,
+        credentials: { ...account.credentials, expires_at: "1900000000", refresh_token: `remote-rotated-${accountId}` },
+      } : account
+    ));
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ code: 0, data: { id: accountId, status: "error" } }));
     return;
   }
   const clearMatch = /^\/api\/v1\/admin\/accounts\/(\d+)\/clear-error$/.exec(req.url || "");
@@ -668,17 +717,17 @@ try {
   assert.equal(validUploadResponse.status, 200, validUploadText);
   const uploadResult = JSON.parse(validUploadText);
   assert.equal(uploadResult.uploaded, 1);
-  assert.equal(uploadResult.result.success, 1);
-  assert.deepEqual(uploadedAccounts[0].group_ids, [7, 8]);
-  assert.equal(uploadedAccounts[0].proxy_id, 3);
-  assert.equal(uploadedAccounts[0].concurrency, 10);
-  assert.equal(uploadedAccounts[0].load_factor, 100);
-  assert.equal(uploadedAccounts[0].priority, 1);
-  assert.equal(uploadedAccounts[0].status, "active");
-  assert.equal(uploadedAccounts[0].schedulable, true);
-  assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "full");
-  assert.deepEqual(uploadedAccounts[0].credentials.model_mapping, { "gpt-5": "gpt-5", "gpt-5-mini": "gpt-5-mini" });
-  assert.equal(uploadedAccounts[0].credentials.email, "account-profile@example.com");
+  assert.equal(uploadResult.result.created, 1);
+  assert.equal(uploadResult.result.updated, 0);
+  assert.deepEqual(uploadedImportRequest.group_ids, [7, 8]);
+  assert.equal(uploadedImportRequest.proxy_id, 3);
+  assert.equal(uploadedImportRequest.concurrency, 10);
+  assert.equal(uploadedImportRequest.load_factor, 100);
+  assert.equal(uploadedImportRequest.priority, 1);
+  assert.equal(uploadedImportRequest.extra.codex_fingerprint_mode, "full");
+  assert.deepEqual(uploadedImportRequest.credential_extras.model_mapping, { "gpt-5": "gpt-5", "gpt-5-mini": "gpt-5-mini" });
+  assert.equal(uploadedAccounts[0].email, "account-profile@example.com");
+  assert.equal("credentials" in uploadedAccounts[0], false);
 
   await fetch(`${baseUrl}/api/admin/settings`, {
     method: "PATCH",
@@ -691,7 +740,7 @@ try {
     body: JSON.stringify({ ids: [profileJob.id] }),
   });
   assert.equal(legacyUploadResponse.status, 200, await legacyUploadResponse.text());
-  assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "session", "旧配置未填写时应使用 Sub2API 的推荐默认值");
+  assert.equal(uploadedImportRequest.extra.codex_fingerprint_mode, "session", "旧配置未填写时应使用 Sub2API 的推荐默认值");
 
   await fetch(`${baseUrl}/api/admin/settings`, {
     method: "PATCH",
@@ -704,7 +753,7 @@ try {
     body: JSON.stringify({ ids: [profileJob.id] }),
   });
   assert.equal(disabledFingerprintUploadResponse.status, 200, await disabledFingerprintUploadResponse.text());
-  assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "off", "关闭模式必须显式写入，不能退回默认值");
+  assert.equal(uploadedImportRequest.extra.codex_fingerprint_mode, "off", "关闭模式必须显式写入，不能退回默认值");
 
   const invalidSettingsResponse = await fetch(`${baseUrl}/api/admin/settings`, {
     method: "PATCH",
@@ -879,6 +928,10 @@ try {
   const monitorSaved = JSON.parse(monitorSaveText);
   assert.equal(monitorSaved.enabled, true);
   assert.equal(monitorSaved.configured, true);
+  const bindMonitorResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST", headers, body: JSON.stringify({ ids: [monitorJob.id] }),
+  });
+  assert.equal(bindMonitorResponse.status, 200, await bindMonitorResponse.text());
 
   remoteErrorAccounts = [{
     id: 91,
@@ -924,10 +977,14 @@ try {
   assert.equal(clearRemoteCounts.get(91), 2);
   assert.equal(scheduledRemoteAccounts.get(91), true);
   assert.match(updatedRemoteAccounts.get(91).credentials.access_token, /^test-access-password-mail@example\.com$/);
-  assert.deepEqual(updatedRemoteAccounts.get(91).credentials.model_mapping, { "gpt-5": "gpt-5" });
-  assert.deepEqual(updatedRemoteAccounts.get(91).extra, {
+  assert.equal(credentialWriteCounts.get(91), 1, "续传不重复 PUT 旧的刷新令牌");
+  assert.equal(refreshedRemoteCounts.get(91), 1, "错误清理重试不再次刷新");
+  assert.deepEqual(remoteErrorAccounts[0].credentials.model_mapping, { "gpt-5": "gpt-5" });
+  assert.equal(remoteErrorAccounts[0].credentials.expires_at, "1900000000");
+  assert.equal(remoteErrorAccounts[0].credentials.refresh_token, "remote-rotated-91");
+  assert.deepEqual(remoteErrorAccounts[0].extra, {
     existing_setting: "preserved",
-    codex_fingerprint_mode: "device",
+    codex_fingerprint_mode: "off",
   });
 
   const bannedCreateResponse = await fetch(`${baseUrl}/api/jobs`, {
@@ -939,6 +996,10 @@ try {
   assert.equal(bannedCreateResponse.status, 201, bannedCreateText);
   const bannedJobId = JSON.parse(bannedCreateText).job.id;
   await waitForJob(headers, bannedJobId, (value) => value.status === "completed" && value.autoRepairEligible);
+  const bindBannedResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
+    method: "POST", headers, body: JSON.stringify({ ids: [bannedJobId] }),
+  });
+  assert.equal(bindBannedResponse.status, 200, await bindBannedResponse.text());
   remoteErrorAccounts = [{
     id: 92,
     name: "oauth---monitor-banned@example.com",
@@ -989,7 +1050,7 @@ try {
     `${baseUrl}/api/jobs/${directRiskCreated.job.id}/logs`,
     { headers },
   ).then((response) => response.json());
-  assert.match(directRiskLogs.logs, /\[fingerprint\].*销毁旧环境/);
+  assert.match(directRiskLogs.logs, /\[proxy\].*新环境并重新分配代理/);
 
   const rotatingProxy = "socks5h://account-region-JP-sid-initial-t-20:password@proxy.example:5000";
   const proxyRetryResponse = await fetch(`${baseUrl}/api/jobs`, {
@@ -1006,8 +1067,9 @@ try {
   );
   assert.equal(proxyRetryCompleted.canDownload, true);
   const proxyRetryLogs = await fetch(`${baseUrl}/api/jobs/${proxyRetryCreated.job.id}/logs`, { headers }).then((response) => response.json());
-  assert.match(proxyRetryLogs.logs, /正在检测第 1\/10 个新代理会话/);
-  assert.match(proxyRetryLogs.logs, /正在检测第 3\/10 个新代理会话/);
+  assert.match(proxyRetryLogs.logs, /正在建立第 1\/10 个新环境/);
+  assert.match(proxyRetryLogs.logs, /正在建立第 2\/10 个新环境/);
+  assert.doesNotMatch(proxyRetryLogs.logs, /正在建立第 3\//);
 
   const proxyAlwaysResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1020,11 +1082,12 @@ try {
     headers,
     proxyAlwaysCreated.job.id,
     (value) => value.status === "failed",
+    { timeoutMs: 60_000 },
   );
-  assert.match(proxyAlwaysFailed.lastError || "", /自动更换 10 次/);
+  assert.match(proxyAlwaysFailed.lastError || "", /自动重建 10 次/);
   const proxyAlwaysLogs = await fetch(`${baseUrl}/api/jobs/${proxyAlwaysCreated.job.id}/logs`, { headers }).then((response) => response.json());
-  assert.equal((proxyAlwaysLogs.logs.match(/个新代理会话/g) || []).length, 10);
-  assert.doesNotMatch(proxyAlwaysLogs.logs, /正在检测第 11\//);
+  assert.equal((proxyAlwaysLogs.logs.match(/个新环境/g) || []).length, 10);
+  assert.doesNotMatch(proxyAlwaysLogs.logs, /正在建立第 11\//);
 
   const proxyConnectionResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1036,8 +1099,8 @@ try {
   await waitForJob(headers, proxyConnectionCreated.job.id, (value) => value.status === "completed");
   const proxyConnectionLogs = await fetch(`${baseUrl}/api/jobs/${proxyConnectionCreated.job.id}/logs`, { headers })
     .then((response) => response.json());
-  assert.match(proxyConnectionLogs.logs, /HTTP 检测次数仍为 0\/10；连接失败 1\/20/);
-  assert.equal((proxyConnectionLogs.logs.match(/个新代理会话/g) || []).length, 1);
+  assert.match(proxyConnectionLogs.logs, /保留原环境；环境重建 0\/10；连接失败 1\/20/);
+  assert.doesNotMatch(proxyConnectionLogs.logs, /个新环境/);
 
   const proxyConnectionAlwaysResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1050,6 +1113,7 @@ try {
     headers,
     proxyConnectionAlwaysCreated.job.id,
     (value) => value.status === "failed",
+    { timeoutMs: 60_000 },
   );
   assert.match(proxyConnectionAlwaysFailed.lastError || "", /连续失败 20 次/);
 
@@ -1107,17 +1171,23 @@ async function waitForJson(url) {
   throw new Error(`console did not start at ${url}`);
 }
 
-async function waitForJob(headers, jobId, predicate) {
-  const deadline = Date.now() + 10_000;
+async function waitForJob(headers, jobId, predicate, { timeoutMs = 10_000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastJob;
   while (Date.now() < deadline) {
     const response = await fetch(`${baseUrl}/api/jobs`, { headers });
     assert.equal(response.status, 200);
     const page = await response.json();
     const job = page.jobs.find((item) => item.id === jobId);
+    if (job) lastJob = job;
     if (job && predicate(job)) return job;
     await delay(100);
   }
-  throw new Error(`job ${jobId} did not reach the expected state`);
+  const details = lastJob ? {
+    status: lastJob.status, prompt: lastJob.prompt, lastError: lastJob.lastError,
+    attempt: lastJob.attempt, proxyConnectionFailureCount: lastJob.proxyConnectionFailureCount,
+  } : null;
+  throw new Error(`job ${jobId} did not reach the expected state; last=${JSON.stringify(details)}`);
 }
 
 async function submitEmailOtp(headers, jobId) {

@@ -12,6 +12,7 @@ import { createSecretBox } from "../src/console/infrastructure/secret-box.mjs";
 const cases = [
   { label: "停用 Key", action: "disable" },
   { label: "撤销 Key", action: "revoke" },
+  { label: "删除 Key", action: "key-delete" },
   { label: "轮换 Key", action: "rotate" },
   { label: "移除模块", action: "modules" },
   { label: "关闭模块", action: "policy" },
@@ -34,6 +35,7 @@ for (const scenario of cases) {
 async function runPublicationRace({ action, stage = "read" }) {
   let run;
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl(_file, args) {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -99,6 +101,8 @@ async function runPublicationRace({ action, stage = "read" }) {
         action === "disable" ? { enabled: false } : { modules: [] }, { method: "PATCH" });
     } else if (["revoke", "rotate"].includes(action)) {
       stopping = admin.request(`/api/admin/keys/${key.id}/${action}`, {});
+    } else if (action === "key-delete") {
+      stopping = admin.request(`/api/admin/keys/${key.id}`, undefined, { method: "DELETE" });
     } else if (action === "policy") {
       stopping = admin.request("/api/admin/settings", { policies: { authorization: "off" } }, { method: "PATCH" });
     } else if (action === "cancel") {
@@ -129,7 +133,7 @@ async function runPublicationRace({ action, stage = "read" }) {
     if (stage === "read" || action === "delete") {
       await assert.rejects(fs.stat(run.outputPath.replace(/\.run-[^.]+\.tmp$/, "")), { code: "ENOENT" });
     }
-    if (["disable", "revoke", "rotate", "expiry"].includes(action)) {
+    if (["disable", "revoke", "key-delete", "rotate", "expiry"].includes(action)) {
       assert.equal((await client.request("/api/jobs")).status, 401);
     }
   } finally {
@@ -155,6 +159,7 @@ for (const committed of [false, true]) test(`真实应用：元数据${committed
 }, async () => {
   let run;
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl(_file, args) {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -235,6 +240,7 @@ for (const committed of [false, true]) test(`真实应用：元数据${committed
 }, async () => {
   let run;
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl(_file, args) {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -334,6 +340,7 @@ for (const committed of [false, true]) test(`真实应用：元数据${committed
 async function runCompletedPublicationRace(action) {
   const runs = [];
   const fixture = await createAdminFixture({
+    authorizationProxy: true,
     spawnImpl(_file, args) {
       const child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -447,6 +454,7 @@ for (const mode of ["totp_setup", "password_add"]) {
   test(`真实应用：撤权保留上游已生效的 ${mode} 恢复材料`, { timeout: 15_000 }, async () => {
     const runs = [];
     const fixture = await createAdminFixture({
+      authorizationProxy: true,
       spawnImpl(_file, args, options) {
         const child = new EventEmitter();
         child.stdout = new EventEmitter();

@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import {
   createDatabaseFixture,
+  seedAuthorizationProxy,
   seedPublicAccess,
   writeMasterKeyFile,
 } from "./helpers/database-fixture.mjs";
@@ -20,6 +21,7 @@ test("Session Studio 兼容接口连接真实本地队列、验证码与下载",
   const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-compat-"));
   const databaseFixture = await createDatabaseFixture(null, { startDatabase: false });
   await seedPublicAccess(databaseFixture.pool);
+  await seedAuthorizationProxy(databaseFixture.pool, databaseFixture.masterKey);
   await databaseFixture.releaseSetup();
   const masterKeyFile = await writeMasterKeyFile(outputRoot, databaseFixture.masterKey);
   const socket = net.createServer();

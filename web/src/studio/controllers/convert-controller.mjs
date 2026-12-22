@@ -153,7 +153,6 @@ export function createConvertController({
       elements.fileInput,
       elements.folderInput,
       elements.sourceInput,
-      elements.openSessionPage,
       elements.readSessionClipboard,
       elements.loadExample
     ]) {
@@ -487,14 +486,6 @@ export function createConvertController({
     }
   }
 
-  function openSessionPage() {
-    if (!windowRef.open("https://chatgpt.com/api/auth/session", "_blank", "noopener,noreferrer")) {
-      notify("浏览器拦截了新标签页，请允许弹窗后重试", "danger");
-      return;
-    }
-    notify("已打开 Session 页面，复制完整 JSON 后读取剪贴板");
-  }
-
   function loadExample() {
     const now = Math.trunc(Date.now() / 1e3) + 10080 * 60;
     const encode = value => btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -589,7 +580,6 @@ export function createConvertController({
       importFiles(event.dataTransfer.files);
     });
     lifecycle.listen(elements.loadExample, "click", loadExample);
-    lifecycle.listen(elements.openSessionPage, "click", openSessionPage);
     lifecycle.listen(elements.readSessionClipboard, "click", readClipboard);
     lifecycle.listen(elements.accountSearch, "input", event => {
       pageState.query = event.target.value;
