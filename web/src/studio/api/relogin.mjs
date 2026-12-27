@@ -4,9 +4,31 @@ import { ONLINE_MFA_MODE, PASSWORD_MFA_MODE, PASSWORD_MODE, PHONE_CHANNELS, isRe
 import { normalizeReloginError } from "../domain/relogin-errors.mjs";
 import { studioFetch as fetch } from "../../api/studio-client.mjs";
 import { normalizeAuthorizationMode } from "../../../../shared/authorization-mode.mjs";
+import { normalizeAuthorizationProfile } from "../../../../shared/authorization-profile.mjs";
 const RELOGIN_ENDPOINT = "/api/v1/relogin";
 const defaultReloginPacer = createRequestPacer();
 let pageClientId;
+
+function decorateTransportError(error) {
+  if (!error || error.code || error.name === "AbortError") return error;
+  const message = String(error.message || "");
+  if (/(?:timeout|timed\s*out|超时)/i.test(message)) {
+    Object.assign(error, {
+      code: "task_timeout",
+      errorCode: "task_timeout",
+      retryable: true,
+      stage: "timeout",
+    });
+  } else if (/(?:network error|failed to fetch|fetch failed|econn(?:reset|refused)|enotfound|eai_again|tls|dns)/i.test(message)) {
+    Object.assign(error, {
+      code: "upstream_network_error",
+      errorCode: "upstream_network_error",
+      retryable: true,
+      stage: "worker",
+    });
+  }
+  return error;
+}
 function getPageClientId() {
   pageClientId ||= globalThis.crypto.randomUUID();
   return pageClientId;
@@ -41,6 +63,14 @@ async function readReloginResponse(response, onProgress) {
         g.type === "result" && (s = g.payload, c = true);
         g.type === "progress" && ["queued", "running"].includes(g.status) && onProgress?.({
           status: g.status,
+          stage: typeof g.stage === "string" ? g.stage : typeof g.phase === "string" ? g.phase : "",
+          phase: typeof g.phase === "string" ? g.phase : typeof g.stage === "string" ? g.stage : "",
+          message: typeof g.message === "string" ? g.message : "",
+          mailStatus: typeof g.mail_status === "string" ? g.mail_status : "",
+          autoEmailOtp: g.auto_email_otp === true,
+          mailPollAttempts: Math.max(0, Math.trunc(Number(g.mail_poll_attempts)) || 0),
+          mailApiError: typeof g.mail_api_error === "string" ? g.mail_api_error : "",
+          mailLastCheckedAt: typeof g.mail_last_checked_at === "string" ? g.mail_last_checked_at : "",
           position: Math.max(1, Math.min(128, Math.trunc(Number(g.position)) || 1)),
           waitingSeconds: Math.max(0, Math.min(1800, Math.trunc(Number(g.waiting_seconds)) || 0))
         });
@@ -94,7 +124,10 @@ async function requestRelogin(body, options = {}) {
     body.action === "start" && options.onRatePolicy?.(Number(c.headers?.get?.("X-Session-Studio-Start-Limit")), Number(c.headers?.get?.("X-Session-Studio-Start-Window")));
     const u = await readReloginResponse(c, options.onProgress);
     if (!c.ok || isReloginFailurePayload(u)) {
-      const d = normalizeReloginError(u, options.sensitiveValues || []),
+      const d = normalizeReloginError(
+        c.status ? { ...u, http_status: c.status } : u,
+        options.sensitiveValues || []
+      ),
         f = new Error(d.message || d.detail || (c.ok ? "重登流程未完成" : `重登服务返回 HTTP ${c.status}`));
       throw f.code = d.code, f.errorCode = d.code, f.retryable = d.retryable, f.stage = d.stage, f.detail = d.detail, f.diagnostics = d.diagnostics, f.rateLimit = d.rateLimit, f.httpStatus = c.status, f;
     }
@@ -110,7 +143,7 @@ async function requestRelogin(body, options = {}) {
         detail: ""
       }), u;
     }
-    throw c;
+    throw decorateTransportError(c);
   } finally {
     clearTimeout(s);
     options.signal?.removeEventListener("abort", i);
@@ -119,6 +152,7 @@ async function requestRelogin(body, options = {}) {
 async function startRelogin(candidate, options = {}) {
   const n = resolveLoginMode(candidate?.authMode, candidate?.inboxUrl),
     authorizationMode = normalizeAuthorizationMode(options.authorizationMode),
+    authorizationProfile = normalizeAuthorizationProfile(options.authorizationProfile),
     o = options.startPacer || defaultReloginPacer,
     i = Date.now(),
     a = n === ONLINE_MFA_MODE ? normalizeVerificationCode(candidate.mfaLookupCode) : [PASSWORD_MODE, PASSWORD_MFA_MODE].includes(n) ? normalizeVerificationCode(candidate.mfaCode) : "",
@@ -134,6 +168,11 @@ async function startRelogin(candidate, options = {}) {
       proxy_url: options.proxyUrl || null,
       integrations: options.integrations || undefined,
       authorization_mode: authorizationMode,
+      ...(authorizationProfile !== "codex" ? { oauth_profile: authorizationProfile } : {}),
+      ...(authorizationProfile === "siwc" ? {
+        result_mode: "callback",
+        oauth_session: options.oauthSession || undefined,
+      } : {}),
       ...(candidate.phoneBindingMode || options.phoneBindingMode ? {
         phone_binding_mode: candidate.phoneBindingMode || options.phoneBindingMode
       } : {})
@@ -155,27 +194,30 @@ async function startRelogin(candidate, options = {}) {
       }
     }) : s());
   if (c?.status === "challenge_required" && c?.challenge?.id) return c;
-  validateReloginResult(c, authorizationMode);
+  validateReloginResult(c, authorizationMode, authorizationProfile);
   return c;
 }
 async function resumeEmailCode(challengeId, code, options = {}) {
   const o = normalizeVerificationCode(code);
+  const authorizationProfile = normalizeAuthorizationProfile(options.authorizationProfile);
   if (!o) throw new Error("邮箱验证码必须是 6 位数字");
   const i = await requestRelogin({
     action: "resume",
     challenge_id: String(challengeId || ""),
     email_code: o,
-    authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
+    authorization_mode: normalizeAuthorizationMode(options.authorizationMode),
+    ...(authorizationProfile !== "codex" ? { oauth_profile: authorizationProfile } : {})
   }, {
     ...options,
     sensitiveValues: [challengeId, o]
   });
   if (i?.status === "challenge_required" && i?.challenge?.id) return i;
-  validateReloginResult(i, normalizeAuthorizationMode(options.authorizationMode));
+  validateReloginResult(i, normalizeAuthorizationMode(options.authorizationMode), authorizationProfile);
   return i;
 }
 async function resumePhoneChallenge(challengeId, type, input, options = {}) {
   const i = String(type || "").trim().toLowerCase();
+  const authorizationProfile = normalizeAuthorizationProfile(options.authorizationProfile);
   let a,
     s = [challengeId];
   if (i === "phone_number") {
@@ -189,7 +231,8 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
       challenge_type: "phone_number",
       phone_number: u,
       phone_channel: d,
-      authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
+      authorization_mode: normalizeAuthorizationMode(options.authorizationMode),
+      ...(authorizationProfile !== "codex" ? { oauth_profile: authorizationProfile } : {})
     };
     s.push(u);
   } else if (i === "phone_otp") {
@@ -200,7 +243,8 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
       challenge_id: String(challengeId || ""),
       challenge_type: "phone_otp",
       phone_code: u,
-      authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
+      authorization_mode: normalizeAuthorizationMode(options.authorizationMode),
+      ...(authorizationProfile !== "codex" ? { oauth_profile: authorizationProfile } : {})
     };
     s.push(u);
   } else throw new Error("不支持的手机号验证挑战");
@@ -209,7 +253,7 @@ async function resumePhoneChallenge(challengeId, type, input, options = {}) {
     sensitiveValues: s
   });
   if (c?.status === "challenge_required" && c?.challenge?.id) return c;
-  validateReloginResult(c, normalizeAuthorizationMode(options.authorizationMode));
+  validateReloginResult(c, normalizeAuthorizationMode(options.authorizationMode), authorizationProfile);
   return c;
 }
 async function cancelReloginChallenge(challengeId, options = {}) {
@@ -226,6 +270,7 @@ async function cancelReloginChallenge(challengeId, options = {}) {
 async function switchReloginWorkspace(jobId, workspaceId, options = {}) {
   const normalizedJobId = String(jobId || "").trim();
   const normalizedWorkspaceId = String(workspaceId || "").trim();
+  const authorizationProfile = normalizeAuthorizationProfile(options.authorizationProfile);
   if (!normalizedJobId) throw new Error("空间切换缺少原重登任务标识");
   if (!normalizedWorkspaceId) throw new Error("空间切换缺少工作区标识");
   const response = await requestRelogin({
@@ -234,7 +279,8 @@ async function switchReloginWorkspace(jobId, workspaceId, options = {}) {
     workspace_id: normalizedWorkspaceId,
     proxy_url: options.proxyUrl || undefined,
     integrations: options.integrations || undefined,
-    authorization_mode: normalizeAuthorizationMode(options.authorizationMode)
+    authorization_mode: normalizeAuthorizationMode(options.authorizationMode),
+    ...(authorizationProfile !== "codex" ? { oauth_profile: authorizationProfile } : {})
   }, {
     ...options,
     sensitiveValues: [
@@ -249,15 +295,33 @@ async function switchReloginWorkspace(jobId, workspaceId, options = {}) {
   if (String(response?.workspace_id || "").trim() !== normalizedWorkspaceId) {
     throw new Error("工作区切换响应与请求目标不一致");
   }
-  validateReloginResult(response, normalizeAuthorizationMode(options.authorizationMode));
+  validateReloginResult(response, normalizeAuthorizationMode(options.authorizationMode), authorizationProfile);
   return response;
 }
-function validateReloginResult(response, expectedMode = "oauth") {
+function validateReloginResult(response, expectedMode = "oauth", expectedProfile = "codex") {
+  expectedProfile = normalizeAuthorizationProfile(expectedProfile);
   const mode = normalizeAuthorizationMode(
     response?.authorization_mode || response?.authorizationMode || expectedMode
   );
   if (mode !== expectedMode) {
     throw new Error(`重登响应授权方式不一致：请求 ${expectedMode}，响应 ${mode}`);
+  }
+  const responseProfile = normalizeAuthorizationProfile(
+    response?.oauth_profile || response?.authorization_profile || expectedProfile
+  );
+  if (responseProfile !== expectedProfile) {
+    throw new Error(`重登响应授权协议不一致：请求 ${expectedProfile}，响应 ${responseProfile}`);
+  }
+  if (expectedProfile === "siwc") {
+    if (
+      mode !== "oauth" ||
+      response?.status !== "callback_ready" ||
+      !String(response?.session_id || "").trim() ||
+      !String(response?.callback_url || "").trim()
+    ) {
+      throw new Error("重登响应缺少完整 SIWC 回调");
+    }
+    return response;
   }
   if (mode === "web") {
     const bundle = response?.web_session;

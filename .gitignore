@@ -8,6 +8,7 @@ tmp/
 !.env.example
 !.env.sqlite.example
 *.log
+*.har
 .DS_Store
 chatgpt-protocol-session.json
 sub2api-import*.json

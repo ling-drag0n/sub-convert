@@ -48,7 +48,13 @@ export function createIntegrationSettings({ getSettings }) {
 }
 
 // 仅在新一轮授权时调用；恢复检查点沿用原快照。
-export async function updateJobMailIntegration(job, snapshot, { input, persistence }) {
+export async function updateJobMailIntegration(job, snapshot, {
+  input, persistence, preserveMailIntegration = false,
+}) {
+  // 已经保存取件地址的任务，把它视为本次授权事务的运行资料。
+  // 重试/重登请求里携带的页面默认邮件集成只代表调用方环境，不能覆盖
+  // 任务原本的取件地址、请求体或请求头；否则下一轮邮箱 OTP 会退回手动输入。
+  if (preserveMailIntegration || job?.authorizationProfile === "siwc") return false;
   if (!snapshot || JSON.stringify(snapshot) === JSON.stringify(job.mailIntegration)) return false;
   const previous = job.mailIntegration?.config;
   const usedConfiguredUrl = previous?.url && (job.mailApiUrl === previous.url
@@ -62,7 +68,7 @@ export async function updateJobMailIntegration(job, snapshot, { input, persisten
   Object.assign(job, credentials, { mailIntegration: snapshot });
   job.mailSeenCandidateKeys.clear();
   job.mailCandidateCounts.clear();
-  job.mailStatus = job.mailApiUrl ? "baseline" : "manual";
+  job.mailStatus = job.mailApiUrl || job.mailIntegration?.config?.url ? "baseline" : "manual";
   job.mailApiError = null;
   return true;
 }

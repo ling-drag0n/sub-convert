@@ -6,7 +6,7 @@ import {
   httpError, isActive, markAuthorizationAutomatic, markAuthorizationManual,
   markAuthorizationRequirement, normalizeProxyUrl, requireStage,
 } from "../domain/job-policy.mjs";
-import { recordOperation, touchJob, transitionStage } from "../domain/job-state.mjs";
+import { markJobProgress, recordOperation, touchJob, transitionStage } from "../domain/job-state.mjs";
 import { updateJobMailIntegration } from "./integration-settings.mjs";
 import { selectOAuthWorkspace } from "../../oauth-workspaces.mjs";
 
@@ -46,22 +46,31 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
   async function updateProxy(job, proxyUrl) {
     if (job.proxyUrl === proxyUrl) return;
     job.proxyUrl = proxyUrl;
-    await persistence.saveCredentials(job.email, job, job.scope);
+    await persistence.saveCredentials(job.email, job, job.scope, job.authorizationProfile);
     recordOperation(job, "proxy_update");
     appendJobLog(job, "[proxy] 账号代理配置已更新。\n");
     await configurationChanged(job, { proxyChanged: true });
   }
 
   async function updateCredentials(job, credentials, options = {}) {
-    const mailIntegration = options.mailIntegration || job.mailIntegration;
+    // 任务已保存的邮件配置属于任务级事务快照。即使 Studio/管理端随重登请求
+    // 带来了另一份默认集成，也不能替换当前任务的取件地址或请求体。
+    const mailIntegration = options.preserveMailIntegration
+      ? job.mailIntegration
+      : options.mailIntegration || job.mailIntegration;
     const mailChanged = JSON.stringify(mailIntegration) !== JSON.stringify(job.mailIntegration);
     const values = credentials.preserveExistingCredentials
       ? { password: job.password, mailApiUrl: job.mailApiUrl, mailRequestBody: job.mailRequestBody, totpSecret: job.totpSecret }
-      : { ...credentials };
+      : {
+        password: Object.hasOwn(credentials, "password") ? credentials.password : job.password,
+        totpSecret: Object.hasOwn(credentials, "totpSecret") ? credentials.totpSecret : job.totpSecret,
+        mailApiUrl: Object.hasOwn(credentials, "mailApiUrl") ? credentials.mailApiUrl : job.mailApiUrl,
+        mailRequestBody: Object.hasOwn(credentials, "mailRequestBody") ? credentials.mailRequestBody : job.mailRequestBody,
+      };
     if (mailChanged && values.mailApiUrl === job.mailIntegration?.config.url) values.mailApiUrl = null;
     const normalized = input.normalizeLoginCredentials(values, mailIntegration?.config);
     const proxyUrl = options.hasProxyUpdate ? normalizeProxyUrl(options.proxyUrl) : job.proxyUrl;
-    await persistence.saveCredentials(job.email, { ...normalized, proxyUrl }, job.scope);
+    await persistence.saveCredentials(job.email, { ...normalized, proxyUrl }, job.scope, job.authorizationProfile);
     const proxyChanged = job.proxyUrl !== proxyUrl;
     const changed = Object.entries(normalized).some(([key, value]) => job[key] !== value) || proxyChanged || mailChanged;
     if (!changed) return;
@@ -69,8 +78,9 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     Object.assign(job, normalized, {
       proxyUrl, mailIntegration, hasPasswordCredential: Boolean(normalized.password),
       hasTotpCredential: Boolean(normalized.totpSecret),
-      autoEmailOtp: Boolean(normalized.mailApiUrl),
-      mailStatus: normalized.mailApiUrl ? "baseline" : "manual", mailApiError: null,
+      autoEmailOtp: Boolean(normalized.mailApiUrl || mailIntegration?.config?.url),
+      mailStatus: normalized.mailApiUrl || mailIntegration?.config?.url ? "baseline" : "manual",
+      mailApiError: null,
     });
     job.mailSeenCandidateKeys.clear();
     job.mailCandidateCounts.clear();
@@ -109,7 +119,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     const proxyUrl = normalizeProxyUrl(options.proxyUrl);
     if (job.proxyUrl === proxyUrl) return false;
     job.proxyUrl = proxyUrl;
-    await persistence.saveCredentials(job.email, job, job.scope);
+    await persistence.saveCredentials(job.email, job, job.scope, job.authorizationProfile);
     return true;
   }
 
@@ -137,7 +147,9 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       job.runOutputSaved = false;
       job.runOutputSeedHash = null;
     } else {
-      await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
+      await updateJobMailIntegration(job, options.mailIntegration, {
+        input, persistence, preserveMailIntegration: options.preserveMailIntegration,
+      });
       await resetRun(job);
     }
     Object.assign(job, {
@@ -165,7 +177,9 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     }
     if (job.status !== "completed" || !job.resultSaved) throw httpError(409, "只能为已经完成的任务重新生成授权");
     await applyProxy(job, options);
-    await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
+    await updateJobMailIntegration(job, options.mailIntegration, {
+      input, persistence, preserveMailIntegration: options.preserveMailIntegration,
+    });
     await resetRun(job);
     // 刷新属于当前有效结果，不继承上次失败切换的待授权目标。
     job.requestedWorkspaceId = job.workspaceId || null;
@@ -186,7 +200,9 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       job.requestedWorkspaceId = workspaceId;
     }
     await applyProxy(job, options);
-    await updateJobMailIntegration(job, options.mailIntegration, { input, persistence });
+    await updateJobMailIntegration(job, options.mailIntegration, {
+      input, persistence, preserveMailIntegration: options.preserveMailIntegration,
+    });
     await resetRun(job);
     await Promise.all([removePrivateFile(job.checkpointPath), removePrivateFile(job.totpResultPath)]);
     Object.assign(job, {
@@ -257,7 +273,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     if (action === "password") {
       requireStage(job, "password");
       if (!raw) throw httpError(400, "密码不能为空");
-      await persistence.saveCredentials(job.email, { ...job, password: raw }, job.scope);
+      await persistence.saveCredentials(job.email, { ...job, password: raw }, job.scope, job.authorizationProfile);
       if (!isCurrentSubmission()) return;
       Object.assign(job, { loginMode: "password", password: raw, hasPasswordCredential: true });
       markAuthorizationManual(job, "password");
@@ -321,7 +337,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     transitionStage(job, "working", prompt);
     job.parserTail = "";
     submission.child.stdin.write(`${line}\n`);
-    touchJob(job);
+    markJobProgress(job);
   }
 
   async function submitMail(job, fresh, token) {
@@ -336,7 +352,7 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     });
   }
 
-  function requestCancel(job) {
+  function requestCancel(job, { reason, message } = {}) {
     const mode = job.status === "queued" ? job.queuedMode : job.runMode || job.queuedMode;
     mail.stop(job);
     sms.stop(job);
@@ -344,14 +360,20 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     job.runId = crypto.randomUUID();
     job.queueRunId = null;
     job.status = "canceling";
-    job.prompt = "正在取消流程";
-    return { mode };
+    job.prompt = reason === "idle_timeout" ? "等待超时，正在中断流程" : "正在取消流程";
+    return {
+      mode,
+      ...(reason ? { reason, message, runId: job.runId, operationId: job.operationId } : {}),
+    };
   }
 
   async function cancel(job, requested = null) {
     if (!requested && !isActive(job.status)) return;
-    const { mode } = requested || requestCancel(job);
+    const cancellation = requested || requestCancel(job);
+    const { mode, reason, message } = cancellation;
     await stopExecution(job);
+    if (reason === "idle_timeout" && (job.runId !== cancellation.runId
+      || job.operationId !== cancellation.operationId)) return;
     job.child = null;
     // 上游已生效的密码/2FA 必须保留；若收尾已经落库，不再重复消费结果文件。
     const setupFinished = job.runMode === null
@@ -372,6 +394,23 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
       sms.release(job, "idle");
       job.status = "canceled";
       job.prompt = "流程已取消";
+    }
+    if (reason === "idle_timeout") {
+      const setupResult = job.accountSetupResult?.operationId === job.operationId
+        ? job.accountSetupResult : null;
+      const setupSaved = mode === "totp_setup" ? Boolean(setupResult?.totpSecret)
+        : mode === "password_add" && Boolean(setupResult?.password);
+      // 清理时确认已生效的账号设置仍是成功结果，超时经过只留在日志中。
+      if (!setupSaved) job.lastError = message;
+      if (mode === "totp_setup") {
+        if (!job.totpKnownEnabled) job.totpSetupError = message;
+      } else if (mode === "password_add") {
+        if (job.passwordAddError) job.passwordAddError = message;
+      } else {
+        job.prompt = "等待超时，流程已自动中断，可以重新授权";
+        job.runMode = null;
+        job.runId = null;
+      }
     }
     if (job.status !== "resume_available") {
       job.environmentAttemptId = null;

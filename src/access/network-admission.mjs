@@ -15,6 +15,8 @@ export function createNetworkAdmission({
 } = {}) {
   const configuredLimit = maxConcurrency;
   const active = new Map();
+  // 维护按工作区的活跃计数，准入热点无需每次遍历全部网络请求。
+  const activeByScope = new Map();
   let reserveTail = Promise.resolve();
   let pendingReservations = 0;
   let reconcileFlight;
@@ -23,12 +25,19 @@ export function createNetworkAdmission({
 
   function count(scope = "") {
     const key = String(scope || "");
-    return [...active.values()].filter((entry) => entry.scope === key).length;
+    return activeByScope.get(key) || 0;
   }
 
   function activeCount() {
     return active.size;
   }
+  function removeActive(entry) {
+    if (!active.delete(entry.id)) return;
+    const count = activeByScope.get(entry.scope) || 0;
+    if (count > 1) activeByScope.set(entry.scope, count - 1);
+    else activeByScope.delete(entry.scope);
+  }
+
   function cancelScope(scope) {
     for (const entry of active.values()) {
       if (entry.scope === scope) entry.controller.abort();
@@ -96,6 +105,7 @@ export function createNetworkAdmission({
         resolveDone,
       };
       active.set(entry.id, entry);
+      activeByScope.set(scope, (activeByScope.get(scope) || 0) + 1);
       return entry;
     });
   }
@@ -125,7 +135,7 @@ export function createNetworkAdmission({
       return result;
     } finally {
       signal?.removeEventListener("abort", onAbort);
-      active.delete(entry.id);
+      removeActive(entry);
       entry.resolveDone();
       await onFinish?.(entry);
     }
@@ -166,6 +176,7 @@ export function createNetworkAdmission({
       for (const entry of active.values()) entry.controller.abort();
       await Promise.allSettled([...active.values()].map((entry) => entry.done));
       active.clear();
+      activeByScope.clear();
     })();
     return closePromise;
   }

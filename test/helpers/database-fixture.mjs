@@ -41,7 +41,10 @@ const migrations = await Promise.all(
   (await fs.readdir(migrationRoot))
     .filter((filename) => /^\d+_.+\.sql$/.test(filename))
     .sort()
-    .map((filename) => fs.readFile(path.join(migrationRoot, filename), "utf8")),
+    .map(async (filename) => ({
+      version: Number(filename.match(/^\d+/)[0]),
+      sql: await fs.readFile(path.join(migrationRoot, filename), "utf8"),
+    })),
 );
 
 /**
@@ -82,7 +85,13 @@ export async function createDatabaseFixture(t, {
 
   await base.query(`CREATE SCHEMA ${quotedSchema}`);
   try {
-    for (const migration of migrations) await pool.query(migration);
+    for (const migration of migrations) {
+      await pool.query(migration.sql);
+      await pool.query(
+        "INSERT INTO schema_migrations(version) VALUES ($1) ON CONFLICT(version) DO NOTHING",
+        [migration.version],
+      );
+    }
     if (startDatabase) await database.start({ acquireLock: false, lockScope: schema });
   } catch (error) {
     await database.close().catch(() => {});

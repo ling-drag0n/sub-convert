@@ -153,3 +153,29 @@ test("配置更新写入失败不改变原任务邮件快照", async () => {
   assert.equal(job.mailIntegration, snapshot);
   assert.equal(job.mailApiUrl, snapshot.config.url);
 });
+
+test("SIWC 重试忽略外部邮件集成并保留任务自己的取件地址", async () => {
+  const resolver = createIntegrationSettings({ getSettings: defaults });
+  const input = createInputParser({ validateMailApiUrl: validMailUrl, loginTotpSecret: LOGIN_TOTP_SECRET });
+  const original = resolver.mail({
+    source: "personal", config: { method: "GET", url: null, headers: {} },
+  }, KEY);
+  const replacement = resolver.mail(undefined, ADMIN);
+  const writes = [];
+  const job = {
+    authorizationProfile: "siwc",
+    scope: "key:fixture", email: "siwc-mail@example.test", password: "fixture-password", totpSecret: "",
+    mailApiUrl: "https://icloud-api.top/s/TOKEN/siwc-mail%40example.test",
+    mailRequestBody: "",
+    mailIntegration: original,
+    mailSeenCandidateKeys: new Set(["old"]), mailCandidateCounts: new Map([["old", 1]]),
+  };
+
+  assert.equal(await updateJobMailIntegration(job, replacement, {
+    input, persistence: { saveCredentials: async (...args) => writes.push(args) },
+  }), false);
+  assert.equal(job.mailApiUrl, "https://icloud-api.top/s/TOKEN/siwc-mail%40example.test");
+  assert.equal(job.mailRequestBody, "");
+  assert.equal(job.mailIntegration, original);
+  assert.equal(writes.length, 0);
+});

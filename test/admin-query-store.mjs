@@ -25,12 +25,22 @@ for (const driver of drivers) {
       ["guest", "guest:guest", "guest@example.test", "canceled", 5],
     ];
     await fixture.database.transaction(async ({ query }) => {
+      for (const [id, name] of [["key-a", "A key"], ["key-b", "B key"], ["key-c", "C key"]]) {
+        await query(
+          `INSERT INTO access_keys(id,name,token_hash,prefix) VALUES ($1,$2,$3,$4)`,
+          [id, name, `hash-${id}`, `prefix-${id}`],
+        );
+      }
       for (const [id, scope, email, status, day] of rows) {
+        const view = {
+          email, scope, prompt: `prompt-${id}`,
+          ...(id === "key-a" ? { lastError: "a-error" } : {}),
+        };
         await query(
           `INSERT INTO app_jobs
              (id,scope,email,status,created_at,updated_at,payload,view,selection)
            VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8)`,
-          [id, scope, email, status, at(day), "{}", JSON.stringify({ email, scope }), "{}"],
+          [id, scope, email, status, at(day), "{}", JSON.stringify(view), "{}"],
         );
       }
     });
@@ -56,6 +66,18 @@ for (const driver of drivers) {
     assert.equal((await records.query("*", 1, null, { search: "alice@" })).pagination.total, 1);
     assert.equal((await records.query("*", 1, null, { search: "100%" })).pagination.total, 1);
     assert.equal((await records.query("*", 1, null, { search: "_100" })).pagination.total, 1);
+    const emailAsc = await records.query("*", 1, null, { sortBy: "email", sortDir: "asc", pageSize: 50 });
+    assert.deepEqual(emailAsc.rows.map((row) => row.id), ["admin-z", "admin", "key-a", "key-b", "key-c", "guest"]);
+    const emailDesc = await records.query("*", 1, null, { sortBy: "email", sortDir: "desc", pageSize: 50 });
+    assert.deepEqual(emailDesc.rows.map((row) => row.id), [...emailAsc.rows].reverse().map((row) => row.id));
+    const sourceAsc = await records.query("*", 1, null, {
+      scopeType: "key", sortBy: "source", sortDir: "asc", pageSize: 20,
+    });
+    assert.deepEqual(sourceAsc.rows.map((row) => row.id), ["key-a", "key-b", "key-c"]);
+    const adminProgress = await records.query("*", 1, null, {
+      sortBy: "prompt", sortDir: "asc", adminSort: true, pageSize: 50,
+    });
+    assert.equal(adminProgress.rows[0].id, "key-a");
     const composite = await records.query("*", 1, null, {
       scopeType: "key", status: "active", search: "carol",
     });

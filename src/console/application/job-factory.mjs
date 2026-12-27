@@ -3,6 +3,7 @@ import path from "node:path";
 import { httpError } from "../domain/job-policy.mjs";
 import { assertPrivateIntegrationSource } from "../domain/integration-policy.mjs";
 import { normalizeAuthorizationMode } from "../../../shared/authorization-mode.mjs";
+import { normalizeAuthorizationProfile } from "../../../shared/authorization-profile.mjs";
 
 export function createJobFactory({
   jobs,
@@ -34,6 +35,9 @@ export function createJobFactory({
     assertPrivateIntegrationSource(mailIntegration.source, principal.scope);
     const authorizationMode = normalizeAuthorizationMode(
       options.authorizationMode ?? options.authorization_mode,
+    );
+    const authorizationProfile = normalizeAuthorizationProfile(
+      options.authorizationProfile ?? options.authorization_profile,
     );
     const normalized = normalizeLoginCredentials(credentials, mailIntegration.config);
     const { loginMode, mailApiUrl, mailRequestBody, password, totpSecret } = normalized;
@@ -85,7 +89,14 @@ export function createJobFactory({
         id,
         scope: principal.scope,
         email,
+        authorizationProfile,
         authorizationMode,
+        ...(authorizationProfile === "siwc" ? {
+          resultMode: "callback",
+          siwcSession: options.siwcSession || null,
+          siwcCallbackResult: null,
+          siwcCallbackOperationId: null,
+        } : {}),
         resultAuthorizationMode: null,
         resultOutputPath: null,
         status: "queued",
@@ -120,6 +131,9 @@ export function createJobFactory({
         mailApiError: null,
         mailPollRunning: false,
         mailPollToken: null,
+        mailPollAttempts: 0,
+        mailPollStartedAt: null,
+        mailLastCheckedAt: null,
         mailOtpRequestedAt: null,
         currentPhone: null,
         phoneError: null,

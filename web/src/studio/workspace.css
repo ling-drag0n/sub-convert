@@ -2305,8 +2305,16 @@ input[type="checkbox"] {
 }
 
 .relogin-code-input:focus,
+.relogin-challenge-select:focus,
 .relogin-dialog-code-field input:focus {
   border-color: var(--app-accent);
+}
+
+.relogin-challenge-select {
+  width: 96px;
+  letter-spacing: 0;
+  font-family: inherit;
+  font-size: 10px;
 }
 
 .relogin-fill-code {

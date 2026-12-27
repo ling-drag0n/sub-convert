@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+import { pathToFileURL } from "node:url";
 import {
   browserIdentityForTlsProfile,
   shouldUseTlsTransport,
@@ -12,6 +13,13 @@ import {
 import { browserHeadersForIdentity, createAttemptIdentity } from "./environment-identity.mjs";
 import { parseProxyPool } from "../shared/proxy-pool.mjs";
 import { normalizeAuthorizationMode } from "../shared/authorization-mode.mjs";
+import { normalizeAuthorizationProfile } from "../shared/authorization-profile.mjs";
+import {
+  readSessionFromEnv,
+  runSIWCCallbackLogin,
+  validateSIWCLoginOrigins,
+} from "./siwc-login.mjs";
+import { normalizeSIWCCallbackSession } from "../shared/siwc-contract.mjs";
 import { validateOAuthResult } from "./oauth-result.mjs";
 import { validateOAuthCallback, validateOAuthCheckpointContext } from "./oauth-transaction.mjs";
 import { requestOAuthTokenResponse } from "./oauth-token-request.mjs";
@@ -305,7 +313,8 @@ class ProtocolClient {
     let current = url;
     let last = null;
     for (let i = 0; i < (options.maxRedirects || 12); i += 1) {
-      if (isOAuthCallbackUrl(current, this.oauthRedirectUri)) return { finalUrl: current, last };
+      if (isOAuthCallbackUrl(current, this.oauthRedirectUri)
+        || this.oauthCallbackBoundary?.(current)) return { finalUrl: current, last };
       last = await this.request("GET", current, {
         accept:
           "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -343,6 +352,38 @@ async function run() {
   const authorizationMode = normalizeAuthorizationMode(
     args.authorizationMode || (args.webOnly ? "web" : "oauth"),
   );
+  for (const key of ["oauthProfile", "resultMode"]) {
+    if (Object.hasOwn(args, key) && (typeof args[key] !== "string" || !args[key].trim())) {
+      throw new Error(`${key === "oauthProfile" ? "--oauth-profile" : "--result-mode"} requires a value`);
+    }
+  }
+  const oauthProfile = normalizeAuthorizationProfile(
+    args.oauthProfile || process.env.SUB_CONVERT_OAUTH_PROFILE,
+  );
+  const resultMode = String(
+    args.resultMode || process.env.SUB_CONVERT_RESULT_MODE || (oauthProfile === "siwc" ? "callback" : "token"),
+  ).trim().toLowerCase();
+  if (!["token", "callback"].includes(resultMode)) {
+    throw new Error("--result-mode must be one of: token, callback");
+  }
+  if (oauthProfile === "siwc" && resultMode !== "callback") {
+    throw new Error("SIWC requires --result-mode callback");
+  }
+  if (oauthProfile === "siwc" && authorizationMode !== "oauth") {
+    throw new Error("SIWC requires --authorization-mode oauth");
+  }
+  if (oauthProfile === "siwc" && args.refreshSub2api) {
+    throw new Error("SIWC does not support --refresh-sub2api");
+  }
+  if (oauthProfile === "codex" && resultMode === "callback") {
+    throw new Error("Codex does not support --result-mode callback");
+  }
+  if (oauthProfile === "siwc" && (args.setupTotp || args.addPassword || args.resumeCheckpoint || args.checkpoint)) {
+    throw new Error("SIWC callback-only mode does not support account setup or reusable checkpoints");
+  }
+  // 校验先于 transport/proxy 准备，非法或缺失事务不会发出任何上游请求。
+  const siwcSession = oauthProfile === "siwc"
+    ? normalizeSIWCCallbackSession(readSessionFromEnv()) : null;
   if (Object.hasOwn(args, "workspaceId") && !String(args.workspaceId || "").trim()) {
     throw new Error("WORKSPACE_ID_REQUIRED: 请指定要授权的空间 ID");
   }
@@ -352,6 +393,13 @@ async function run() {
 
   const chatgptBase = trimSlash(args.chatgptBase || process.env.CHATGPT_BASE || DEFAULT_CHATGPT_BASE);
   const authBase = trimSlash(args.authBase || process.env.AUTH_BASE || DEFAULT_AUTH_BASE);
+  if (oauthProfile === "siwc") {
+    validateSIWCLoginOrigins({
+      authBase,
+      chatgptBase,
+      sessionAuthBase: new URL(siwcSession.authorization_url).origin,
+    });
+  }
   const outputMode = args.outputMode || "both";
   if (!["both", "session", "sub2api"].includes(outputMode)) {
     throw new Error("--output-mode must be one of: both, session, sub2api");
@@ -618,6 +666,33 @@ async function run() {
           await saveCheckpoint("email_verified", {});
           console.log("[checkpoint] Updated verified login state after setting 2FA.");
         }
+      } finally {
+        rl.close();
+      }
+      return;
+    }
+    if (oauthProfile === "siwc" && resultMode === "callback") {
+      const rl = readline.createInterface({ input, output });
+      try {
+        const client = new ProtocolClient({
+          verbose: args.verbose,
+          transport,
+          deviceId: attemptDeviceId,
+        });
+        await runSIWCCallbackLogin(client, {
+          session: siwcSession,
+          authBase,
+          chatgptBase,
+          email: args.email,
+          password: process.env.CHATGPT_LOGIN_PASSWORD || "",
+          totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
+          outputPath: sub2apiOutPath,
+          rl,
+          authenticateLoginPageFn: authenticateLoginPage,
+          isAuthLoginPageFn: isAuthLoginPage,
+          resolveClientDeviceIdFn: resolveClientDeviceId,
+        });
+        console.log(`[ok] Saved SIWC callback result: ${sub2apiOutPath}`);
       } finally {
         rl.close();
       }
@@ -1251,7 +1326,7 @@ async function loginChatgptWeb(client, {
 async function authenticateLoginPage(client, {
   authBase, chatgptBase, email, rl, password, totpSecret, deviceId, authPage,
   authRequestStartedAt = new Date().toISOString(), directOAuth = false,
-  resumeAuth = null, saveAuthState = null,
+  resumeAuth = null, saveAuthState = null, callbackOnly = false, siwcSession = null,
 }) {
   console.log(`[info] Auth page: ${safeUrl(authPage.finalUrl)}`);
   if (authPage.last?.text) {
@@ -1402,13 +1477,13 @@ async function authenticateLoginPage(client, {
     deviceId,
     payload: authenticated,
   });
-  if (!directOAuth) {
+  if (!directOAuth || callbackOnly) {
     authenticated = await selectChatgptLoginWorkspaceIfNeeded(client, {
-      authBase,
+      authBase, deviceId, siwcSession,
       payload: authenticated,
     });
   }
-  const callback = directOAuth && (hasWorkspace(authenticated) || isPhoneBindingRequired(authenticated))
+  const callback = directOAuth && !callbackOnly && (hasWorkspace(authenticated) || isPhoneBindingRequired(authenticated))
     ? null : await continueFlow(client, authenticated);
   return {
     payload: authenticated,
@@ -1418,9 +1493,17 @@ async function authenticateLoginPage(client, {
   };
 }
 
-async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }) {
+async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, deviceId, siwcSession, payload }) {
   if (!isWorkspaceSelectionPayload(payload)) return payload;
-  const workspaces = normalizeOAuthWorkspaces(payload?.["oai-client-auth-session"]?.workspaces);
+  // MFA verify 的 workspace 响应把可选项放在 page.payload.workspaces；
+  // 旧版响应才会把它复制到顶层或 oai-client-auth-session。必须优先
+  // 读取页面 payload，否则会把真实 workspace 页当成“无可选项”，
+  // 随后 GET /workspace 返回登录交互页并误报 SIWC_INTERACTION_REQUIRED。
+  const workspaces = normalizeOAuthWorkspaces(
+    payload?.page?.payload?.workspaces
+      || payload?.workspaces
+      || payload?.["oai-client-auth-session"]?.workspaces,
+  );
   if (workspaces.length) client.workspaces = workspaces;
   const workspaceId = workspaces.length
     ? selectOAuthWorkspace(workspaces, client.requestedWorkspaceId)?.id
@@ -1431,10 +1514,70 @@ async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }
   }
   const workspaceUrl = getContinueUrl(payload) || `${authBase}/workspace`;
   console.log("[web] Select ChatGPT login workspace");
+  const headers = await createSentinelHeaders(client, {
+    authBase,
+    deviceId,
+    flow: "authorize_continue",
+  });
   const { data } = await authJsonStep(client, authBase, "POST", "/api/accounts/workspace/select", {
     workspace_id: workspaceId,
-  }, { referer: workspaceUrl });
+  }, { referer: workspaceUrl, headers });
+  return completeSIWCConsentIfNeeded(client, { authBase, deviceId, siwcSession, payload: data });
+}
+
+async function completeSIWCConsentIfNeeded(client, { authBase, deviceId, siwcSession, payload }) {
+  if (!isSIWCConsentPayload(payload)) return payload;
+  const consentUrl = getContinueUrl(payload) || `${authBase}/sign-in-with-chatgpt/consent`;
+  // Open the consent route first so the current auth session has the same
+  // server-side state as the browser flow before granting the dynamic agent.
+  const consentPage = await client.follow(consentUrl, {
+    referer: getContinueUrl(payload) || `${authBase}/workspace`,
+  });
+  // A previously granted dynamic client can advance directly to the loopback
+  // callback. Preserve that URL and let the SIWC contract validate it; do not
+  // issue another session-dump or consent-grant request after the callback.
+  if (client.oauthCallbackBoundary?.(consentPage.finalUrl)
+    || isOAuthCallbackUrl(consentPage.finalUrl, client.oauthRedirectUri)) {
+    return { continue_url: consentPage.finalUrl };
+  }
+  const dumpHeaders = await createSentinelHeaders(client, {
+    authBase,
+    deviceId,
+    flow: "authorize_continue",
+  });
+  const { data: dump } = await authJsonStep(client, authBase, "GET", "/api/accounts/client_auth_session_dump", undefined, {
+    referer: consentUrl,
+    headers: {
+      ...dumpHeaders,
+      ...(deviceId ? { "oai-device-id": deviceId } : {}),
+    },
+  });
+  const session = dump?.client_auth_session || dump?.["oai-client-auth-session"] || dump;
+  const authSessionId = String(session?.session_id || dump?.session_id || "").trim();
+  const agentName = String(
+    siwcSession?.agent_name_hint
+      || session?.pending_agent_registration?.agent_name_hint
+      || session?.agent_name_hint
+      || "Sub2API",
+  ).trim();
+  if (!authSessionId || !agentName) {
+    throw new Error("SIWC_CONSENT_SESSION_INVALID: consent session is missing auth_session_id or agent name");
+  }
+  const headers = await createSentinelHeaders(client, { authBase, deviceId, flow: "authorize_continue" });
+  const { data } = await authJsonStep(client, authBase, "POST", "/api/accounts/dynamic-agent-clients/consent/grant", {
+    auth_session_id: authSessionId,
+    agent_name: agentName,
+  }, { referer: consentUrl, headers });
   return data;
+}
+
+function isSIWCConsentPayload(payload) {
+  if (payload?.page?.type === "sign_in_with_chatgpt_consent") return true;
+  try {
+    return new URL(getContinueUrl(payload)).pathname === "/sign-in-with-chatgpt/consent";
+  } catch {
+    return false;
+  }
 }
 
 async function verifyPassword(client, { authBase, rl, deviceId, password, referer, fallbackPayload = null }) {
@@ -2940,6 +3083,10 @@ function parseArgs(argv) {
     else if (item === "--verbose" || item === "-v") args.verbose = true;
     else if (item === "--debug-auth") args.debugAuth = true;
     else if (item === "--web-only") args.webOnly = true;
+    else if (item.startsWith("--oauth-profile=")) args.oauthProfile = item.slice("--oauth-profile=".length);
+    else if (item === "--oauth-profile") args.oauthProfile = argv[++i];
+    else if (item.startsWith("--result-mode=")) args.resultMode = item.slice("--result-mode=".length);
+    else if (item === "--result-mode") args.resultMode = argv[++i];
     else if (item.startsWith("--authorization-mode=")) {
       args.authorizationMode = item.slice("--authorization-mode=".length);
     } else if (item === "--authorization-mode") {
@@ -3087,6 +3234,8 @@ Options:
   --phone <phone>                 Phone number in E.164 format. If omitted, prompt when needed.
   --web-only                      Only complete ChatGPT web login, skip Codex OAuth.
   --authorization-mode <mode>     oauth (default) or web (ChatGPT session only).
+  --oauth-profile <profile>       codex (default) or siwc.
+  --result-mode <mode>            token (default for codex) or callback (SIWC).
   --setup-totp                    Sign in and set up TOTP 2FA; skip Codex OAuth.
   --totp-result <file>            Private 2FA setup result. Default: ${DEFAULT_TOTP_RESULT}
   --add-password                  Sign in and add a password to a passwordless account.
@@ -3122,7 +3271,21 @@ Notes:
 `);
 }
 
-run().catch((error) => {
+export {
+  run,
+  ProtocolClient,
+  CookieJar,
+  authenticateLoginPage,
+  isAuthLoginPage,
+  isOAuthCallbackUrl,
+  resolveClientDeviceId,
+  writeJsonAtomic,
+};
+
+const isMainModule = process.argv[1]
+  && pathToFileURL(process.argv[1]).href === import.meta.url;
+
+if (isMainModule) run().catch((error) => {
   const diagnosticOptions = { sensitiveValues: [
     process.env.CHATGPT_LOGIN_PASSWORD, process.env.CHATGPT_TOTP_SECRET,
     process.env.CHATGPT_NEW_PASSWORD, process.env.CHATGPT_PROXY_URL,

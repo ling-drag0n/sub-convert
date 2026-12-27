@@ -123,3 +123,49 @@ test("Web 登录请求携带 authorization_mode，完成响应允许仅有 AT + 
   assert.equal(response.credential.id_token, undefined);
   assert.deepEqual(response.web_session.cookies, WEB_SESSION.cookies);
 });
+
+test("SIWC 登录接受 callback-only 响应，不要求 OAuth credential", async () => {
+  const requests = [];
+  const fetchImpl = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({
+      status: "callback_ready",
+      oauth_profile: "siwc",
+      authorization_mode: "oauth",
+      session_id: "session-fixture",
+      callback_url: "https://chatgpt.com/auth/callback?code=fixture",
+    }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const response = await startRelogin(
+    { email: "siwc@example.test", authMode: "password_mfa", password: "password", mfaSecret: "JBSWY3DPEHPK3PXP" },
+    { fetchImpl, authorizationMode: "oauth", authorizationProfile: "siwc" },
+  );
+  assert.equal(requests[0].oauth_profile, "siwc");
+  assert.equal(requests[0].result_mode, "callback");
+  assert.equal(response.status, "callback_ready");
+  assert.equal(response.credential, undefined);
+});
+
+test("SIWC 回调缺少 session_id 或 callback_url 时拒绝，Codex 仍要求完整凭据", () => {
+  const valid = {
+    status: "callback_ready",
+    oauth_profile: "siwc",
+    authorization_mode: "oauth",
+    session_id: "session-fixture",
+    callback_url: "https://chatgpt.com/auth/callback?code=fixture",
+  };
+  assert.equal(validateReloginResult(valid, "oauth", "siwc"), valid);
+  for (const key of ["session_id", "callback_url"]) {
+    const invalid = structuredClone(valid);
+    delete invalid[key];
+    assert.throws(() => validateReloginResult(invalid, "oauth", "siwc"), /完整 SIWC 回调/);
+  }
+  assert.throws(() => validateReloginResult({
+    status: "callback_ready",
+    oauth_profile: "codex",
+    authorization_mode: "oauth",
+  }, "oauth", "codex"), /完整 OAuth 凭据/);
+});

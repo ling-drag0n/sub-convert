@@ -43,7 +43,7 @@ async function openJobs(page) {
 test("管理员任务 CRUD 浏览器链路：详情、日志、编辑、新建与删除", {
   timeout: 90_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ authorizationProxy: true });
+  const fixture = await createAdminFixture({ authorizationProxy: true, fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
 
   const admin = fixture.client();
@@ -155,6 +155,7 @@ test("管理员任务浏览器链路：运行中编辑禁用，取消后恢复�
   let child;
   const fixture = await createAdminFixture({
     authorizationProxy: true,
+    fingerprintCatalog: { list: async () => ["chrome146"] },
     spawnImpl() {
       child = new EventEmitter();
       child.stdout = new EventEmitter();
@@ -295,7 +296,7 @@ test("管理员任务浏览器链路：运行中编辑禁用，取消后恢复�
 test("管理员任务日志与编辑器浏览器契约：错误恢复、焦点、主题和窄屏布局", {
   timeout: 90_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ authorizationProxy: true });
+  const fixture = await createAdminFixture({ authorizationProxy: true, fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
 
   const admin = fixture.client();
@@ -342,7 +343,7 @@ test("管理员任务日志与编辑器浏览器契约：错误恢复、焦点�
       ".admin-brand small",
       ".admin-nav-group h2",
       ".admin-muted",
-      ".admin-job-heading strong",
+      ".admin-job-account strong",
       ".admin-job-owner",
       ".admin-job-facts dd",
       ".job-logs__title strong",
@@ -483,7 +484,7 @@ test("管理员任务日志与编辑器浏览器契约：错误恢复、焦点�
 test("管理员任务浏览器契约：筛选分页钳位与无结果状态", {
   timeout: 120_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ authorizationProxy: true });
+  const fixture = await createAdminFixture({ authorizationProxy: true, fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
   const admin = fixture.client();
   assert.equal((await admin.login()).status, 200);

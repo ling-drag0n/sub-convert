@@ -48,7 +48,10 @@ async function fixture(options = {}) {
       const id = String(++sequence);
       const job = {
         id, operationId: `operation-${id}`, email,
-        status: options.working ? "working" : "email_otp", outputPath,
+        status: options.status || (options.working ? "working" : "email_otp"), outputPath,
+        mailApiUrl: credentials.mailApiUrl || "",
+        mailStatus: options.mailStatus || (credentials.mailApiUrl ? "error" : "manual"),
+        phoneError: options.phoneError || null,
         authorizationMode: startOptions.authorizationMode || options.authorizationMode || "oauth",
       };
       if (options.verificationFailure) {
@@ -84,7 +87,7 @@ async function fixture(options = {}) {
       refresh: async (body) => { throw new Error(`upstream echoed ${body.refresh_token}`); },
     },
     pollIntervalMs: 5,
-    maxWaitMs: 2000,
+    maxWaitMs: options.maxWaitMs || 2000,
     challengeTtlMs: options.ttl || 1000,
     sweepIntervalMs: 10,
   });
@@ -124,6 +127,21 @@ test("Studio 未显式传授权目标时沿用已有 Web 任务模式", async ()
     assert.equal(f.receivedStartOptions.authorizationMode, undefined);
     assert.equal(started.challenge.reason, "web_session_required");
     assert.equal(started.authorization_mode, "web");
+  } finally {
+    await f.close();
+  }
+});
+
+test("手机号 challenge 携带后端识别出的真实发送错误", async () => {
+  const message = "该手机号触发了风控，请更换手机号或稍后重试";
+  const f = await fixture({ status: "phone", phoneError: message });
+  try {
+    const started = await f.result(await f.post({
+      action: "start", email: "phone-error@example.test", auth_mode: "password", password: "FIXTURE_PASSWORD",
+    }));
+    assert.equal(started.challenge.type, "phone_number");
+    assert.equal(started.challenge.reason, "invalid_number");
+    assert.equal(started.challenge.message, message);
   } finally {
     await f.close();
   }
@@ -169,8 +187,25 @@ test("重登接口和前端区分安全验证与校验未完成，均不自动�
   }
 });
 
-test("混合账密与收件箱从前端进入同一任务，备用邮箱挑战可原地完成", { timeout: 5000 }, async () => {
-  const f = await fixture({ completeOnInput: true });
+test("HTTP 504 或网络错误消息包含超时时，前端显示登录超时而不是网络错误", () => {
+  for (const payload of [
+    { status: 504, error: { code: "network_error", message: "network error" } },
+    { error: { code: "network_error", message: "upstream timed out" } },
+  ]) {
+    const description = describeReloginFailure(payload);
+    assert.equal(description.code, "task_timeout");
+    assert.equal(description.label, "登录超时");
+    assert.equal(description.stage, "timeout");
+  }
+  const aliasWithTimeoutText = describeReloginFailure({
+    error: { code: "network_error", message: "等待超时" },
+  });
+  assert.equal(aliasWithTimeoutText.code, "task_timeout");
+  assert.equal(aliasWithTimeoutText.stage, "timeout");
+});
+
+test("混合账密与收件箱从前端进入同一任务，超时后备用邮箱挑战可原地完成", { timeout: 5000 }, async () => {
+  const f = await fixture({ completeOnInput: true, mailStatus: "timeout" });
   try {
     const { candidates, issues } = parseReloginInput(JSON.stringify({
       email: "race@example.test",
@@ -191,6 +226,43 @@ test("混合账密与收件箱从前端进入同一任务，备用邮箱挑战�
     assert.equal(f.jobs.size, 1, "备用验证续传不能创建第二个授权任务");
     assert.equal([...f.jobs.values()][0].status, "completed");
     assert.equal(f.inputCalls, 1);
+  } finally { await f.close(); }
+});
+
+test("已有取件地址时，收码接口瞬时错误不会降级成手动邮箱弹窗", { timeout: 5000 }, async () => {
+  const f = await fixture({ maxWaitMs: 40, mailStatus: "error" });
+  try {
+    const response = await f.post({
+      action: "start",
+      email: "mail-retry@example.test",
+      auth_mode: "password",
+      password: "FIXTURE_PASSWORD",
+      inbox_url: "https://mail.fixture.test/inbox",
+    });
+    const payload = await f.result(response);
+    assert.equal(payload.error.code, "task_timeout");
+    assert.notEqual(payload.status, "challenge_required");
+  } finally { await f.close(); }
+});
+
+test("邮箱自动取码阶段通过 NDJSON 实时报告阶段和收码状态", { timeout: 5000 }, async () => {
+  const f = await fixture({ maxWaitMs: 40, mailStatus: "error" });
+  try {
+    const response = await f.post({
+      action: "start",
+      email: "mail-progress@example.test",
+      auth_mode: "password",
+      password: "FIXTURE_PASSWORD",
+      inbox_url: "https://mail.fixture.test/inbox",
+    });
+    const lines = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
+    const progress = lines.find(line => line.type === "progress");
+    assert.equal(progress.status, "running");
+    assert.equal(progress.stage, "email_otp_poll");
+    assert.equal(progress.mail_status, "error");
+    assert.match(progress.message, /收件箱暂时读取失败/);
+    assert.equal(lines.at(-1).type, "result");
+    assert.equal(lines.at(-1).payload.error.code, "task_timeout");
   } finally { await f.close(); }
 });
 

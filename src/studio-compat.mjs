@@ -5,6 +5,12 @@ import { validateAuthorizationResult } from "./web-session-result.mjs";
 import { normalizeOAuthWorkspaces } from "./oauth-workspaces.mjs";
 import { EMAIL_CODE, PHONE_CODE, PHONE_NUMBER } from "../shared/auth-contract.mjs";
 import { normalizeAuthorizationMode } from "../shared/authorization-mode.mjs";
+import {
+  assertAuthorizationProfileMutable,
+  authorizationProfileFrom,
+  normalizeAuthorizationProfile,
+} from "../shared/authorization-profile.mjs";
+import { normalizeSIWCCallbackSession, validateSIWCCallbackResult } from "../shared/siwc-contract.mjs";
 
 const MODES = new Set(["password", "password_2fa", "password_mfa", "email_otp"]);
 const TERMINAL = new Set(["completed", "failed", "canceled", "reauth_required", "resume_available"]);
@@ -41,7 +47,7 @@ function routeModule(pathname) {
 
 export function createStudioCompat({
   readJson, sendJson, withEmailJobLock, startStudio, startWorkspace: startWorkspaceJob, submitJobInput, cancelJob,
-  publicJob, network, sanitize = (value) => String(value),
+  publicJob, network, mail = null, sanitize = (value) => String(value),
   access,
   pollIntervalMs = 150, maxWaitMs = 25 * 60_000,
   challengeTtlMs = CHALLENGE_TTL,
@@ -109,8 +115,16 @@ export function createStudioCompat({
     session.expiresAt = Date.now() + challengeTtlMs;
     session.challengeType = type;
     const web = session.authorizationMode === "web";
-    const reason = type === "email_otp" && session.job.emailOtpRejected
+    const mailTimedOut = type === "email_otp" && session.job.mailStatus === "timeout";
+    const phoneMessage = type.startsWith("phone")
+      ? String(session.job.phoneError || "").trim()
+      : "";
+    const reason = mailTimedOut
+      ? "email_otp_timeout"
+      : type === "email_otp" && session.job.emailOtpRejected
       ? web ? "invalid_code" : "oauth_invalid_code"
+      : phoneMessage
+        ? "invalid_number"
       : web ? "web_session_required" : "oauth_required";
     return {
       status: "challenge_required",
@@ -122,6 +136,11 @@ export function createStudioCompat({
         reason,
         expires_in: Math.max(1, Math.floor(challengeTtlMs / 1000)),
         attempts_left: 3,
+        ...(mailTimedOut ? {
+          message: "自动获取本次邮箱验证码已超时，请输入最新验证码或重新发送",
+          mail_status: "timeout",
+        } : {}),
+        ...(phoneMessage ? { message: phoneMessage } : {}),
         ...(type.startsWith("phone") ? {
           channels: ["sms", "whatsapp"],
           channel: session.phoneChannel || "sms",
@@ -131,6 +150,18 @@ export function createStudioCompat({
   }
 
   async function completed(session) {
+    if (session.authorizationProfile === "siwc") {
+      if (session.job.siwcStatus === "interaction_required"
+        || session.job.verificationFailure === "interaction_required") {
+        throw failure(422, "interaction_required", "SIWC 授权需要用户完成浏览器同意或额外验证");
+      }
+      if (session.job.siwcCallbackOperationId !== session.operationId || !session.job.siwcCallbackResult) {
+        throw failure(409, "siwc_session_mismatch", "SIWC 回调不属于当前操作");
+      }
+      const callback = validateSIWCCallbackResult(session.job.siwcCallbackResult, session.siwcSession);
+      sessions.delete(session.id);
+      return { ...callback, status: "callback_ready", job_id: session.job.id, authorization_mode: "oauth" };
+    }
     const data = JSON.parse(await fs.readFile(session.job.outputPath, "utf8"));
     const validated = validateAuthorizationResult(data, {
       authorizationMode: session.authorizationMode,
@@ -162,13 +193,64 @@ export function createStudioCompat({
   async function waitForResult(session, signal, progress) {
     const started = Date.now();
     let lastProgress = "";
+    const emitProgress = (job, waitingSeconds, force = false) => {
+      const visible = publicJob(job);
+      const mailPolling = job.status === "email_otp"
+        && ["baseline", "ready", "polling", "error"].includes(job.mailStatus);
+      const stage = mailPolling
+        ? ["baseline", "ready"].includes(job.mailStatus) ? "email_otp_baseline" : "email_otp_poll"
+        : job.status === "email_otp" && job.mailStatus === "timeout"
+          ? "email_otp_manual"
+          : job.status;
+      const attempts = Number.isInteger(visible.mailPollAttempts) ? visible.mailPollAttempts : 0;
+      const message = job.mailStatus === "error"
+        ? `收件箱暂时读取失败 · 已探测 ${attempts} 次，正在继续重试`
+        : mailPolling
+          ? `正在自动获取邮箱验证码 · 已探测 ${attempts} 次，等待新邮件`
+        : job.mailStatus === "timeout"
+          ? "自动收码等待超时，可手动输入邮箱验证码"
+          : visible.prompt || (stage === "queued" ? "等待空闲名额" : "已开始重登");
+      const key = `${stage}:${job.mailStatus || ""}:${attempts}:${Math.floor(waitingSeconds)}`;
+      if (!force && key === lastProgress) return;
+      progress({
+        status: job.status === "queued" ? "queued" : "running",
+        stage,
+        phase: stage,
+        message,
+        position: visible.queuePosition || 1,
+        waiting_seconds: waitingSeconds,
+        mail_status: visible.mailStatus || null,
+        auto_email_otp: Boolean(visible.autoEmailOtp),
+        mail_poll_attempts: attempts,
+        ...(visible.mailLastCheckedAt ? { mail_last_checked_at: visible.mailLastCheckedAt } : {}),
+        ...(job.mailStatus === "timeout" ? { mail_api_error: "自动收码等待超时" } : {}),
+      });
+      lastProgress = key;
+    };
     while (Date.now() - started < maxWaitMs) {
       signal.throwIfAborted();
       if (!ownsJob(session)) throw failure(410, "challenge_expired", "原任务已被新的授权操作替换");
       const job = session.job;
-      if (job.status === "completed" && job.resultSaved) return completed(session);
+      if (session.authorizationProfile === "siwc" && job.siwcStatus === "interaction_required") {
+        throw failure(422, "interaction_required", "SIWC 授权需要用户完成浏览器同意或额外验证");
+      }
+      if (session.authorizationProfile === "siwc"
+        && job.status === "finalizing"
+        && job.siwcStatus === "callback_ready") {
+        throw failure(409, "siwc_callback_recovery_required", "SIWC 回调已保留，请重启服务恢复", {
+          retryable: false,
+          preserveSIWCRecovery: true,
+        });
+      }
+      if (job.status === "completed" && (job.resultSaved || session.authorizationProfile === "siwc" && job.siwcCallbackResult)) return completed(session);
       if (TERMINAL.has(job.status)) {
-        const code = job.status === "canceled" ? "cancelled" : job.verificationFailure || "relogin_failed";
+        const terminalMessage = `${job.lastError || ""} ${job.prompt || ""}`;
+        const timedOut = /(?:idle[- ]?timeout|等待超时|执行超时|timed?\s*out|timeout)/i.test(terminalMessage);
+        const code = timedOut
+          ? "task_timeout"
+          : job.status === "canceled"
+            ? "cancelled"
+            : job.verificationFailure || "relogin_failed";
         throw failure(422, code,
           job.lastError || job.prompt || "授权未完成，请检查资料后重试");
       }
@@ -179,20 +261,21 @@ export function createStudioCompat({
         await lockedInput(session, { action: "mfa_otp", value: code });
       } else if (job.status === "password") {
         throw failure(422, "password_required", "需要账号密码，请补充密码后重试");
-      } else if (job.status === "email_otp" && (!job.mailApiUrl || job.mailStatus === "error")) {
+      // 有取件地址时，邮箱验证码始终由后台轮询提交。单次接口错误是
+      // 可恢复的瞬时故障，mail.poll 会继续重试；只有轮询超时才把
+      // 手动输入 challenge 暴露给前端，避免刚进入邮箱页就错误弹窗。
+      } else if (job.status === "email_otp" && (
+        !(typeof mail?.hasMailbox === "function" ? mail.hasMailbox(job) : Boolean(job.mailApiUrl))
+        || job.mailStatus === "timeout"
+      )) {
+        emitProgress(job, Math.floor((Date.now() - started) / 1000), true);
         return challenge(session, "email_otp");
       } else if (job.status === "phone") {
         return challenge(session, "phone_number");
       } else if (job.status === "phone_otp") {
         return challenge(session, "phone_otp");
       }
-      const visible = publicJob(job);
-      const state = job.status === "queued" ? "queued" : "running";
-      const progressKey = `${state}:${visible.queuePosition || 1}`;
-      if (progressKey !== lastProgress) {
-        progress({ status: state, position: visible.queuePosition || 1, waiting_seconds: Math.floor((Date.now() - started) / 1000) });
-        lastProgress = progressKey;
-      }
+      emitProgress(job, Math.floor((Date.now() - started) / 1000));
       await delay(pollIntervalMs, undefined, { signal });
     }
     throw failure(504, "task_timeout", "本地授权任务等待超时，请稍后重试", { retryable: true });
@@ -203,6 +286,16 @@ export function createStudioCompat({
     const client = clientKey(req);
     const scope = principalScope(principal);
     access.require(principal, "authorization");
+    const authorizationProfile = authorizationProfileFrom(body);
+    let siwcSession = null;
+    if (authorizationProfile === "siwc") {
+      if (body.result_mode !== "callback" || (body.authorization_mode && body.authorization_mode !== "oauth")) {
+        throw failure(400, "siwc_result_mode_invalid", "SIWC 仅支持 OAuth callback 结果");
+      }
+      siwcSession = normalizeSIWCCallbackSession(body.oauth_session);
+    } else if (Object.hasOwn(body, "oauth_session") || body.result_mode === "callback") {
+      throw failure(400, "authorization_profile_mismatch", "callback 事务必须使用 SIWC profile");
+    }
     const email = String(body.email || "").trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw failure(400, "invalid_email", "请输入有效邮箱");
     if (!MODES.has(body.auth_mode)) throw failure(400, "invalid_auth_mode", "登录方式无效");
@@ -215,14 +308,19 @@ export function createStudioCompat({
     const mfaCode = String(body.mfa_code || "").trim();
     if (body.auth_mode !== "email_otp" && !password) throw failure(400, "password_required", "当前登录方式需要密码");
     if (mfaCode && !/^\d{6}$/.test(mfaCode)) throw failure(400, "invalid_mfa_code", "MFA 验证码必须是 6 位数字");
+    // `inbox_url` 是可选覆盖项。省略时必须让已有任务继续使用已保存的收码地址，
+    // 不能把一次“重新授权”误解析成“清空收件箱配置”。
+    const inboxUrl = typeof body.inbox_url === "string" ? body.inbox_url.trim() : "";
     const credentials = {
       password: body.auth_mode === "email_otp" ? "" : password,
       totpSecret: body.auth_mode === "email_otp" ? "" : String(body.mfa_secret || ""),
-      mailApiUrl: String(body.inbox_url || ""),
+      ...(inboxUrl ? { mailApiUrl: inboxUrl } : {}),
     };
     const requestedWorkspaceId = String(body.account_id || "").trim();
     const job = await startStudio(email, credentials, principal, {
       proxyUrl: body.proxy_url, integrations: body.integrations,
+      authorizationProfile,
+      ...(siwcSession ? { resultMode: "callback", siwcSession } : {}),
       ...(requestedAuthorizationMode ? { authorizationMode: requestedAuthorizationMode } : {}),
       ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
     });
@@ -233,6 +331,8 @@ export function createStudioCompat({
     const session = {
       id: crypto.randomBytes(32).toString("base64url"), client, scope, principal, job,
       authorizationMode,
+      authorizationProfile: normalizeAuthorizationProfile(job?.authorizationProfile ?? authorizationProfile),
+      siwcSession,
       accountId: requestedWorkspaceId, mfaCode,
       operationId: job.operationId,
       expiresAt: Date.now() + maxWaitMs, busy: false,
@@ -248,6 +348,8 @@ export function createStudioCompat({
     const client = clientKey(req);
     const scope = principalScope(principal);
     access.require(principal, "authorization");
+    const authorizationProfile = authorizationProfileFrom(body);
+    assertAuthorizationProfileMutable(authorizationProfile);
     const jobId = String(body.job_id || "").trim();
     const workspaceId = String(body.workspace_id || "").trim();
     if (!jobId) throw failure(400, "job_id_required", "缺少任务 ID");
@@ -260,6 +362,7 @@ export function createStudioCompat({
     const job = await startWorkspaceJob(jobId, workspaceId, principal, {
       ...(Object.hasOwn(body, "proxy_url") ? { proxyUrl: body.proxy_url } : {}),
       ...(Object.hasOwn(body, "integrations") ? { integrations: body.integrations } : {}),
+      authorizationProfile,
       ...(requestedAuthorizationMode ? { authorizationMode: requestedAuthorizationMode } : {}),
     });
     const authorizationMode = normalizeAuthorizationMode(
@@ -269,6 +372,7 @@ export function createStudioCompat({
       id: crypto.randomBytes(32).toString("base64url"),
       client, scope, principal, job,
       authorizationMode,
+      authorizationProfile: normalizeAuthorizationProfile(job?.authorizationProfile ?? authorizationProfile),
       accountId: workspaceId, workspaceId,
       operationId: job.operationId,
       expiresAt: Date.now() + maxWaitMs, busy: false,
@@ -278,6 +382,16 @@ export function createStudioCompat({
   }
 
   async function resume(session, body) {
+    const hasAuthorizationProfile = ["authorizationProfile", "authorization_profile", "oauth_profile"]
+      .some((key) => Object.hasOwn(body, key));
+    if (hasAuthorizationProfile) {
+      const requestedAuthorizationProfile = authorizationProfileFrom(body);
+      assertAuthorizationProfileMutable(requestedAuthorizationProfile);
+      if (requestedAuthorizationProfile !== normalizeAuthorizationProfile(session.authorizationProfile)) {
+        throw failure(409, "authorization_profile_mismatch", "当前验证期间不能切换授权配置");
+      }
+    }
+    assertAuthorizationProfileMutable(normalizeAuthorizationProfile(session.authorizationProfile));
     if ((Object.hasOwn(body, "authorization_mode") || Object.hasOwn(body, "authorizationMode"))
       && normalizeAuthorizationMode(body.authorization_mode ?? body.authorizationMode) !== session.authorizationMode) {
       throw failure(409, "authorization_mode_mismatch", "当前验证期间不能切换授权方式");
@@ -389,7 +503,7 @@ export function createStudioCompat({
     } catch (error) {
       if (session && ownsOperation && (inputsAccepted || abort.signal.aborted)) {
         sessions.delete(session.id);
-        await lockedCancel(session).catch(() => {});
+        if (!error.preserveSIWCRecovery) await lockedCancel(session).catch(() => {});
       }
       if (!res.destroyed && !res.writableEnded) {
         let message = String(error.message || "本地服务处理失败");

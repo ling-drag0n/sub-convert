@@ -235,7 +235,12 @@ export function JobRow({
     }
   }
 
-  const inputConfig = getInputConfig(job.status, job.currentPhone);
+  // 有已保存取件地址时，邮箱码由后台轮询自动提交；只有自动收码超时
+  // 后才显示手动输入，避免重授权刚进入邮箱页就误显示人工输入框。
+  const autoEmailWaiting = job.status === "email_otp"
+    && job.autoEmailOtp
+    && job.mailStatus !== "timeout";
+  const inputConfig = autoEmailWaiting ? null : getInputConfig(job.status, job.currentPhone);
   const terminal = TERMINAL_JOB_STATUSES.includes(job.status);
   return (
     <tr className={`job-row status-${job.status}`}>
@@ -297,6 +302,9 @@ export function JobRow({
         {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
         {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
         {job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
+        {job.status === "email_otp" && job.autoEmailOtp && job.mailStatus === "polling" && (
+          <div className="mail-status"><MailCheck size={13} />收码接口：正在自动获取本次新邮箱验证码</div>
+        )}
         {job.currentPhone && ["working", "phone", "phone_otp"].includes(job.status) && (
           <div className="phone-target"><Smartphone size={13} />当前手机号：<strong>{job.currentPhone}</strong></div>
         )}

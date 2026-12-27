@@ -51,11 +51,12 @@ export function getAutoRepairEligibility(job) {
   }
   const requirements = job.lastAuthRequirements || {};
   if (requirements.password && !job.password) return { eligible: false, reason: "已保存的密码无法读取" };
-  if (requirements.emailOtp && !job.mailApiUrl) {
+  const hasMailbox = Boolean(job?.mailApiUrl || job?.mailIntegration?.config?.url);
+  if (requirements.emailOtp && !hasMailbox) {
     return { eligible: false, reason: "缺少可自动收取邮箱验证码的 API" };
   }
   if (requirements.mfa && !job.totpSecret) return { eligible: false, reason: "已保存的 2FA 密钥无法读取" };
-  if (!job.password && !job.mailApiUrl) {
+  if (!job.password && !hasMailbox) {
     return { eligible: false, reason: "缺少可自动登录的密码或邮件收码 API" };
   }
   if (job.hasTotpCredential && !job.totpSecret) {

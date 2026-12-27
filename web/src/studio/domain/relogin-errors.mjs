@@ -30,7 +30,7 @@ const RELOGIN_STAGE_LABELS = Object.freeze({
   worker: "重登服务",
   exception: "重登执行"
 });
-const GENERIC_FAILURE_PATTERN = /^(?:重登(?:流程)?未完成|重登失败|登录失败|认证失败|请求失败|未知错误|relogin[_ -]?failed|login[_ -]?failed|authentication[_ -]?failed|error|failed)[。.!！]?$/iu;
+const GENERIC_FAILURE_PATTERN = /^(?:重登(?:流程)?未完成|重登失败|登录失败|认证失败|请求失败|未知错误|网络错误|network error|failed to fetch|fetch failed|请求超时|超时|timeout|timed out|relogin[_ -]?failed|login[_ -]?failed|authentication[_ -]?failed|error|failed)[。.!！]?$/iu;
 const RELOGIN_ERROR_ALIASES = Object.freeze({
   password_incorrect: "password_invalid",
   credentials_rejected: "credentials_invalid",
@@ -43,6 +43,7 @@ const RELOGIN_ERROR_ALIASES = Object.freeze({
   email_otp_expired: "email_code_expired",
   email_otp_verification_failed: "email_code_failed",
   email_otp_flow_incomplete: "email_flow_incomplete",
+  email_otp_timeout: "email_otp_timeout",
   account_deleted: "account_deleted",
   account_deactivated: "account_deactivated",
   account_suspended: "account_suspended",
@@ -53,6 +54,7 @@ const RELOGIN_ERROR_ALIASES = Object.freeze({
   local_rate_limited: "local_rate_limited",
   local_verification_rate_limited: "local_verification_rate_limited",
   local_rate_wait_timeout: "local_rate_wait_timeout",
+  network_error: "upstream_network_error",
   session_invalid: "session_invalid",
   upstream_timeout: "timeout",
   upstream_network_error: "upstream_network_error",
@@ -278,19 +280,40 @@ function normalizeReloginError(payload, sensitiveValues = []) {
   const n = isLoginObject(payload) ? payload : {},
     o = isLoginObject(n.error) ? n.error : {},
     i = typeof n.error == "string" ? n.error : "",
-    a = normalizeDiagnosticCode(loginText(o.error_code, o.errorCode, o.code, n.error_code, n.errorCode, n.code), "relogin_failed"),
+    rawCode = normalizeDiagnosticCode(loginText(o.error_code, o.errorCode, o.code, n.error_code, n.errorCode, n.code), ""),
+    httpStatus = Number(o.status ?? n.http_status ?? n.status_code ?? n.status),
+    rawMessage = loginText(
+      o.message,
+      o.error_description,
+      o.reason,
+      n.message,
+      n.error_description,
+      n.reason,
+      n.failure_reason,
+      i
+    ),
+    a = httpStatus === 408 || httpStatus === 504 ||
+      /(?:timed?\s*out|timeout|超时)/iu.test(rawMessage)
+      ? "task_timeout"
+      : rawCode || (/\b(?:network error|fetch failed|failed to fetch|connection reset|connection refused|dns|tls handshake|网络错误|连接失败|代理错误)\b/iu.test(rawMessage)
+        ? "upstream_network_error"
+        : "relogin_failed"),
     s = normalizeDiagnosticCode(loginText(o.stage, n.stage)),
     c = redactMessage(diagnosticText(o.detail, n.detail), sensitiveValues).trim(),
     u = redactMessage(loginText(o.message, n.message, i), sensitiveValues).trim(),
-    d = firstLoginValue(o.retryable, n.retryable);
+    d = firstLoginValue(o.retryable, n.retryable),
+    timedOut = a === "task_timeout" || /(?:timed?\s*out|timeout|超时|等待超时)/iu.test(`${a} ${s} ${c} ${u}`),
+    code = timedOut && ["relogin_failed", "network_error", "upstream_network_error", "upstream_unavailable"].includes(a)
+      ? "task_timeout" : a,
+    stage = timedOut && !s ? "timeout" : s;
   return {
-    code: a,
-    stage: s,
+    code,
+    stage,
     message: u,
     detail: c,
-    diagnostics: oauthDiagnosticFields(s, o.diagnostics ?? n.diagnostics),
-    rateLimit: normalizeRateLimit(a, o.rate_limit ?? n.rate_limit ?? n.rateLimit),
-    retryable: d === true || d === 1 || d === "true"
+    diagnostics: oauthDiagnosticFields(stage, o.diagnostics ?? n.diagnostics),
+    rateLimit: normalizeRateLimit(code, o.rate_limit ?? n.rate_limit ?? n.rateLimit),
+    retryable: timedOut || d === true || d === 1 || d === "true"
   };
 }
 function normalizeRateLimit(code, details) {
@@ -307,8 +330,15 @@ function failureCodeForStage(stage) {
 function classifyReloginError(error) {
   const t = error.code,
     n = error.stage;
+  // 超时是执行结果，不应被同一对象中的 network_error 别名抢先改成
+  // 上游网络故障。先看明确的 timeout 阶段和超时文本，再走别名映射。
+  const message = loginText(error?.message, error?.detail).toLowerCase();
+  if (error?.stage === "timeout" || /(?:idle[- ]?timeout|timed?\s*out|timeout|超时)/i.test(message)) return "timeout";
   if (RELOGIN_ERROR_ALIASES[t]) return RELOGIN_ERROR_ALIASES[t];
   if (RELOGIN_ERROR_CLASSIFICATIONS[t]) return RELOGIN_ERROR_CLASSIFICATIONS[t];
+  if (/(?:network error|failed to fetch|fetch failed|econn(?:reset|refused)|enotfound|eai_again|tls|dns)/i.test(message)) {
+    return "upstream_network_error";
+  }
   if (/^(?:invalid|wrong|incorrect)(?:_otp)?_code$/.test(t) || t === "invalid_code") {
     if (n === "mfa") return "mfa_code_invalid";
     if (n.startsWith("email_otp")) return "email_code_invalid";
@@ -525,6 +555,11 @@ const RELOGIN_ERROR_MESSAGES = Object.freeze({
     label: "收件箱取码失败",
     reason: "未能从收件箱连接获取本次登录验证码。",
     suggestion: "检查 HTTPS 收件箱连接，或改为单账号手动输入验证码。"
+  },
+  email_otp_timeout: {
+    label: "邮箱验证码获取超时",
+    reason: "等待本次登录的新邮箱验证码已超时，尚未拿到可提交的验证码。",
+    suggestion: "检查取件地址和邮件接口；确认新邮件已经到达后再提交，或重新发送验证码。"
   },
   session_invalid: {
     label: "登录会话已失效",

@@ -13,6 +13,9 @@ export const ADMIN_JOB_STATUS_FILTERS = Object.freeze([
 export const ADMIN_JOB_BATCH_ACTIONS = Object.freeze([
   "cancel", "retry", "relogin", "clear-logs", "delete",
 ]);
+export const ADMIN_JOB_SORT_FIELDS = Object.freeze([
+  "email", "source", "status", "prompt", "createdAt", "lastOperationAt",
+]);
 
 function invalid(message) {
   return Object.assign(new Error(message), { status: 400 });
@@ -60,11 +63,19 @@ export function normalizeAdminJobQuery(input = {}) {
   const email = text(input.email, 254, "邮箱").toLowerCase();
   if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw invalid("筛选邮箱格式错误");
   const { from, to } = dateRange(input.createdFrom, input.createdTo);
+  const sortBy = text(input.sortBy, 40, "排序字段");
+  const sortDir = text(input.sortDir, 10, "排序方向");
+  if (Boolean(sortBy) !== Boolean(sortDir)
+    || (sortBy && !ADMIN_JOB_SORT_FIELDS.includes(sortBy))
+    || (sortDir && !["asc", "desc"].includes(sortDir))) {
+    throw invalid("任务排序字段或方向无效");
+  }
   return {
     ...pageOptions(input),
     search: text(input.search, 254, "邮箱搜索").toLowerCase(),
     email, status, scopeType, scope,
     createdFrom: from, createdTo: to,
+    ...(sortBy ? { sortBy, sortDir } : {}),
   };
 }
 

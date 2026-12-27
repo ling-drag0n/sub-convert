@@ -1,0 +1,40 @@
+{
+  "date": "2026-12-22",
+  "environment": "Windows, Node.js v22.23.2",
+  "mode": "local-mock-operation-counts",
+  "description": "各热点分别在对应优化前后测量。计数可复现，耗时是单次本地微基准，不代表真实授权吞吐。",
+  "fixture": { "tasks": 1000, "scopes": 10, "pageSize": 20 },
+  "queuedPage": {
+    "iterations": 20,
+    "before": { "durationMs": 102.46, "jobVisits": 400000, "timestampReads": 420000, "positionChecksum": 17000 },
+    "after": { "durationMs": 9.4, "jobVisits": 20000, "timestampReads": 21000, "positionChecksum": 17000 }
+  },
+  "permissionSweep": {
+    "before": { "durationMs": 1.32, "permissionChecks": 1000 },
+    "after": { "durationMs": 1.56, "permissionChecks": 10 }
+  },
+  "fullQueueSchedule": {
+    "before": { "durationMs": 2.59, "jobVisits": 2000, "timestampReads": 14516 },
+    "after": { "durationMs": 0.83, "jobVisits": 1000, "timestampReads": 0 }
+  },
+  "runtimeStartup": {
+    "mode": "local-runtime-startup-no-network",
+    "pythonColdProbeMs": 261.6,
+    "pythonCachedProbeMs": 0.03,
+    "workerStartupAndProfileListMs": 277.85,
+    "profileCount": 37,
+    "workerCloseReturned": true,
+    "repeatSample": {
+      "pythonColdProbeMs": 277.95,
+      "pythonCachedProbeMs": 0.03,
+      "workerStartupAndProfileListMs": 243.51,
+      "profileCount": 37,
+      "workerCloseReturned": true
+    }
+  },
+  "compactCapacitySnapshot": {
+    "iterations": 20000,
+    "before": { "durationMs": 192.5, "resourceCopies": 20000, "limitChecksum": 400000 },
+    "after": { "durationMs": 14.83, "resourceCopies": 0, "limitChecksum": 400000 }
+  }
+}

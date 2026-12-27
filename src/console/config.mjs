@@ -40,6 +40,13 @@ export function readConsoleConfig(options = {}, env = process.env) {
     autoRepairCooldownMs: duration(env.SUB2API_AUTO_REPAIR_COOLDOWN_MS, 300_000),
     smsPollIntervalMs: duration(env.SMS_POLL_INTERVAL_MS ?? env.LUBAN_SMS_POLL_INTERVAL_MS, 3_000, 1),
     smsPollTimeoutMs: duration(env.SMS_POLL_TIMEOUT_MS ?? env.LUBAN_SMS_POLL_TIMEOUT_MS, 600_000, 1),
+    // 授权任务在验证或其他交互阶段连续无有效进展时的看门狗时长。
+    // 默认 5 分钟；由 ONBOARDING_JOB_IDLE_TIMEOUT_MS 覆盖。
+    jobIdleTimeoutMs: duration(
+      options.jobIdleTimeoutMs ?? env.ONBOARDING_JOB_IDLE_TIMEOUT_MS,
+      300_000,
+      1,
+    ),
     smsProviderOptions: { lubanApiBase: env.LUBAN_SMS_API_BASE, smsBowerApiBase: env.SMSBOWER_API_BASE },
     chatgptBase: env.CHATGPT_BASE,
     proxyRetryBaseMs: duration(env.PROXY_CONNECTION_RETRY_BASE_MS, 1_000, 1),

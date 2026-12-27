@@ -107,7 +107,14 @@ try {
   await adminAccessDialog.locator(".access-workspace-close").click();
   await themePage.locator('[data-view="relogin"]').click();
   const concurrencyInput = themePage.getByRole("spinbutton", { name: "重登并发数", exact: true });
-  await expect(concurrencyInput).toHaveAttribute("max", "20");
+  await expect(concurrencyInput).toHaveValue("5");
+  await expect(concurrencyInput).not.toHaveAttribute("max");
+  await expect(themePage.locator("#relogin-concurrency-limit")).toContainText("工作区上限 20 个");
+  // 用户期望值可以高于额度，但实际执行数仍由工作区上限约束。
+  await concurrencyInput.fill("25");
+  await concurrencyInput.press("Tab");
+  await expect(concurrencyInput).toHaveValue("25");
+  await expect(themePage.locator("#relogin-concurrency-limit")).toContainText("本次最多 20 个");
   await concurrencyInput.fill("0");
   await concurrencyInput.press("Tab");
   assert.match(await concurrencyInput.evaluate((input) => input.validationMessage), /大于等于 1/);

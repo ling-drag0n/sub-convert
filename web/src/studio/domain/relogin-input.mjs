@@ -131,11 +131,11 @@ function unquoteLoginField(value) {
 }
 function parseModeLabel(value) {
   const t = loginText(value).toLowerCase().replace(/[\s_+\-/]+/g, "");
-  return ["password2fa", "credentials", "totp", "密码2fa", "密码验证码"].includes(t) ? PASSWORD_MFA_MODE : ["passwordmfa", "mfa", "mfalookup", "mfaemail", "mfadirectory", "密码mfa", "mfa邮箱匹配", "邮箱匹配mfa"].includes(t) ? ONLINE_MFA_MODE : ["password", "passwordonly", "credentialsonly", "密码", "仅密码", "账号密码"].includes(t) ? PASSWORD_MFA_MODE : ["emailotp", "emailcode", "emailverificationcode", "mailotp", "mailcode", "邮箱验证码", "邮件验证码", "收件箱验证码"].includes(t) ? EMAIL_OTP_MODE : "";
+  return ["password2fa", "credentials", "totp", "密码2fa", "密码验证码"].includes(t) ? PASSWORD_MFA_MODE : ["passwordmfa", "mfa", "mfalookup", "mfaemail", "mfadirectory", "密码mfa", "mfa邮箱匹配", "邮箱匹配mfa"].includes(t) ? ONLINE_MFA_MODE : ["password", "passwordonly", "credentialsonly", "密码", "仅密码", "账号密码"].includes(t) ? PASSWORD_MODE : ["emailotp", "emailcode", "emailverificationcode", "mailotp", "mailcode", "邮箱验证码", "邮件验证码", "收件箱验证码"].includes(t) ? EMAIL_OTP_MODE : "";
 }
 function normalizeLoginMode(value) {
   const t = loginText(value).toLowerCase();
-  return !t || t === "auto" ? "" : t === PASSWORD_MODE ? PASSWORD_MFA_MODE : [PASSWORD_MFA_MODE, ONLINE_MFA_MODE, EMAIL_OTP_MODE].includes(t) ? t : parseModeLabel(t);
+  return !t || t === "auto" ? "" : [PASSWORD_MODE, PASSWORD_MFA_MODE, ONLINE_MFA_MODE, EMAIL_OTP_MODE].includes(t) ? t : parseModeLabel(t);
 }
 function normalizeInboxUrl(value, email = "") {
   const n = loginText(value);
@@ -196,22 +196,38 @@ function parseDelimitedLogin(input, onError = () => {}) {
     return null;
   }
   if (!a) return;
-  const c = i.shift() || "",
-    u = i.shift() || "",
-    r = i.shift() || "",
+  const inboxFields = i
+    .map((value, index) => ({ value, index, url: normalizeInboxUrl(value, o) }))
+    .filter(field => field.url);
+  if (inboxFields.length > 1) {
+    onError("同一账号只能有一个邮箱收件箱链接");
+    return null;
+  }
+  const invalidUrl = i.find(value => /^https?:\/\//i.test(value) && !normalizeInboxUrl(value, o));
+  if (invalidUrl) {
+    onError("邮箱收件箱链接必须是有效的 HTTPS URL");
+    return null;
+  }
+  const m = inboxFields[0]?.url || "";
+  const factors = i.filter((_, index) => index !== inboxFields[0]?.index);
+  const c = factors.shift() || "",
+    u = factors.shift() || "",
     d = normalizeVerificationCode(u);
+  if (factors.length) {
+    onError("登录资料字段过多，请使用 邮箱----密码----2FA----邮箱收件箱链接");
+    return null;
+  }
   if (u && !d) {
     onError("2FA 验证码必须是 6 位数字");
     return null;
   }
-  const m = r ? normalizeInboxUrl(r, o) : "";
-  if (r && !m) {
-    onError(/^https?:\/\//i.test(r) ? "邮箱收件箱链接必须是 HTTPS URL" : "邮箱收件箱链接无效");
-    return null;
-  }
   const f = normalizeVerificationCode(c),
     p = f || !c ? "" : normalizeReloginSecret(c);
-  return c && !f && (!p || !isReloginSecret(p)) ? (onError("2FA 密钥必须是有效的 Base32 密钥或含 secret 参数的 otpauth URI"), null) : {
+  if (c && !f && (!p || !isReloginSecret(p))) {
+    onError("2FA 密钥必须是有效的 Base32 密钥或含 secret 参数的 otpauth URI");
+    return null;
+  }
+  return {
     email: o,
     password: a,
     mfaSecret: p,
@@ -219,7 +235,7 @@ function parseDelimitedLogin(input, onError = () => {}) {
     mfaLookupCode: "",
     emailCode: "",
     inboxUrl: m,
-    authMode: PASSWORD_MFA_MODE
+    authMode: m && !p && !d ? PASSWORD_MODE : PASSWORD_MFA_MODE,
   };
 }
 function parseLoginObject(input, onError = () => {}) {
@@ -297,7 +313,7 @@ function parseLoginObject(input, onError = () => {}) {
     S = o || s?.authMode || "";
   let w = "";
   if (S) {
-    if (w = a || normalizeLoginMode(S), !w || S.trim().toLowerCase() === "auto") {
+    if (w = !o && s?.authMode === PASSWORD_MODE ? PASSWORD_MODE : a || normalizeLoginMode(S), !w || S.trim().toLowerCase() === "auto") {
       onError("JSON 中的登录模式无效");
       return;
     }
@@ -305,7 +321,7 @@ function parseLoginObject(input, onError = () => {}) {
   const x = normalizeVerificationCode(loginText(input.otp_code, input.otpCode, input.verification_code, input.verificationCode, input.credentials?.otp_code, input.credentials?.otpCode, input.credentials?.verification_code, input.credentials?.verificationCode));
   let C = normalizeVerificationCode(loginText(input.email_code, input.emailCode, input.email_otp_code, input.emailOtpCode, input.credentials?.email_code, input.credentials?.emailCode, input.credentials?.email_otp_code, input.credentials?.emailOtpCode, s?.emailCode));
   if (!S) {
-    if (d) w = PASSWORD_MFA_MODE;
+    if (d) w = y && !g && !m ? PASSWORD_MODE : PASSWORD_MFA_MODE;
     else if (y || C) w = EMAIL_OTP_MODE;
     else w = PASSWORD_MFA_MODE;
   }
@@ -870,6 +886,7 @@ function deduplicateLoginCandidates(e) {
     let mode;
     if (explicitMode) mode = explicitMode;
     else if (p === ONLINE_MFA_MODE) mode = ONLINE_MFA_MODE;
+    else if (p === PASSWORD_MODE && f && !s && !c) mode = PASSWORD_MODE;
     else if (a) mode = PASSWORD_MFA_MODE;
     else if (f || d) mode = EMAIL_OTP_MODE;
     else if (s || c) mode = PASSWORD_MFA_MODE;
@@ -907,7 +924,9 @@ function clearCandidateSecrets(e, t = {}) {
     mfaCode: "",
     mfaLookupCode: "",
     emailCode: "",
-    inboxUrl: t.completed ? "" : e.inboxUrl || "",
+    // 收件箱地址是后续重登自动取码所需的持久配置，不属于一次性验证码；
+    // 保留它，避免第一次授权结束后手动重登退化成等待人工输入邮箱码。
+    inboxUrl: e.inboxUrl || "",
     raw: t.completed ? undefined : e.raw
   };
 }
@@ -1009,6 +1028,7 @@ function missingLoginFields(candidate) {
 function serializeLoginCandidate(candidate) {
   const t = resolveLoginMode(candidate?.authMode, candidate?.inboxUrl);
   if (t === EMAIL_OTP_MODE) return `${candidate.email}----${candidate.inboxUrl || ""}`;
+  if (t === PASSWORD_MODE && candidate?.inboxUrl) return `${candidate.email}----${candidate.password}----${candidate.inboxUrl}`;
   if (t === PASSWORD_MODE) return `${candidate.email}----${candidate.password}----`;
   if (t === ONLINE_MFA_MODE) return `${candidate.email}----${candidate.password}----`;
   const n = normalizeVerificationCode(candidate?.mfaCode);

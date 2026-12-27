@@ -115,7 +115,7 @@ export async function createConsoleApplication(options = {}) {
   const tasks = createJobService({
     jobs, locks, config, repository, persistence, input, mail, sms, isClosing, access, fingerprints, integrations,
     networkCount: (scope) => admission?.count(scope) || 0,
-    getProtocolCapacity: (options) => protocolCapacity.snapshot(options),
+    getProtocolCapacity: (options) => protocolCapacity.snapshot({ ...options, includeResources: false }),
     runner: createProtocolRunner({
       spawnImpl: options.spawnImpl,
       terminateImpl: options.terminateProtocolProcess,
@@ -231,7 +231,8 @@ export async function createConsoleApplication(options = {}) {
     lifecycle = "starting";
     startPromise = (async () => {
       try {
-        await database.start();
+        // 启动只校验，不隐式迁移；旧库缺少 profile 唯一约束时不开放服务。
+        await database.start({ expectedSchemaVersion: 3 });
         await access.initialize();
         web = await createWebServer({ root: config.webRoot, production: config.production, hmrPort: config.hmrPort });
         if (isClosing()) throw lifecycleError();
@@ -240,7 +241,7 @@ export async function createConsoleApplication(options = {}) {
           startStudio: tasks.startStudio,
           startWorkspace: tasks.startWorkspace,
           submitJobInput: tasks.submitLocked, cancelJob: tasks.cancelStudio,
-          publicJob: tasks.present, network, sanitize: redactSensitive,
+           publicJob: tasks.present, network, mail, sanitize: redactSensitive,
         });
         const api = createConsoleApi({
           access, tasks, sms, sub2api, outcomes, studio, admission, proxyProbe,

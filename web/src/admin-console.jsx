@@ -982,36 +982,35 @@ function AdminDashboard({ onLogout, theme, onThemeChange }) {
         proxyAvailable={settings?.integrations?.proxyEnabled === true && settings?.integrations?.proxyUrl?.configured === true}
       />
     );
-    contextContent = (
+    contextContent = auditView ? (
       <SummaryContext
         kicker="OPERATIONS STATUS"
-        title={auditView ? "审计摘要" : "任务摘要"}
+        title="审计摘要"
         items={[
           ["当前页任务", `${jobs?.jobs?.length || 0} 条`],
           ["运行中", `${runningJobs} 条`],
           ["审计记录", `${audit?.pagination?.total || 0} 条`],
-          ["当前页", auditView
-            ? `${audit?.pagination?.page || 1} / ${audit?.pagination?.totalPages || 1}`
-            : `${jobs?.pagination?.page || 1} / ${jobs?.pagination?.totalPages || 1}`],
+          ["当前页", `${audit?.pagination?.page || 1} / ${audit?.pagination?.totalPages || 1}`],
         ]}
-        note={auditView ? "记录来自真实管理员操作，不在前端生成。" : "任务每 3 秒刷新；清空日志不删除结果，删除任务会同时清理服务端文件和凭据。"}
+        note="记录来自真实管理员操作，不在前端生成。"
       />
-    );
+    ) : null;
   }
 
+  const compactJobsView = route.view === "operations" && route.panel !== "audit";
   const mainView = (
-    <div className="admin-workspace-grid">
+    <div className={`admin-workspace-grid${compactJobsView ? " admin-workspace-grid--jobs" : ""}`}>
       <section className="admin-page-scroll">
-        <PageHeading
+        {compactJobsView ? <h1 className="admin-sr-only">全局任务管理</h1> : <PageHeading
           kicker={heading.kicker}
           title={heading.title}
           description={heading.description}
-        />
+        />}
         {pageContent}
       </section>
-      <aside className="admin-context-rail">
+      {!compactJobsView && <aside className="admin-context-rail">
         {contextContent}
-      </aside>
+      </aside>}
     </div>
   );
 

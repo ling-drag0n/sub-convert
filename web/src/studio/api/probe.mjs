@@ -276,9 +276,9 @@ async function probeWithRecovery(result, options = {}) {
           }
         };
       } finally {
-        for (const h of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode", "inboxUrl"]) g[h] = "";
+        for (const h of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode"]) g[h] = "";
         if (g.raw = undefined, f && p) {
-          for (const h of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode", "inboxUrl"]) p[h] = "";
+          for (const h of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode"]) p[h] = "";
           p.raw = undefined;
         }
       }

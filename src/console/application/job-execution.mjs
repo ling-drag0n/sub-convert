@@ -20,8 +20,13 @@ import {
 } from "../domain/job-policy.mjs";
 import { touchJob } from "../domain/job-state.mjs";
 import { fileExists, removePrivateFile } from "../infrastructure/files.mjs";
+import { readSIWCCallbackOutput } from "../infrastructure/siwc-callback-output.mjs";
 import { createProtocolObserver } from "./protocol-observer.mjs";
 import { oauthWorkspaceState } from "../../oauth-workspaces.mjs";
+import { normalizeAuthorizationProfile } from "../../../shared/authorization-profile.mjs";
+import {
+  normalizeSIWCCallbackSession,
+} from "../../../shared/siwc-contract.mjs";
 
 const MAX_PROXY_RISK_RETRIES = 10;
 const MAX_PROXY_CONNECTION_FAILURES = 20;
@@ -81,6 +86,7 @@ export function createJobExecution({
   const backoffControllers = new Set();
   const runs = new Map();
   const proxyOwners = new Map();
+  const excludedEnvironmentProfiles = new WeakMap();
   const proxyPool = createProxyPoolAllocator();
   let closed = false;
   let closePromise;
@@ -109,7 +115,8 @@ export function createJobExecution({
     if (typeof selectFingerprintProfile !== "function") {
       throw new TypeError("job execution requires selectFingerprintProfile");
     }
-    const profile = await selectFingerprintProfile();
+    const excludeProfile = excludedEnvironmentProfiles.get(job) || null;
+    const profile = await selectFingerprintProfile({ excludeProfile });
     const normalizedProfile = String(profile || "").trim();
     if (!normalizedProfile) throw new Error("没有可用的浏览器指纹，无法创建授权环境");
     if (!currentQueueRun(job, queueRunId)) return;
@@ -117,6 +124,7 @@ export function createJobExecution({
     job.environmentAttemptId = crypto.randomUUID();
     job.environmentProfileId = normalizedProfile;
     job.environmentProxyTemplate = proxyTemplate;
+    excludedEnvironmentProfiles.delete(job);
   }
 
   function clearEnvironment(job) {
@@ -175,8 +183,18 @@ export function createJobExecution({
 
   async function prepareInternal(job, mode, queueRunId) {
     try {
+      assertSupportedAuthorizationProfile(job);
+      if (isSIWCJob(job) && mode !== "full") {
+        throw Object.assign(new Error("SIWC 仅支持完整 callback 授权"), {
+          code: "siwc_mode_unsupported",
+          retryable: false,
+        });
+      }
       await assertRunAllowed(job, mode);
-      if (["full", "totp_setup", "password_add"].includes(mode) && job.mailApiUrl) {
+      const hasMailbox = typeof mail.hasMailbox === "function"
+        ? mail.hasMailbox(job)
+        : Boolean(job.mailApiUrl || job.mailIntegration?.config?.url);
+      if (["full", "totp_setup", "password_add"].includes(mode) && hasMailbox) {
         await mail.baseline(job);
       }
       if (
@@ -206,7 +224,7 @@ export function createJobExecution({
     if (!currentQueueRun(job, queueRunId)) return;
     await assertRunAllowed(job, mode);
     if (!currentQueueRun(job, queueRunId)) return;
-    if (mode === "full" && !job.authAutomationAttempt) {
+    if (mode === "full" && !isSIWCJob(job) && !job.authAutomationAttempt) {
       beginAuthorizationAutomationAttempt(job, "login");
     }
     if (usesFingerprintEnvironment(job, mode)) await ensureEnvironment(job, queueRunId);
@@ -248,6 +266,9 @@ export function createJobExecution({
         CHATGPT_PROXY_URL: job.environmentProxyTemplate || "",
         SUB_CONVERT_OPERATION_ID: job.operationId,
         SUB_CONVERT_JOB_SCOPE: job.scope,
+        SUB_CONVERT_OAUTH_PROFILE: normalizeAuthorizationProfile(job.authorizationProfile),
+        SUB_CONVERT_RESULT_MODE: isSIWCJob(job) ? "callback" : "token",
+        SUB_CONVERT_SIWC_SESSION: isSIWCJob(job) ? JSON.stringify(getSIWCSession(job)) : "",
         TOSUB2_TLS_PROFILE: job.environmentProfileId || "",
         SUB_CONVERT_ENVIRONMENT_ATTEMPT_ID: job.environmentAttemptId || "",
         SUB_CONVERT_ENVIRONMENT_PROFILE_ID: job.environmentProfileId || "",
@@ -352,6 +373,7 @@ export function createJobExecution({
           run.cleanupError = error;
         }
         return withLock(job.email, () => finishChild(job, {
+          run,
           code,
           signal,
           mode,
@@ -371,14 +393,26 @@ export function createJobExecution({
           outputPath: run.outputPath,
         }))
         .finally(async () => {
-          // 进程退出不代表收尾已结束；保留运行身份，直到文件和元数据都处理完成。
-          await removeRunOutput(run.outputPath).catch(() => {});
+          // SIWC 元数据保存失败时，候选文件必须跨进程保留，供重启恢复。
+          // 取消或新操作改写代次后，迟到退出仍清理旧文件。
+          const preserveSIWCCandidate = run.preserveSIWCCandidate === true
+            && job.authorizationProfile === "siwc"
+            && job.status === "finalizing"
+            && job.runOutputSaved === true
+            && job.runId === run.runId
+            && job.queueRunId === run.queueRunId
+            && job.operationId === run.operationId
+            && job.runOutputPath === run.outputPath
+            && job.siwcCallbackOperationId === run.operationId
+            && job.siwcStatus === "callback_ready";
+          if (!preserveSIWCCandidate) await removeRunOutput(run.outputPath).catch(() => {});
           runs.delete(runId);
         }));
     });
   }
 
   async function finishChild(job, {
+    run = null,
     code,
     signal,
     mode,
@@ -391,7 +425,11 @@ export function createJobExecution({
     terminationIntent = null,
     stderrTail = "",
   }) {
-    if (closed || closing() || !currentRun(job, runId, { queueRunId, operationId, allowClosing: true })) {
+    const drainSIWCCallback = isDrainingSIWCCallback(job, run, {
+      mode, runId, queueRunId, operationId,
+    });
+    if ((!drainSIWCCallback && (closed || closing()))
+      || !currentRun(job, runId, { queueRunId, operationId, allowClosing: drainSIWCCallback })) {
       if (outputPath) {
         await removeRunOutput(outputPath).catch(() => {});
       }
@@ -456,6 +494,28 @@ export function createJobExecution({
         await persistence.saveMetadata(job);
       }
       schedule();
+      return;
+    }
+    // SIWC 只把 loopback callback 交给授权服务；不能走通用 sub2api
+    // 输出发布器，也不能调用 onSuccess，否则会把 callback 当成 Codex
+    // 导入文件上传。callback 会在加密任务快照中短暂保存，供上游换票。
+    if (isSIWCJob(job)) {
+      if (job.verificationFailure || ["canceled", "reauth_required"].includes(job.status)) {
+        if (outputPath) await removeRunOutput(outputPath).catch(() => {});
+        clearEnvironment(job);
+        await persistence.saveMetadata(job);
+        schedule();
+        return;
+      }
+      const finishResult = await finishSIWCCallback(job, {
+        run,
+        code,
+        signal,
+        runId,
+        queueRunId,
+        operationId,
+      });
+      if (finishResult?.preserveSIWCCandidate && run) run.preserveSIWCCandidate = true;
       return;
     }
     // 验证中止标记优先于退出码，避免迟到的成功退出发布未确认的结果。
@@ -592,6 +652,110 @@ export function createJobExecution({
     schedule();
   }
 
+  async function finishSIWCCallback(job, {
+    run = null,
+    code,
+    signal,
+    runId,
+    queueRunId,
+    operationId,
+  }) {
+    let callback = null;
+    let completionError = null;
+    const callbackPath = job.runOutputPath;
+    if (code === 0 && callbackPath) {
+      try {
+        callback = await readSIWCCallbackOutput(callbackPath, getSIWCSession(job));
+      } catch (error) {
+        // 不把 callback_url 或原始 JSON 写进普通任务日志；错误码足以供
+        // 管理端识别并决定是否重新发起授权。
+        completionError = `SIWC 回调校验失败：${safeSIWCErrorCode(error)}`;
+        await removeRunOutput(callbackPath).catch(() => {});
+      }
+    } else {
+      completionError = signal
+        ? `SIWC 授权进程被 ${signal} 终止`
+        : `SIWC 授权进程退出，代码 ${code ?? "未知"}`;
+    }
+    const drainSIWCCallback = isDrainingSIWCCallback(job, run, {
+      mode: "full", runId, queueRunId, operationId,
+    });
+    if ((!drainSIWCCallback && (closed || closing()))
+      || !currentRun(job, runId, { queueRunId, operationId, allowClosing: drainSIWCCallback })) return;
+    if (!callback) {
+      await fail(job, completionError, { runId, queueRunId, operationId });
+      schedule();
+      return;
+    }
+    if (callbackPath !== createRunOutputPath(job.outputPath, runId)) {
+      await removeRunOutput(callbackPath).catch(() => {});
+      await fail(job, "SIWC 回调候选不属于当前运行", { runId, queueRunId, operationId });
+      schedule();
+      return;
+    }
+
+    const completed = {
+      ...job,
+      // 该字段由 persistence 加密写入 payload，publicJob 不得暴露。
+      siwcCallbackResult: callback,
+      siwcCallbackOperationId: operationId,
+      siwcCallbackReadyAt: now(),
+      siwcStatus: "callback_ready",
+      resultMode: "callback",
+      outputPath: job.outputPath,
+      runOutputPath: null,
+      runOutputSaved: false,
+      runOutputSeedHash: null,
+      resultSaved: false,
+      resultOperationId: null,
+      resultAuthorizationMode: null,
+      resultOutputPath: null,
+      loginCheckpointAvailable: false,
+      status: "completed",
+      prompt: "SIWC 回调已就绪，正在由授权服务兑换并验证",
+      completedAt: now(),
+      runMode: null,
+      runId: null,
+      environmentAttemptId: null,
+      environmentProfileId: null,
+      environmentProxyTemplate: null,
+    };
+    touchJob(completed, now());
+    let saveError = null;
+    try {
+      await persistence.saveMetadata(completed);
+    } catch (error) {
+      saveError = error;
+    }
+    if (!currentRun(job, runId, {
+      queueRunId, operationId, allowClosing: drainSIWCCallback,
+    })) {
+      // 取消/新操作是权威状态；即使完成写入已提交，也不得留下可复活的旧回调。
+      await persistence.saveMetadata(job);
+      await removeRunOutput(callbackPath).catch(() => {});
+      return;
+    }
+    if (saveError) {
+      job.status = "finalizing";
+      // 保存结果不明时保留已登记的 0600 候选文件，重启只恢复此 run，
+      // 不能先删文件再宣称可以恢复。
+      job.runOutputPath = callbackPath;
+      job.runOutputSaved = true;
+      job.siwcCallbackResult = callback;
+      job.siwcCallbackOperationId = operationId;
+      job.siwcStatus = "callback_ready";
+      job.prompt = "SIWC 回调已取得，但结果保存未确认，请重启服务恢复";
+      job.lastError = `SIWC 回调保存失败：${safeSIWCErrorCode(saveError)}`;
+      touchJob(job, now());
+      return { preserveSIWCCandidate: true };
+    }
+    Object.assign(job, completed);
+    await removeRunOutput(callbackPath).catch(() => {});
+    // SIWC 的 callback_ready 不是最终 completed：不发布文件、不上传
+    // Codex、也不触发 onSuccess；上游兑换/验证完成后才建立最终 grant。
+    schedule();
+  }
+
   async function finishChildError(job, mode, runId, error, {
     queueRunId,
     operationId,
@@ -637,6 +801,7 @@ export function createJobExecution({
     ) return;
     const owner = crypto.randomUUID();
     proxyOwners.set(job, owner);
+    const previousProfile = job.environmentProfileId;
     job.proxyRiskRestarting = true;
     const mode = job.runMode || job.queuedMode || "full";
     const sourceCurrent = () => currentRun(job, source.runId, source);
@@ -645,6 +810,10 @@ export function createJobExecution({
       operationId: source.operationId,
     }) && proxyOwners.get(job) === owner;
     try {
+      // 先离开旧交互态，再等待进程退出，避免外部轮询返回已失效的 challenge。
+      job.status = "starting";
+      job.prompt = "正在重新准备授权任务";
+      touchJob(job, now());
       if (!options.connectionFailure
         && !proxyPool.canRotate(getProxyPool(job), job.environmentProxyTemplate)) {
         await finishProxyRiskRetries(
@@ -656,6 +825,9 @@ export function createJobExecution({
         return;
       }
       if (!sourceCurrent()) return;
+      if (!options.connectionFailure && previousProfile) {
+        excludedEnvironmentProfiles.set(job, previousProfile);
+      }
       if (!options.connectionFailure) {
         if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
           await finishProxyRiskRetries(
@@ -699,6 +871,7 @@ export function createJobExecution({
       job.lastError = null;
       job.currentPhone = null;
       job.phoneError = null;
+      job.verificationFailure = null;
       job.securityCheckRequired = false;
       job.restartRequired = false;
       appendJobLog(job, options.connectionFailure
@@ -952,7 +1125,29 @@ export function createJobExecution({
     await waitForRunExit(activeRuns, closeGraceMs, terminationErrors);
   }
 
+  async function discardRunOutput(job) {
+    if (job?.runOutputPath) await removeRunOutput(job.runOutputPath).catch(() => {});
+  }
+
   function buildArguments(job, mode) {
+    if (mode === "full" && isSIWCJob(job)) {
+      // SIWC 子进程只负责账密/2FA 交互和截获 loopback callback；不传
+      // checkpoint，不换票，不生成可下载的 sub2api 凭据文件。
+      return [
+        protocolScript,
+        "--email",
+        job.email,
+        "--oauth-profile",
+        "siwc",
+        "--result-mode",
+        "callback",
+        "--output-mode",
+        "sub2api",
+        "--sub2api-out",
+        job.runOutputPath,
+        "--verbose",
+      ];
+    }
     if (mode === "refresh") {
       return [
         protocolScript,
@@ -1006,9 +1201,39 @@ export function createJobExecution({
   }
 
   return Object.freeze({
-    prepare, stop, close,
+    prepare, stop, discardRunOutput, close,
     hasRun: (job) => [...runs.values()].some((run) => run.job === job),
   });
+}
+
+function isSIWCJob(job) {
+  return normalizeAuthorizationProfile(job?.authorizationProfile) === "siwc";
+}
+
+function isDrainingSIWCCallback(job, run, {
+  mode, runId, queueRunId, operationId,
+} = {}) {
+  return run?.exited === true
+    && mode === "full"
+    && isSIWCJob(job)
+    && job?.runId === runId
+    && job?.queueRunId === queueRunId
+    && job?.operationId === operationId;
+}
+
+function getSIWCSession(job) {
+  const session = job?.siwcSession;
+  if (!session) {
+    throw Object.assign(new Error("SIWC_SESSION_REQUIRED"), {
+      code: "SIWC_SESSION_REQUIRED",
+    });
+  }
+  return normalizeSIWCCallbackSession(session);
+}
+
+function safeSIWCErrorCode(error) {
+  const code = String(error?.code || "SIWC_CALLBACK_INVALID").trim();
+  return /^[A-Z0-9_:-]{3,120}$/.test(code) ? code : "SIWC_CALLBACK_INVALID";
 }
 
 function requireMethod(value, method) {
@@ -1036,6 +1261,15 @@ async function withCleanupDeadline(operation, timeoutMs, code) {
 
 function usesFingerprintEnvironment(job, mode) {
   return ["full", "refresh", "totp_setup", "password_add"].includes(mode);
+}
+
+function assertSupportedAuthorizationProfile(job) {
+  const profile = normalizeAuthorizationProfile(job?.authorizationProfile);
+  if (profile === "siwc") {
+    // 由 launch() 再次规范化并注入环境；这里仅在进入队列前做
+    // fail-closed 检查，避免启动一个没有绑定授权事务的子进程。
+    getSIWCSession(job);
+  }
 }
 
 function isExplicitFingerprintFailure(message) {

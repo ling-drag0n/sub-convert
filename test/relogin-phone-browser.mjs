@@ -86,6 +86,11 @@ try {
     await page.locator("#start-relogin").click();
     await page.locator("#confirm-relogin").click();
     await expect(dialog).toBeVisible();
+    const row = page.locator("#relogin-rows tr").filter({ hasText: email });
+    await expect(row.locator("[data-relogin-challenge-field]")).toHaveCount(
+      response.challenge.type === "phone_number" ? 2 : 1
+    );
+    await expect(row.locator("[data-relogin-action=submit-phone-challenge]")).toHaveCount(1);
     await expect(response.challenge.type === "phone_number" ? number : code).toBeFocused();
     assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "验证弹窗横向溢出");
   }
@@ -153,21 +158,40 @@ try {
   await expect.poll(() => cancellations.length).toBe(1);
   pending.resolve();
   pending = undefined;
-  await openPhone(challenge("phone_number", { channels: [] }));
-  await number.fill("+12025550123");
-  await expect(error).toContainText("没有可用的验证码发送方式");
-  await expect(submit).toBeDisabled();
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  // Escape 只隐藏弹窗，不取消 challenge；随后通过表格行内控件继续同一会话。
+  await openPhone(challenge("phone_number", { channels: ["sms"] }));
+  const inlineRow = page.locator("#relogin-rows tr").filter({ hasText: email });
+  const inlineNumber = inlineRow.locator('[data-relogin-challenge-field="phoneNumber"]');
+  await expect(inlineNumber).toBeVisible();
+  await expect(inlineRow.locator('[data-relogin-action="submit-phone-challenge"]')).toBeVisible();
+  await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
-  await expect.poll(() => cancellations.length).toBe(2);
-  await openPhone(challenge("phone_otp", { channels: [] }));
-  await expect(label).toHaveText("以实际接收方式为准");
-  await code.fill("001234");
-  await submit.click();
+  await expect.poll(() => cancellations.length).toBe(1);
+  await page.waitForTimeout(100);
+  await inlineNumber.fill("+12025550123");
+  await inlineRow.locator('[data-relogin-action="submit-phone-challenge"]').evaluate(button => button.click());
+  await expect.poll(() => submissions.length).toBe(6);
+  const inlineCode = inlineRow.locator('[data-relogin-challenge-field="phoneCode"]');
+  await expect(inlineCode).toBeVisible();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+  await page.waitForTimeout(100);
+  await inlineCode.fill("001234");
+  await inlineRow.locator('[data-relogin-action="submit-phone-challenge"]').evaluate(button => button.click());
+  await expect.poll(() => submissions.length).toBe(7);
   await expect(page.locator("#download-relogin-results")).toBeEnabled();
-  assert.deepEqual(submissions.slice(4), ["phone_number", "phone_otp"]);
-  assert.deepEqual(cancellations, [id, id]);
+  assert.deepEqual(submissions.slice(5), ["phone_number", "phone_otp"]);
+
+  // 显式“取消登录”仍会真正取消 challenge。
+  await openPhone(challenge("phone_number", { channels: [] }));
+  await expect(submit).toBeDisabled();
+  await cancel.click();
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => cancellations.length).toBe(2);
   assert.deepEqual(errors, []);
   assert.deepEqual(external, []);
   console.log(JSON.stringify({ status: "passed", viewports: [1440, 320], submissions, cancellations: cancellations.length, externalRequests: 0 }));

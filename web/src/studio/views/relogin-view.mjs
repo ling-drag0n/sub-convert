@@ -98,6 +98,72 @@ function renderCodeEditor(row) {
   if (row.readinessMode === "conflict") {
     return `<small class="relogin-code-hint">同时发现多种登录字段，请修正输入或手动选择登录方式。</small>`;
   }
+  const challenge = row.challenge;
+  if (challenge?.type === "email_otp") {
+    const value = row.challengeInput?.emailCode || "";
+    return `
+      <div class="relogin-code-editor relogin-challenge-editor" data-relogin-challenge="email_otp">
+        <label class="relogin-code-field">
+          <span>邮箱验证码</span>
+          <input class="relogin-code-input" type="text" inputmode="numeric"
+            autocomplete="one-time-code" maxlength="6"
+            data-relogin-challenge-field="emailCode" data-uid="${escapeHtml(row.uid)}"
+            value="${escapeHtml(value)}" placeholder="6 位验证码"
+            aria-label="${escapeHtml(`${row.email} 邮箱验证码`)}" />
+        </label>
+        <button class="text-button" type="button" data-relogin-action="submit-email-code"
+          data-uid="${escapeHtml(row.uid)}">提交</button>
+      </div>
+      <small class="relogin-code-hint">${row.inboxUrl ? "取件地址自动获取超时，可在此手动提交最新验证码" : "请输入当前登录会话收到的 6 位邮箱验证码"}</small>`;
+  }
+  if (challenge?.type === "phone_number") {
+    const value = row.challengeInput?.phoneNumber || "";
+    const channels = Array.isArray(challenge.channels) && challenge.channels.length
+      ? challenge.channels
+      : ["sms"];
+    const selectedChannel = channels.includes(row.challengeInput?.phoneChannel)
+      ? row.challengeInput.phoneChannel
+      : channels[0];
+    return `
+      <div class="relogin-code-editor relogin-challenge-editor" data-relogin-challenge="phone_number">
+        <label class="relogin-code-field">
+          <span>手机号</span>
+          <input class="relogin-code-input" type="tel" inputmode="tel"
+            autocomplete="tel" maxlength="32"
+            data-relogin-challenge-field="phoneNumber" data-uid="${escapeHtml(row.uid)}"
+            value="${escapeHtml(value)}" placeholder="+14155552671"
+            aria-label="${escapeHtml(`${row.email} 国际手机号`)}" />
+        </label>
+        <label class="relogin-code-field">
+          <span>接收方式</span>
+          <select class="relogin-code-input relogin-challenge-select"
+            data-relogin-challenge-field="phoneChannel" data-uid="${escapeHtml(row.uid)}"
+            aria-label="${escapeHtml(`${row.email} 手机验证码接收方式`)}">
+            ${channels.map(channel => `<option value="${escapeHtml(channel)}" ${channel === selectedChannel ? "selected" : ""}>${channel === "whatsapp" ? "WhatsApp" : "短信"}</option>`).join("")}
+          </select>
+        </label>
+        <button class="text-button" type="button" data-relogin-action="submit-phone-challenge"
+          data-uid="${escapeHtml(row.uid)}">发送验证码</button>
+      </div>
+      <small class="relogin-code-hint">填写以 + 开头的国际手机号，提交后继续收取短信或 WhatsApp 验证码</small>`;
+  }
+  if (challenge?.type === "phone_otp") {
+    const value = row.challengeInput?.phoneCode || "";
+    return `
+      <div class="relogin-code-editor relogin-challenge-editor" data-relogin-challenge="phone_otp">
+        <label class="relogin-code-field">
+          <span>手机验证码</span>
+          <input class="relogin-code-input" type="text" inputmode="numeric"
+            autocomplete="one-time-code" maxlength="8"
+            data-relogin-challenge-field="phoneCode" data-uid="${escapeHtml(row.uid)}"
+            value="${escapeHtml(value)}" placeholder="4–8 位验证码"
+            aria-label="${escapeHtml(`${row.email} 手机验证码`)}" />
+        </label>
+        <button class="text-button" type="button" data-relogin-action="submit-phone-challenge"
+          data-uid="${escapeHtml(row.uid)}">提交</button>
+      </div>
+      <small class="relogin-code-hint">${escapeHtml(row.challengeInput?.phoneChannel ? `发送方式：${row.challengeInput.phoneChannel === "whatsapp" ? "WhatsApp" : "短信"}` : "请输入收到的 4–8 位手机验证码")}</small>`;
+  }
   if (row.isEmailMode) {
     return `<small class="relogin-code-hint">${
       row.inboxUrl
@@ -171,7 +237,9 @@ function renderWorkspaceSelector(row) {
 
 function renderRow(row) {
   const readinessText = row.result
-    ? " · 登录资料已从内存清理"
+    ? row.authorizationProfile === "siwc"
+      ? " · 回调已捕获，等待授权服务换票"
+      : " · 登录资料已从内存清理"
     : row.ready
       ? " · 资料就绪"
       : ` · 缺少 ${escapeHtml(row.missing.join("、"))}`;
@@ -229,7 +297,7 @@ function renderRow(row) {
         <span class="account-copy"><strong title="${escapeHtml(row.email)}">${escapeHtml(row.email)}</strong>
           ${renderPromotion(row.promotion, row.promotionChecking)}
           <span class="relogin-account-meta">
-            ${row.result ? `<small class="source-badge">${escapeHtml(row.authorizationLabel || "完整 OAuth")}</small>` : ""}
+            ${row.result ? `<small class="source-badge">${escapeHtml(row.authorizationLabel || (row.authorizationProfile === "siwc" ? "SIWC 回调" : "完整 OAuth"))}</small>` : ""}
             <small class="relogin-account-context" title="${escapeHtml(row.accountId)}">${escapeHtml(row.accountId || (row.result ? "" : "未指定上下文"))}</small>
           </span>
         </span>
@@ -385,12 +453,27 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
       [elements.reloginProbeConcurrency, elements.reloginProbeConcurrencyLimit, model.probeConcurrencyLimit],
     ]) {
       if (!control) continue;
-      if (limit) control.max = String(limit);
+      const isRelogin = control === elements.reloginConcurrency;
+      if (limit && !isRelogin) control.max = String(limit);
       else control.removeAttribute("max");
-      control.title = limit
-        ? `当前工作区最多同时执行 ${limit} 个；共享名额由服务器最终调度`
-        : "填写正整数；实际执行受服务端队列约束";
-      setText(hint, limit ? `当前工作区上限 ${limit}` : "上限由服务端队列决定");
+      if (isRelogin) {
+        const requested = model.concurrency || 5;
+        const effective = limit ? Math.min(requested, limit) : requested;
+        control.title = limit
+          ? `期望同时执行 ${requested} 个；当前工作区上限 ${limit} 个，实际最多执行 ${effective} 个`
+          : "填写正整数；实际执行受服务端队列约束";
+        setText(
+          hint,
+          limit
+            ? `工作区上限 ${limit} 个 · 本次最多 ${effective} 个`
+            : "上限由服务端队列决定"
+        );
+      } else {
+        control.title = limit
+          ? `当前工作区最多同时执行 ${limit} 个；共享名额由服务器最终调度`
+          : "填写正整数；实际执行受服务端队列约束";
+        setText(hint, limit ? `当前工作区上限 ${limit}` : "上限由服务端队列决定");
+      }
     }
     if (elements.reloginSelectAll) {
       setDisabled(elements.reloginSelectAll, model.selectAllDisabled);

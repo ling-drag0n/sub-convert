@@ -32,6 +32,7 @@ const RECORD_BOUNDARY = new RegExp([
   "[4/5] Existing workspace/session selected",
   "[ok] Saved sub2api import:",
   "[ok] Account password added and saved securely",
+  "[error] SIWC_INTERACTION_REQUIRED",
 ].map((marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).concat("\\r?\\n").join("|"), "g");
 
 function responseMessage(value) {
@@ -174,14 +175,19 @@ export function createProtocolObserver({
   function consumeRecord(job, scan, parser) {
     const stopped = /^\[verification-stopped:([a-z_]+)\]/m.exec(scan)?.[1];
     if (stopped && Object.hasOwn(verificationFailures, stopped)) {
-      // 验证中止是本轮的最终结果，不作为网络故障重新排队。
       const failure = verificationFailures[stopped];
       if (job.runMode === "totp_setup" || job.runMode === "password_add") {
         job[job.runMode === "totp_setup" ? "totpSetupError" : "passwordAddError"] = failure.message;
         touchJob(job);
       } else if (!isTerminalStatus(job.status)) {
-        job.verificationFailure = stopped;
-        interrupt(job, { ...failure, save: true });
+        if (stopped === "security_challenge_required") {
+          job.verificationFailure = null;
+          void onProxyRisk(job, { connectionFailure: false });
+        } else {
+          // 未完成安全校验仍需人工处理，不自动反复提交登录。
+          job.verificationFailure = stopped;
+          interrupt(job, { ...failure, save: true });
+        }
       }
       return false;
     }
@@ -244,6 +250,21 @@ export function createProtocolObserver({
       return false;
     }
     const errors = [...scan.matchAll(/^\[error\]\s*([^\r\n]+)/gim)];
+    const siwcInteractionRequired = job.authorizationProfile === "siwc"
+      && errors.some((match) => /^SIWC_INTERACTION_REQUIRED(?:\s|$)/.test(match[1].trim()));
+    if (siwcInteractionRequired) {
+      // 同意页/额外验证需要用户在浏览器完成；这不是代理风控，也不是
+      // refresh 失效，禁止 onProxyRisk 触发自动换代理重登风暴。
+      job.siwcStatus = "interaction_required";
+      job.verificationFailure = "interaction_required";
+      interrupt(job, {
+        status: "failed",
+        prompt: "SIWC 授权需要完成浏览器同意或额外验证",
+        message: "SIWC 授权需要用户完成浏览器同意或额外验证",
+        save: true,
+      });
+      return false;
+    }
     if (/Your sign-in session is no longer valid|["']code["']\s*:\s*["'](?:invalid_state|invalid_auth_step)["']|Invalid authorization step/i.test(errors.at(-1)?.[1] || "")) {
       if (job.runMode === "totp_setup" || job.runMode === "password_add") {
         job[job.runMode === "totp_setup" ? "totpSetupError" : "passwordAddError"] = job.runMode === "totp_setup"
@@ -268,11 +289,17 @@ export function createProtocolObserver({
       parser.phoneOtpRejected = false;
       markAuthorizationRequirement(job, "emailOtp");
       job.emailOtpRejected = parser.emailRejected;
+      const hasMailbox = typeof mail.hasMailbox === "function"
+        ? mail.hasMailbox(job)
+        : Boolean(job.mailApiUrl);
       stage(job, "email_otp", parser.emailRejected
         ? "邮箱验证码错误，请重新输入或重新发送"
-        : job.mailApiUrl ? "正在等待收码接口返回新验证码，也可以手动输入" : "请输入邮箱验证码");
+        : hasMailbox ? "正在自动获取邮箱验证码" : "请输入邮箱验证码");
       parser.emailRejected = false;
-      if (job.mailApiUrl) void mail.poll(job);
+      if (hasMailbox && !job.mailPollRunning) {
+        appendJobLog(job, "[mail] 检测到已保存取件地址，开始自动获取本次新邮箱验证码。\n");
+        void mail.poll(job);
+      }
     }
     if (scan.includes("Password (q=quit):")) {
       markAuthorizationRequirement(job, "password");

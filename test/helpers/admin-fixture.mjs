@@ -68,6 +68,11 @@ async function createPostgresAdminFixture(overrides = {}) {
       .sort();
     for (const filename of migrationFiles) {
       await setupPool.query(await fs.readFile(path.join(migrationRoot, filename), "utf8"));
+      // SQL 迁移器负责登记版本；fixture 手动执行 SQL 时同步执行同一登记。
+      await setupPool.query(
+        "INSERT INTO schema_migrations(version) VALUES ($1) ON CONFLICT(version) DO NOTHING",
+        [Number(filename.match(/^\d+/)[0])],
+      );
     }
     const salt = crypto.randomBytes(16);
     const digest = await scrypt(FIXTURE_PASSWORD, salt, 64, { N: 16384, r: 8, p: 1 });

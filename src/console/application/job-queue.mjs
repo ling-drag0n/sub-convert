@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { moduleForMode } from "../../../shared/access-contract.mjs";
+import { markJobProgress } from "../domain/job-state.mjs";
 
 export function createJobQueue({
   jobs,
@@ -24,17 +25,19 @@ export function createJobQueue({
   let flight;
   let dirty = false;
   let closed = false;
-  const readActiveState = () => {
+  const readQueueSnapshot = () => {
     const state = {
       jobs: new Set(),
       emailCounts: new Map(),
       scopeCounts: new Map(),
       count: 0,
     };
+    const queuedJobs = [];
     for (const job of jobs.values()) {
       if (occupiesActiveSlot(job) || job.child) addActive(state, job);
+      if (job.status === "queued" && !job.deleted && !job.pendingCreation) queuedJobs.push(job);
     }
-    return state;
+    return { state, queuedJobs };
   };
 
   function schedule() {
@@ -55,11 +58,12 @@ export function createJobQueue({
     let activeState;
     while (dirty && !closed && !shouldPause?.()) {
       dirty = false;
-      activeState = readActiveState();
-      const queuedJobs = [...jobs.values()]
-        .filter((job) => job.status === "queued" && !job.deleted && !job.pendingCreation)
-        .sort((left, right) => String(left.queuedAt || left.createdAt)
-          .localeCompare(String(right.queuedAt || right.createdAt)));
+      const snapshot = readQueueSnapshot();
+      activeState = snapshot.state;
+      // 没有空闲槽位时无需排序等待队列；资源变化或任务结束会再次调度。
+      if (activeState.count >= protocolLimit(activeState.count)) continue;
+      const queuedJobs = snapshot.queuedJobs.sort((left, right) => String(left.queuedAt || left.createdAt)
+        .localeCompare(String(right.queuedAt || right.createdAt)));
       for (const job of queuedJobs) {
         if (closed || shouldPause?.()) return;
         reconcileActive(activeState, occupiesActiveSlot);
@@ -104,7 +108,7 @@ export function createJobQueue({
               ? "正在重新验证账号并准备添加密码"
               : "正在建立登录会话");
         job.queuedAt = null;
-        job.updatedAt = now();
+        markJobProgress(job, now());
         addActive(activeState, job);
         try {
           await saveJobMetadata(job);

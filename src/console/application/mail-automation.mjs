@@ -31,9 +31,13 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     assertJobMailIntegration(job);
     const source = integration?.source || "personal";
     const config = normalizeMailRequestConfig(integration?.config);
-    const configured = validMailUrl(config.url) && (
-      (config.method === "POST" && Boolean(job.mailRequestBody))
-      || job.mailApiUrl === config.url
+    const accountUrlMatchesConfigured = !validMailUrl(job.mailApiUrl)
+      || job.mailApiUrl === config.url;
+    // 固定 GET URL 也是真正的邮件集成。此前只有“账号 URL 恰好等于
+    // 配置 URL”时才会被识别，导致统一 GET 配置完成 baseline 后，OTP
+    // 阶段仍被判定为没有收件箱，直接退回人工输入。
+    const configured = validMailUrl(config.url) && accountUrlMatchesConfigured && (
+      config.method === "GET" || Boolean(job.mailRequestBody)
     );
     const personalAccountTarget = source === "personal"
       && config.method === "GET" && !config.url && validMailUrl(job.mailApiUrl);
@@ -101,6 +105,17 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     return track(runPoll(job, controller, context));
   }
 
+  // 邮箱验证码阶段不能只看 job.mailApiUrl：统一邮件集成也可能提供
+  // 固定 URL，而账号本身没有单独的取件地址。baseline 已经使用同一
+  // contextFor 成功读取过邮箱时，这里必须把该配置视为可自动收码。
+  function hasMailbox(job) {
+    try {
+      return Boolean(contextFor(job).url);
+    } catch {
+      return false;
+    }
+  }
+
   async function runPoll(job, controller, context) {
     const token = crypto.randomUUID();
     const startedAt = Date.now();
@@ -110,9 +125,18 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     job.mailPollRunning = true;
     job.mailStatus = "polling";
     job.mailApiError = null;
+    job.mailPollAttempts = 0;
+    job.mailPollStartedAt = new Date(startedAt).toISOString();
+    job.mailLastCheckedAt = null;
     touchJob(job);
     try {
       while (current() && Date.now() - startedAt < timeoutMs) {
+        job.mailPollAttempts = (Number.isInteger(job.mailPollAttempts) ? job.mailPollAttempts : 0) + 1;
+        job.mailLastCheckedAt = new Date().toISOString();
+        touchJob(job);
+        if (job.mailPollAttempts === 1 || job.mailPollAttempts % 3 === 0) {
+          appendJobLog(job, `[mail] 第 ${job.mailPollAttempts} 次获取本次新邮箱验证码。\n`);
+        }
         try {
           const candidates = filterMailboxOtpCandidatesByRequestTime(
             await fetchMailboxOtpCandidates(context.url, {
@@ -131,14 +155,21 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
           }
           job.mailApiError = null;
           if (fresh) {
+            appendJobLog(job, `[mail] 已找到本次新邮箱验证码，正在自动提交。\n`);
             await submitCode(job, fresh, token);
             return;
+          }
+          if (job.mailPollAttempts % 3 === 0) {
+            appendJobLog(job, `[mail] 第 ${job.mailPollAttempts} 次未发现新验证码，${Math.max(1, Math.round(pollIntervalMs / 1000))} 秒后重试。\n`);
           }
         } catch (error) {
           if (!current()) return;
           job.mailStatus = "error";
           job.mailApiError = safeMailError(error, context.headers);
           touchJob(job);
+          if (job.mailPollAttempts === 1 || job.mailPollAttempts % 3 === 0) {
+            appendJobLog(job, `[mail] 第 ${job.mailPollAttempts} 次读取失败：${job.mailApiError}，将继续重试。\n`);
+          }
         }
         await delay(pollIntervalMs, undefined, { signal: controller.signal });
       }
@@ -166,5 +197,5 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     while (pending.size) await Promise.allSettled([...pending]);
   }
 
-  return { baseline, poll, stop, close };
+  return { baseline, poll, hasMailbox, stop, close };
 }

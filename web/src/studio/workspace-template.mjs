@@ -453,7 +453,7 @@ function workspaceTemplate() {
               <div id="relogin-proxy"></div>
               <div class="relogin-execution-controls">
                 <label for="relogin-concurrency">同时执行账号数
-                  <input id="relogin-concurrency" type="number" min="1" step="1" inputmode="numeric" value="1" aria-label="重登并发数" aria-describedby="relogin-concurrency-limit" />
+                  <input id="relogin-concurrency" type="number" min="1" step="1" inputmode="numeric" value="5" aria-label="重登并发数" aria-describedby="relogin-concurrency-limit" />
                 </label>
                 <span id="relogin-concurrency-limit" class="concurrency-limit-hint"></span>
                 <p>填写同时执行的账号数；同一邮箱仍保持串行，最终并发受 Key 上限和服务端队列约束。</p>
@@ -817,7 +817,7 @@ function workspaceTemplate() {
             <input id="probe-recovery-mfa" type="password" autocomplete="new-password" data-1p-ignore="true" data-lpignore="true" aria-label="测活修复2FA" />
           </label>
         </div>
-        <label class="relogin-dialog-code-field" id="probe-recovery-inbox-field" hidden><span>收件箱 HTTPS 链接（可留空，稍后输入验证码）</span>
+        <label class="relogin-dialog-code-field" id="probe-recovery-inbox-field"><span>收件箱 HTTPS 链接（可留空，稍后输入验证码）</span>
           <input id="probe-recovery-inbox" type="password" autocomplete="new-password" data-1p-ignore="true" data-lpignore="true" aria-label="测活修复收件箱" />
         </label>
         <p id="probe-recovery-error" class="relogin-dialog-code-error" role="alert"></p>

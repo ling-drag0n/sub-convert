@@ -305,6 +305,13 @@ test("Studio workspace target reaches new and existing terminal jobs", async (t)
 
   created.status = "completed";
   created.resultSaved = true;
+  const fixedMail = {
+    source: "personal",
+    config: { method: "GET", url: "https://mail.fixture.test/inbox", headers: {} },
+  };
+  // 模拟固定 GET 集成只保留在任务快照、账号级 mailApiUrl 为空的历史任务。
+  created.mailApiUrl = "";
+  created.mailIntegration = fixedMail;
   const existing = await service.startStudio(
     "workspace@example.test",
     { password: "PASSWORD-2", totpSecret: "JBSWY3DPEHPK3PXP" },
@@ -313,6 +320,7 @@ test("Studio workspace target reaches new and existing terminal jobs", async (t)
   );
   assert.equal(existing, created);
   assert.equal(existing.requestedWorkspaceId, "workspace-existing");
+  assert.equal(existing.mailIntegration, fixedMail);
 });
 
 class TestResponse extends EventEmitter {

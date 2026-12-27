@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { consoleFetch, consoleJson } from "../api/console-client.mjs";
 import { saveDownloadResponse } from "../authorization-console/adapters/downloads.mjs";
 import { useRequestRegistry } from "../authorization-console/hooks/use-request-registry.mjs";
-import { MAX_ADMIN_SELECTION } from "../../../shared/admin-query.mjs";
+import { ADMIN_JOB_SORT_FIELDS, MAX_ADMIN_SELECTION } from "../../../shared/admin-query.mjs";
 import { adminDateRange } from "./admin-date-range.mjs";
 
 const EMPTY_FILTERS = Object.freeze({
@@ -19,6 +19,7 @@ export function useAdminJobs({ jobs, onRefresh, onNotice }) {
   const [pageSize, setPageSize] = useState(jobs?.pagination?.pageSize || 20);
   const [draft, setDraft] = useState(EMPTY_FILTERS);
   const [filters, setFilters] = useState(EMPTY_FILTERS);
+  const [sort, setSort] = useState(null);
   const [selected, setSelected] = useState(() => new Map());
   const [expandedId, setExpandedId] = useState(null);
   const [editor, setEditor] = useState(null);
@@ -52,7 +53,7 @@ export function useAdminJobs({ jobs, onRefresh, onNotice }) {
     async function load() {
       setRefreshing(true);
       try {
-        const data = await onRefresh(page, { ...filters, pageSize, signal: controller.signal });
+        const data = await onRefresh(page, { ...filters, ...sort, pageSize, signal: controller.signal });
         if (controller.signal.aborted || !data) return;
         setPage(data.pagination.page);
         setQueryReady(true);
@@ -68,7 +69,7 @@ export function useAdminJobs({ jobs, onRefresh, onNotice }) {
     }
     void load();
     return () => { controller.abort(); globalThis.clearTimeout(timer); };
-  }, [filters, page, pageSize, onRefresh, revision]);
+  }, [filters, page, pageSize, sort, onRefresh, revision]);
 
   function changeQuery(update) {
     setQueryReady(false);
@@ -104,6 +105,16 @@ export function useAdminJobs({ jobs, onRefresh, onNotice }) {
   }
   function changePageSize(next) {
     if (next !== pageSize) changeQuery(() => { setPageSize(next); setPage(1); });
+  }
+  function toggleSort(sortBy) {
+    if (commandBusy || !ADMIN_JOB_SORT_FIELDS.includes(sortBy)) return;
+    changeQuery(() => {
+      setSort((current) => {
+        if (current?.sortBy !== sortBy) return { sortBy, sortDir: "asc" };
+        return current.sortDir === "asc" ? { sortBy, sortDir: "desc" } : null;
+      });
+      setPage(1);
+    });
   }
   function toggleSelection(id) {
     if (!queryReady || commandBusy) return;
@@ -231,13 +242,13 @@ export function useAdminJobs({ jobs, onRefresh, onNotice }) {
   return {
     items, pagination: queryReady ? jobs?.pagination : {
       page: 1, pageSize, total: 0, totalPages: 1,
-    }, draft, selected, expandedId, editor,
+    }, draft, sort, selected, expandedId, editor,
     refreshing, queryLoading, queryReady, commandBusy, busyId, queryError, commandError,
     failures, filterCount, selectPageRef, allCurrentSelected, refresh,
     setExpandedId, setEditor, setCommandError, setFailures,
     updateDraft: (field, value) => setDraft((current) => ({ ...current, [field]: value })),
     clearSelection: () => { setSelected(new Map()); setFailures([]); },
-    submitFilters, clearFilters, changePage, changePageSize, toggleSelection, toggleCurrentPage,
+    submitFilters, clearFilters, changePage, changePageSize, toggleSort, toggleSelection, toggleCurrentPage,
     runBatchAction, downloadSelected, runSingleAction, saved,
   };
 }

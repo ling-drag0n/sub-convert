@@ -69,7 +69,7 @@ async function openJobs(page) {
 test("管理员任务管理浏览器合同：筛选、分页、跨页选择与显式批量删除", {
   timeout: 120_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ databaseDriver: "sqlite" });
+  const fixture = await createAdminFixture({ databaseDriver: "sqlite", fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
   const admin = fixture.client();
   assert.equal((await admin.login()).status, 200);
@@ -243,7 +243,7 @@ test("管理员任务管理浏览器合同：筛选、分页、跨页选择与�
 test("管理记录浏览器合同：历史分页、类型日期筛选和页码跳转", {
   timeout: 120_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ databaseDriver: "sqlite" });
+  const fixture = await createAdminFixture({ databaseDriver: "sqlite", fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
   await fixture.pool.transaction(async ({ query }) => {
     for (let index = 0; index < 155; index += 1) {
@@ -307,7 +307,7 @@ test("管理记录浏览器合同：历史分页、类型日期筛选和页码�
 test("管理记录初始化并发不会丢失审计查询就绪状态", {
   timeout: 120_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ databaseDriver: "sqlite" });
+  const fixture = await createAdminFixture({ databaseDriver: "sqlite", fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({
@@ -412,7 +412,7 @@ test("管理记录初始化并发不会丢失审计查询就绪状态", {
 test("跨页批量导出由服务端判定可用结果，失败筛选不沿用旧分页", {
   timeout: 60_000,
 }, async (t) => {
-  const fixture = await createAdminFixture({ databaseDriver: "sqlite" });
+  const fixture = await createAdminFixture({ databaseDriver: "sqlite", fingerprintCatalog: { list: async () => ["chrome146"] } });
   t.after(() => fixture.close());
   const jobs = await seedJobs(fixture, 25);
   const working = jobs[23];

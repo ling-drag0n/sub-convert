@@ -40,10 +40,43 @@ export function requireStage(job, expected) {
 
 export function sanitizeJob(job, value) {
   if (value === null || value === undefined) return value;
+  const siwcUrlValues = job?.authorizationProfile === "siwc"
+    ? extractSIWCSensitiveUrlValues(job)
+    : [];
   return redactSensitive(value, { sensitiveValues: [
     job.password, job.totpSecret, job.pendingNewPassword, job.proxyUrl, job.environmentProxyTemplate,
+    job.siwcSession?.authorization_url, job.siwcSession?.state, job.siwcSession?.nonce,
+    job.siwcCallbackResult?.callback_url,
+    ...siwcUrlValues,
     ...Object.values(job.mailIntegration?.config.headers || {}),
   ] });
+}
+
+const SIWC_SENSITIVE_URL_FIELDS = Object.freeze({
+  authorization_url: ["id_token_hint", "login_hint"],
+  callback_url: ["code"],
+});
+const SIWC_URL_MAX_LENGTH = 8192;
+
+function extractSIWCSensitiveUrlValues(job) {
+  const values = [];
+  for (const [field, keys] of Object.entries(SIWC_SENSITIVE_URL_FIELDS)) {
+    const source = job?.siwcSession?.[field] || job?.siwcCallbackResult?.[field];
+    if (typeof source !== "string" || source.length === 0 || source.length > SIWC_URL_MAX_LENGTH) continue;
+    let parsed;
+    try {
+      parsed = new URL(source);
+    } catch {
+      continue;
+    }
+    for (const key of keys) {
+      for (const value of parsed.searchParams.getAll(key)) {
+        if (!value) continue;
+        values.push(value, encodeURIComponent(value));
+      }
+    }
+  }
+  return values;
 }
 
 export function appendJobLog(job, text) {
@@ -77,7 +110,8 @@ export function completeAuthorizationAutomationAttempt(job) {
     if (attempt.manual[field]) reasons.push(`${label}由用户手动输入`);
     else if (attempt.requirements[field] && !attempt.automatic[field]) reasons.push(`${label}未记录为自动完成`);
   }
-  if (!attempt.requirements.password && !attempt.requirements.emailOtp && !job.password && !job.mailApiUrl) {
+  if (!attempt.requirements.password && !attempt.requirements.emailOtp && !job.password
+    && !job.mailApiUrl && !job.mailIntegration?.config?.url) {
     reasons.push("没有可用于下次自动登录的密码或邮件收码接口");
   }
   job.lastAuthAutomated = reasons.length === 0;

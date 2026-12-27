@@ -15,11 +15,14 @@ import { generateTotpCode } from "../domain/totp.mjs";
 import {
   EMAIL_OTP_MODE,
   PASSWORD_MFA_MODE,
+  PHONE_CHANNELS,
   clearCandidateSecrets,
   isReloginFile,
   mergeLoginCandidates,
   missingLoginFields,
   normalizeVerificationCode,
+  normalizePhoneNumber,
+  normalizePhoneVerificationCode,
   parseReloginInput,
   removeLoginCandidate,
   serializeLoginCandidate
@@ -53,9 +56,15 @@ import { createReloginDialogs } from "./relogin-dialogs.mjs";
 import { createReloginView } from "../views/relogin-view.mjs";
 import { normalizeProxyPoolText } from "../../../../shared/proxy-pool.mjs";
 import { normalizeAuthorizationMode } from "../../../../shared/authorization-mode.mjs";
+import { normalizeAuthorizationProfile } from "../../../../shared/authorization-profile.mjs";
 import { matchesPromotion } from "../../../../shared/promotion-contract.mjs";
 import { personalIntegration, readPersonalSettings } from "../../personal-settings.mjs";
 import { buildAuthorizationCopyText } from "../../lib/authorization-copy.mjs";
+import {
+  clampReloginConcurrency,
+  readReloginConcurrencyPreference,
+  writeReloginConcurrencyPreference
+} from "../lib/execution-preferences.mjs";
 
 const AUTO_LOGIN_MODE = "auto";
 const AUTHORIZATION_MODES = Object.freeze({
@@ -68,6 +77,11 @@ const AUTHORIZATION_MODES = Object.freeze({
     hint: "完成 ChatGPT callback 后保存 /api/auth/session、Web AT、Cookie 和工作区；不获取 RT。"
   }
 });
+
+function authorizationResultLabel(result) {
+  if (result?.authorizationProfile === "siwc") return "SIWC 回调";
+  return AUTHORIZATION_MODES[result?.authorizationMode || "oauth"]?.label || "完整 OAuth";
+}
 const LOGIN_MODES = Object.freeze({
   auto: {
     label: "自动识别",
@@ -121,7 +135,8 @@ export function createReloginController({
     results: new Map(),
     mode: AUTO_LOGIN_MODE,
     authorizationMode: "oauth",
-    concurrency: 1,
+    authorizationProfile: "codex",
+    concurrency: readReloginConcurrencyPreference(),
     probeConcurrency: 1,
     exportFormat: NATIVE_OAUTH_FORMAT,
     generation: 0,
@@ -139,6 +154,7 @@ export function createReloginController({
   };
   let mounted = false;
   let cancelInputParse;
+  let concurrencyPreferenceWarningShown = false;
   const readIntegrations = () => {
     const identity = getAccessSnapshot()?.identity || {};
     const scope = `${identity.kind}:${identity.scope || identity.id || ""}`;
@@ -239,7 +255,8 @@ export function createReloginController({
           email: state.email,
           password: emailMode ? undefined : password,
           mfa: emailMode ? undefined : mfa,
-          inbox_url: emailMode ? inboxUrl : undefined,
+          // 密码 + 2FA 之后同样可能进入邮箱 OTP，不能丢弃收件箱地址。
+          inbox_url: inboxUrl || undefined,
           auth_mode: mode
         }),
         "测活修复",
@@ -263,13 +280,6 @@ export function createReloginController({
     onChallengeCancel: uid => cancelAccount(uid)
   });
 
-  function candidateHasModeConflict(candidate) {
-    return (
-      Boolean(candidate?.password || candidate?.mfaSecret || candidate?.mfaCode) &&
-      Boolean(candidate?.inboxUrl || candidate?.emailCode)
-    );
-  }
-
   function effectiveCandidate(candidate, mode = pageState.mode) {
     if (!candidate || mode === AUTO_LOGIN_MODE) return candidate;
     const next = { ...candidate, authMode: mode };
@@ -278,21 +288,14 @@ export function createReloginController({
       next.mfaSecret = "";
       next.mfaCode = "";
     } else {
-      next.inboxUrl = "";
+      // 收件箱地址是密码路线触发追加邮箱验证时的备用自动取码配置，
+      // 不能因为选择了密码/2FA 模式而丢弃；仅清除一次性邮箱验证码。
       next.emailCode = "";
     }
     return next;
   }
 
   function candidateReadiness(candidate, mode = pageState.mode) {
-    if (mode === AUTO_LOGIN_MODE && candidateHasModeConflict(candidate)) {
-      return {
-        ready: false,
-        missing: ["登录方式冲突"],
-        mode: "conflict",
-        modeLabel: "模式冲突"
-      };
-    }
     return missingLoginFields(effectiveCandidate(candidate, mode));
   }
 
@@ -317,11 +320,7 @@ export function createReloginController({
     );
     const incomplete = readiness.filter(item => !item.ready).length;
     const modeIssues = pageState.issues.filter(modeIssue).length;
-    const conflicts =
-      pageState.mode === AUTO_LOGIN_MODE
-        ? pageState.candidates.filter(candidateHasModeConflict).length +
-          modeIssues
-        : 0;
+    const conflicts = pageState.mode === AUTO_LOGIN_MODE ? modeIssues : 0;
     if (!pageState.candidates.length) {
       return {
         mode: pageState.mode,
@@ -403,6 +402,8 @@ export function createReloginController({
     const active = [...pageState.jobs.values()].filter(item =>
       [
         "running",
+        "mail_polling",
+        "mail_baseline",
         "probing",
         "reauthorizing",
         "waiting_code",
@@ -447,11 +448,22 @@ export function createReloginController({
         const result = pageState.results.get(candidate.uid);
         const failure =
           ["error", "workspace_error"].includes(job.status)
-            ? job.failure || describeReloginFailure(job)
+            ? describeReloginFailure(job.failure || job)
             : undefined;
         const statusLabel =
-          job.status === "running"
-            ? "重登中"
+          (job.status === "running" || job.status === "mail_polling" || job.status === "mail_baseline" || job.status === "mail_manual"
+            || typeof job.stage === "string" && job.stage.startsWith("email_otp"))
+            ? ({
+              email_otp_poll: "邮箱验证码获取中",
+              email_otp_baseline: "正在检查收件箱",
+              email_otp_manual: "等待邮箱验证码",
+              email_otp: "邮箱验证码处理中",
+              password: "等待密码",
+              mfa_otp: "等待 2FA 验证码",
+              phone: "等待手机号验证",
+              phone_otp: "等待手机验证码",
+              timeout: "登录超时"
+            }[job.stage] || "重登中")
             : job.status === "workspace_switching"
               ? "切换空间中"
             : job.status === "probing"
@@ -483,7 +495,9 @@ export function createReloginController({
                                       ? "测活可用"
                                       : result?.probe?.status === "failed"
                                         ? "已生成 · 测活未通过"
-                                        : "已生成"
+                                    : job.status === "success" && result?.authorizationProfile === "siwc"
+                                      ? "SIWC 回调已捕获"
+                                      : "已生成"
                                     : job.status === "error"
                                       ? failure?.label || "重登失败"
                                       : job.status === "workspace_error"
@@ -502,7 +516,7 @@ export function createReloginController({
                 ? "danger"
             : job.status === "error"
               ? "danger"
-              : ["probe_queued", "running", "probing", "reauthorizing", "waiting_code", "waiting_phone"].includes(job.status) || readiness.ready
+              : ["probe_queued", "running", "mail_polling", "mail_baseline", "mail_manual", "probing", "reauthorizing", "waiting_code", "waiting_phone"].includes(job.status) || readiness.ready
                 ? "warn"
                 : "muted";
         const workspaces = workspaceList(result?.workspaces);
@@ -522,9 +536,13 @@ export function createReloginController({
           readinessMode: readiness.mode,
           ready: readiness.ready,
           missing: readiness.missing,
-          result: result?.credential || result?.webSession ? true : undefined,
+          result: result?.credential || result?.webSession || result?.authorizationProfile === "siwc"
+            ? true
+            : undefined,
           authorizationMode: result?.authorizationMode || pageState.authorizationMode,
-          authorizationLabel: AUTHORIZATION_MODES[result?.authorizationMode || pageState.authorizationMode]?.label || "完整 OAuth",
+          authorizationProfile: result?.authorizationProfile || pageState.authorizationProfile || "codex",
+          authorizationLabel: authorizationResultLabel(result),
+          siwcStatus: result?.siwcStatus || null,
           workspaces,
           workspaceId: activeWorkspaceId,
           selectedWorkspaceId,
@@ -533,8 +551,17 @@ export function createReloginController({
           selectable: canSelectResult(result),
           selected: pageState.selected.has(candidate.uid),
           mfaCode: candidate.mfaCode || "",
+          emailCode: candidate.emailCode || "",
           mfaSecret: candidate.mfaSecret || "",
           inboxUrl: candidate.inboxUrl || "",
+          challengeType: job.challengeType || "",
+          challengeMessage: job.message || "",
+          challenge: job.challenge || null,
+          challengeInput: job.challengeInput || {},
+          stage: job.stage || "",
+          mailStatus: job.mailStatus || "",
+          mailPollAttempts: job.mailPollAttempts || 0,
+          mailApiError: job.mailApiError || "",
           isEmailMode: readiness.mode === EMAIL_OTP_MODE,
           operationBusy,
           canCancel: pageState.controllers.has(candidate.uid),
@@ -582,6 +609,7 @@ export function createReloginController({
       rows,
       mode: pageState.mode,
       authorizationMode: pageState.authorizationMode,
+      authorizationProfile: pageState.authorizationProfile || "codex",
       authorizationModes: AUTHORIZATION_MODES,
       ...getModeModel(),
       ...exportModel,
@@ -864,6 +892,56 @@ export function createReloginController({
     if (rerender) renderRows();
   }
 
+  function updateChallengeInput(uid, field, value, rerender = false) {
+    const job = pageState.jobs.get(uid);
+    if (!job?.challenge) return;
+    const challengeInput = { ...(job.challengeInput || {}) };
+    if (field === "emailCode" || field === "phoneCode") {
+      challengeInput[field] = String(value || "").replace(/\D/g, "").slice(0, field === "emailCode" ? 6 : 8);
+    } else if (field === "phoneNumber") {
+      challengeInput[field] = String(value || "").slice(0, 32);
+    } else if (field === "phoneChannel") {
+      challengeInput[field] = String(value || "").toLowerCase();
+    } else {
+      return;
+    }
+    pageState.jobs.set(uid, { ...job, challengeInput });
+    if (rerender) renderRows();
+  }
+
+  function submitInlineChallenge(candidate) {
+    const job = pageState.jobs.get(candidate.uid);
+    const challenge = job?.challenge;
+    const input = job?.challengeInput || {};
+    if (!challenge) return;
+    if (challenge.type === "email_otp") {
+      const accepted = dialogs.submitEmailCode(input.emailCode);
+      if (!accepted) {
+        pageState.jobs.set(candidate.uid, { ...job, message: "请输入 6 位邮箱验证码" });
+        renderRows();
+      }
+      return;
+    }
+    const value = challenge.type === "phone_number"
+      ? {
+          phone_number: normalizePhoneNumber(input.phoneNumber),
+          channel: PHONE_CHANNELS.includes(input.phoneChannel) ? input.phoneChannel : "sms"
+        }
+      : { phone_code: normalizePhoneVerificationCode(input.phoneCode) };
+    const accepted = value.phone_number || value.phone_code
+      ? dialogs.submitPhoneFromRow(value)
+      : false;
+    if (!accepted) {
+      pageState.jobs.set(candidate.uid, {
+        ...job,
+        message: challenge.type === "phone_number"
+          ? "请输入以 + 开头的 7–15 位国际手机号"
+          : "请输入 4–8 位手机验证码"
+      });
+      renderRows();
+    }
+  }
+
   function updateAccountFromCredential(candidate, credential, metadata = {}) {
     const workspaceId = String(
       metadata.workspaceId || credential?.workspace_id || ""
@@ -1086,8 +1164,10 @@ export function createReloginController({
   }
 
   async function runChallenge(candidate, initial, controller, generation,
-    authorizationMode = initial?.authorization_mode || pageState.authorizationMode) {
+    authorizationMode = initial?.authorization_mode || pageState.authorizationMode,
+    authorizationProfile = initial?.oauth_profile || initial?.authorization_profile || pageState.authorizationProfile) {
     authorizationMode = normalizeAuthorizationMode(authorizationMode);
+    authorizationProfile = normalizeAuthorizationProfile(authorizationProfile);
     let response = initial;
     let completed = false;
     const challengeId = initial?.challenge?.id;
@@ -1121,7 +1201,13 @@ export function createReloginController({
           const type = String(response.challenge?.type || "").toLowerCase();
           if (!["email_otp", "phone_number", "phone_otp"].includes(type)) throw Object.assign(new Error("验证响应类型不受支持"), { code: "invalid_response" });
           if (type === "email_otp") {
-            pageState.jobs.set(candidate.uid, { status: "waiting_code", message: "验证码已发送，等待输入" });
+            const previousInput = pageState.jobs.get(candidate.uid)?.challengeInput || {};
+            pageState.jobs.set(candidate.uid, {
+              status: "waiting_code",
+              message: response.challenge?.message || "验证码已发送，等待输入",
+              challenge: { ...response.challenge, type },
+              challengeInput: { ...previousInput, emailCode: "" }
+            });
             renderRows();
             const code = await dialogs.showEmailCodeDialog(candidate, {
               ...response.challenge,
@@ -1133,10 +1219,22 @@ export function createReloginController({
             renderRows();
               response = await resumeEmailCode(challengeId, code, {
                 signal: controller.signal,
-                authorizationMode
+                authorizationMode,
+                authorizationProfile
               });
           } else {
-            pageState.jobs.set(candidate.uid, { status: "waiting_phone", message: "等待手机号验证" });
+            const previousInput = pageState.jobs.get(candidate.uid)?.challengeInput || {};
+            pageState.jobs.set(candidate.uid, {
+              status: "waiting_phone",
+              message: type === "phone_number" ? "等待手机号验证" : "等待手机验证码",
+              challenge: { ...response.challenge, type },
+              challengeInput: {
+                ...previousInput,
+                phoneNumber: previousInput.phoneNumber || "",
+                phoneCode: "",
+                phoneChannel: String(response.challenge?.channel || previousInput.phoneChannel || "sms").toLowerCase()
+              }
+            });
             renderRows();
             const phone = await dialogs.showPhoneDialog(candidate, {
               ...response.challenge,
@@ -1149,7 +1247,8 @@ export function createReloginController({
               assertCurrent();
               response = await resumePhoneChallenge(challengeId, type, phone, {
                 signal: controller.signal,
-                authorizationMode
+                authorizationMode,
+                authorizationProfile
               });
             } finally {
               if (phone && typeof phone === "object") {
@@ -1167,8 +1266,12 @@ export function createReloginController({
         release();
       }
     } finally {
-      dialogs.ownerUid === candidate.uid && closeDialogs();
-      dialogs.clearDialogOwner(candidate.uid);
+      // 同一账号快速取消后又立即开始下一轮时，旧 run 的 finally 不能关闭
+      // 新一轮的手机号/邮箱弹窗；只清理仍由当前 controller 持有的挑战。
+      if (pageState.controllers.get(candidate.uid) === controller) {
+        dialogs.ownerUid === candidate.uid && closeDialogs();
+        dialogs.clearDialogOwner(candidate.uid);
+      }
       pageState.challengeIds.get(candidate.uid) === challengeId && pageState.challengeIds.delete(candidate.uid);
       if (!completed && challengeId) await cancelReloginChallenge(challengeId, { keepalive: true }).catch(() => {});
     }
@@ -1229,6 +1332,9 @@ export function createReloginController({
               proxyUrl,
               integrations: readIntegrations(),
               authorizationMode: pageState.authorizationMode,
+              ...(pageState.authorizationProfile !== "codex"
+                ? { authorizationProfile: pageState.authorizationProfile }
+                : {}),
               signal: controller.signal,
               rateAware: true,
               onRateWait: info => {
@@ -1243,19 +1349,48 @@ export function createReloginController({
               },
               onProgress: info => {
                 if (generation !== pageState.generation || controller.signal.aborted) return;
-                pageState.jobs.set(candidate.uid, info.status === "queued" ? { status: "server_queued", position: info.position, message: `等待空闲名额 · 已等待 ${info.waitingSeconds} 秒` } : { status: "running", message: "已开始重登" });
+                const stage = info.stage || info.phase || "";
+                const status = stage === "email_otp_poll"
+                  ? "mail_polling"
+                  : stage === "email_otp_baseline"
+                    ? "mail_baseline"
+                    : "running";
+                pageState.jobs.set(candidate.uid, info.status === "queued"
+                  ? { status: "server_queued", position: info.position, message: info.message || `等待空闲名额 · 已等待 ${info.waitingSeconds} 秒`, stage }
+                  : {
+                    status,
+                    stage,
+                    phase: info.phase || stage,
+                    message: info.message || "已开始重登",
+                    mailStatus: info.mailStatus,
+                    autoEmailOtp: info.autoEmailOtp,
+                    mailPollAttempts: info.mailPollAttempts,
+                    mailApiError: info.mailApiError,
+                    mailLastCheckedAt: info.mailLastCheckedAt
+                  });
                 renderRows();
               }
             });
             pageState.candidates = pageState.candidates.map(item => item.uid === candidate.uid ? clearCandidateSecrets(item) : item);
             renderRows();
-            if (response?.status === "challenge_required") response = await runChallenge(input, response, controller, generation);
+            if (response?.status === "challenge_required") response = await runChallenge(
+              input,
+              response,
+              controller,
+              generation,
+              pageState.authorizationMode,
+              pageState.authorizationProfile
+            );
             if (generation !== pageState.generation || controller.signal.aborted) return;
-            if (
+            const authorizationProfile = normalizeAuthorizationProfile(
+              response?.oauth_profile || response?.authorization_profile || pageState.authorizationProfile
+            );
+            const siwc = authorizationProfile === "siwc";
+            if (!siwc && (
               pageState.authorizationMode === "web"
                 ? !response?.web_session
                 : !response?.credential
-            ) {
+            )) {
               throw new Error(
                 pageState.authorizationMode === "web"
                   ? "重登响应缺少完整 Web Session"
@@ -1267,7 +1402,7 @@ export function createReloginController({
             const authorizationMode = normalizeAuthorizationMode(
               response.authorization_mode || pageState.authorizationMode
             );
-            const record = authorizationMode === "web"
+            const record = siwc ? undefined : authorizationMode === "web"
               ? updateAccountFromWebSession(candidate, response, { workspaceId, workspaces })
               : updateAccountFromCredential(candidate, response.credential, { workspaceId, workspaces });
             pageState.results.set(candidate.uid, {
@@ -1275,6 +1410,8 @@ export function createReloginController({
               authorizationMode,
               authorization_mode: authorizationMode,
               resultAuthorizationMode: authorizationMode,
+              authorizationProfile,
+              siwcStatus: siwc ? "callback_ready" : null,
               credential: response.credential,
               webSession: response.web_session,
               web_session: response.web_session,
@@ -1287,7 +1424,9 @@ export function createReloginController({
             pageState.candidates = pageState.candidates.map(item => item.uid === candidate.uid ? clearCandidateSecrets(item, { completed: true }) : item);
             pageState.jobs.set(candidate.uid, {
               status: "success",
-              message: authorizationMode === "web"
+              message: siwc
+                ? "SIWC 回调已捕获，等待授权服务兑换 Token"
+                : authorizationMode === "web"
                 ? "Web Session、Cookie 与会话信息已保存"
                 : "新 OAuth JSON 已返回"
             });
@@ -1303,7 +1442,7 @@ export function createReloginController({
             const failure = describeReloginFailure(error, [input.email, input.password, input.mfaSecret, input.mfaCode, input.emailCode, input.inboxUrl]);
             pageState.jobs.set(candidate.uid, { status: "error", message: failure.reason, code: failure.code, stage: failure.stage, retryable: failure.retryable, failure });
           } finally {
-            for (const field of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode", "inboxUrl"]) {
+            for (const field of ["password", "mfaSecret", "mfaCode", "mfaLookupCode", "emailCode"]) {
               input[field] = "";
               if (completed) candidate[field] = "";
             }
@@ -1381,6 +1520,7 @@ export function createReloginController({
           proxyUrl,
           integrations: readIntegrations(),
           authorizationMode: result.authorizationMode || pageState.authorizationMode,
+          authorizationProfile: result.authorizationProfile || pageState.authorizationProfile,
           signal: controller.signal
         }
       );
@@ -1390,7 +1530,8 @@ export function createReloginController({
           response,
           controller,
           generation,
-          result.authorizationMode || pageState.authorizationMode
+          result.authorizationMode || pageState.authorizationMode,
+          result.authorizationProfile || pageState.authorizationProfile
         );
       }
       if (
@@ -1534,6 +1675,7 @@ export function createReloginController({
             proxyUrl: readProxy(),
             integrations: readIntegrations(),
             authorizationMode: result.authorizationMode || pageState.authorizationMode,
+            authorizationProfile: result.authorizationProfile || pageState.authorizationProfile,
             signal: controller.signal,
             rateAware: true,
             onRateWait: info => {
@@ -1552,7 +1694,14 @@ export function createReloginController({
               renderRows();
             }
           });
-          if (response?.status === "challenge_required") response = await runChallenge(reloginCandidate, response, controller, generation, result.authorizationMode || pageState.authorizationMode);
+          if (response?.status === "challenge_required") response = await runChallenge(
+            reloginCandidate,
+            response,
+            controller,
+            generation,
+            result.authorizationMode || pageState.authorizationMode,
+            result.authorizationProfile || pageState.authorizationProfile
+          );
           recoveryResponse = response;
           return response;
         },
@@ -1945,10 +2094,10 @@ export function createReloginController({
     pageState.exportFormat = NATIVE_OAUTH_FORMAT;
     pageState.mode = AUTO_LOGIN_MODE;
     pageState.authorizationMode = "oauth";
+    pageState.authorizationProfile = "codex";
     pageState.promotionChecking = false;
     pageState.promotionPrevious.clear();
     pageState.promotionFilters = { status: "", offer: "" };
-    pageState.concurrency = 1;
     pageState.probeConcurrency = 1;
     if (elements.reloginProbeModel) {
       elements.reloginProbeModel.value = DEFAULT_PROBE_MODEL;
@@ -2026,7 +2175,7 @@ export function createReloginController({
     lifecycle.listen(elements.stopRelogin, "click", cancelAll);
     lifecycle.listen(elements.stopProbeRelogin, "click", cancelAll);
     lifecycle.listen(elements.reloginConcurrency, "change", () => {
-      if (!busy()) readConcurrency("relogin");
+      if (!busy() && readConcurrency("relogin") !== null) renderRows();
     });
     lifecycle.listen(elements.reloginProbeConcurrency, "change", () => {
       if (!busy()) readConcurrency("probe");
@@ -2075,6 +2224,8 @@ export function createReloginController({
           updateCandidateCode(candidate.uid, "mfaCode", code, true);
           notify("已填入当前 2FA 验证码");
         }
+      } else if (["submit-email-code", "submit-phone-challenge"].includes(type)) {
+        submitInlineChallenge(candidate);
       } else if (type === "download") downloadResult(pageState.results.get(candidate.uid));
       else if (type === "probe" && !busy()) runProbe([candidate]);
       else if (type === "promotions" && !busy()) checkPromotion(candidate);
@@ -2096,6 +2247,13 @@ export function createReloginController({
       }
       const field = event.target.closest("[data-relogin-code-field]");
       if (field && !busy()) updateCandidateCode(field.dataset.uid, field.dataset.reloginCodeField, field.value, true);
+      const challengeField = event.target.closest("[data-relogin-challenge-field]");
+      if (challengeField) updateChallengeInput(
+        challengeField.dataset.uid,
+        challengeField.dataset.reloginChallengeField,
+        challengeField.value,
+        true
+      );
       const workspace = event.target.closest("[data-relogin-workspace]");
       if (workspace && !busy()) {
         const uid = workspace.dataset.reloginWorkspace;
@@ -2110,10 +2268,34 @@ export function createReloginController({
     });
     lifecycle.listen(elements.reloginRows, "input", event => {
       const field = event.target.closest("[data-relogin-code-field]");
-      if (!field || busy()) return;
-      const value = String(field.value || "").replace(/\D/g, "").slice(0, 6);
-      if (field.value !== value) field.value = value;
-      updateCandidateCode(field.dataset.uid, field.dataset.reloginCodeField, value);
+      if (field && !busy()) {
+        const value = String(field.value || "").replace(/\D/g, "").slice(0, 6);
+        if (field.value !== value) field.value = value;
+        updateCandidateCode(field.dataset.uid, field.dataset.reloginCodeField, value);
+        return;
+      }
+      const challengeField = event.target.closest("[data-relogin-challenge-field]");
+      if (!challengeField) return;
+      const fieldName = challengeField.dataset.reloginChallengeField;
+      const challengeValue = fieldName === "phoneNumber"
+        ? String(challengeField.value || "").slice(0, 32)
+        : String(challengeField.value || "").replace(/\D/g, "").slice(0, fieldName === "emailCode" ? 6 : 8);
+      if (challengeField.value !== challengeValue) challengeField.value = challengeValue;
+      updateChallengeInput(challengeField.dataset.uid, fieldName, challengeValue);
+      const submit = challengeField.closest(".relogin-challenge-editor")?.querySelector("[data-relogin-action]");
+      if (submit && fieldName !== "phoneNumber") {
+        submit.disabled = fieldName === "emailCode"
+          ? challengeValue.length !== 6
+          : challengeValue.length < 4 || challengeValue.length > 8;
+      }
+    });
+    lifecycle.listen(elements.reloginRows, "keydown", event => {
+      if (event.key !== "Enter") return;
+      const field = event.target.closest("[data-relogin-challenge-field]");
+      if (!field) return;
+      event.preventDefault();
+      const candidate = pageState.candidates.find(item => item.uid === field.dataset.uid);
+      if (candidate) submitInlineChallenge(candidate);
     });
     lifecycle.listen(elements.reloginExportFormat, "change", event => {
       pageState.exportFormat = event.target.value;
@@ -2167,15 +2349,24 @@ export function createReloginController({
     const limit = resolveConcurrencyLimit(getAccessSnapshot(), operation);
     const message = value === null
       ? "并发数必须是大于等于 1 的整数"
-      : limit && value > limit ? `当前工作区并发上限为 ${limit}，请调低后重试` : "";
+      : !isLogin && limit && value > limit
+        ? `当前工作区并发上限为 ${limit}，请调低后重试`
+        : "";
     control.setCustomValidity(message);
     if (message) {
       notify(message, "danger");
       control.reportValidity();
       return null;
     }
+    const previous = pageState[key];
     pageState[key] = value;
-    return value;
+    if (isLogin && value !== previous && !writeReloginConcurrencyPreference(value)) {
+      if (!concurrencyPreferenceWarningShown) {
+        concurrencyPreferenceWarningShown = true;
+        notify("当前并发值已生效，但浏览器未能保存本地偏好", "warn");
+      }
+    }
+    return isLogin ? clampReloginConcurrency(value, limit) : value;
   }
 
   bind();

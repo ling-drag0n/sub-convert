@@ -1,15 +1,16 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { createRunOutputPath } from "../../job-output.mjs";
 import { createJobFactory } from "./job-factory.mjs";
 import { createJobQueue } from "./job-queue.mjs";
 import { createJobCommands } from "./job-commands.mjs";
 import { createAuxiliaryJobs } from "./auxiliary-jobs.mjs";
 import { createJobExecution } from "./job-execution.mjs";
 import {
-  beginAuthorizationAutomationAttempt, canAddPassword, canForceRelogin, canSetupTotp,
+  appendJobLog, beginAuthorizationAutomationAttempt, canAddPassword, canForceRelogin, canSetupTotp,
   httpError, isActive, newSmsState, normalizeProxyUrl, sanitizeJob,
 } from "../domain/job-policy.mjs";
-import { occupiesActiveSlot, isTerminalStatus, touchJob } from "../domain/job-state.mjs";
+import { isJobIdle, markJobProgress, occupiesActiveSlot, isTerminalStatus, touchJob } from "../domain/job-state.mjs";
 import { publicJob } from "../domain/job-view.mjs";
 import { moduleForMode } from "../../../shared/access-contract.mjs";
 import { isEmail } from "./input-parser.mjs";
@@ -18,6 +19,13 @@ import { createIntegrationSettings } from "./integration-settings.mjs";
 import { validMailUrl } from "../domain/mail-config.mjs";
 import { assertJobMailIntegration } from "../domain/integration-policy.mjs";
 import { normalizeAuthorizationMode } from "../../../shared/authorization-mode.mjs";
+import {
+  assertAuthorizationProfileMutable,
+  assertSIWCSessionRequired,
+  authorizationProfileFrom,
+  normalizeAuthorizationProfile,
+} from "../../../shared/authorization-profile.mjs";
+import { normalizeSIWCCallbackSession } from "../../../shared/siwc-contract.mjs";
 import { selectOAuthWorkspace } from "../../oauth-workspaces.mjs";
 import { normalizePromotionFilters } from "../../../shared/promotion-contract.mjs";
 import {
@@ -40,6 +48,13 @@ export function createJobService({
   let closePromise;
   const pending = new Set();
   const queueReservations = new Map();
+  function hasSavedMailbox(job) {
+    if (typeof mail?.hasMailbox === "function") return mail.hasMailbox(job);
+    return Boolean(job?.mailApiUrl || job?.mailIntegration?.config?.url);
+  }
+  const configuredIdleTimeoutMs = Number(config.jobIdleTimeoutMs);
+  const idleTimeoutMs = Number.isFinite(configuredIdleTimeoutMs) && configuredIdleTimeoutMs > 0
+    ? configuredIdleTimeoutMs : 300_000;
   const withLock = (email, operation) => {
     const promise = locks.run(email, operation);
     pending.add(promise);
@@ -116,12 +131,14 @@ export function createJobService({
     const cached = jobs.get(String(id));
     return assertOwn(cached || await persistence.get(String(id), principal.kind === "admin" ? "*" : scope), principal);
   }
-  async function find(email, principal) {
+  async function find(email, principal, authorizationProfile = "codex") {
     const scope = scopeOf(principal);
     const key = String(email || "").toLowerCase();
+    const profile = normalizeAuthorizationProfile(authorizationProfile);
     const cached = [...jobs.values()].find((job) => !job.deleted && !job.pendingCreation
-      && job.scope === scope && job.email.toLowerCase() === key);
-    return cached || await persistence.find(key, scope);
+      && job.scope === scope && job.email.toLowerCase() === key
+      && normalizeAuthorizationProfile(job.authorizationProfile) === profile);
+    return cached || await persistence.find(key, scope, profile);
   }
   async function resolve(ids, principal) {
     scopeOf(principal);
@@ -137,18 +154,43 @@ export function createJobService({
     return selected;
   }
   function present(job) {
-    const position = job.status !== "queued" ? 0 : [...jobs.values()]
-      .filter((item) => item.status === "queued" && item.scope === job.scope && !item.deleted && !item.pendingCreation)
-      .sort((left, right) => String(left.queuedAt || left.createdAt).localeCompare(String(right.queuedAt || right.createdAt)))
-      .findIndex((item) => item.id === job.id) + 1;
-    return publicJob(job, position);
+    return presentMany([job])[0];
+  }
+  function presentMany(selected) {
+    const positions = queuePositionsFor(selected);
+    return selected.map((job) => publicJob(job, positions.get(job.id) || 0));
+  }
+  function queuePositionsFor(selected) {
+    const scopes = new Set(selected.filter((job) => job?.status === "queued").map((job) => job.scope));
+    const positions = new Map();
+    if (!scopes.size) return positions;
+    const byScope = new Map();
+    for (const item of jobs.values()) {
+      if (item.status !== "queued" || item.deleted || item.pendingCreation || !scopes.has(item.scope)) continue;
+      const list = byScope.get(item.scope) || [];
+      list.push(item);
+      byScope.set(item.scope, list);
+    }
+    for (const list of byScope.values()) {
+      list.sort((left, right) => String(left.queuedAt || left.createdAt)
+        .localeCompare(String(right.queuedAt || right.createdAt)));
+      list.forEach((item, index) => positions.set(item.id, index + 1));
+    }
+    return positions;
   }
   async function query(page, emails, principal, global = false, options = {}) {
     assertOpen();
     const result = await persistence.query(
       scopeOf(principal, global), page, emails ? normalizeEmails(emails) : null, options,
     );
-    return { ...result, jobs: result.jobs.map((job) => jobs.has(job.id) ? present(jobs.get(job.id)) : job) };
+    // 位置索引只在本次响应内复用，避免每行排序，也不跨请求缓存可变队列。
+    const cached = result.jobs.map((job) => jobs.get(job.id));
+    const queuePositions = queuePositionsFor(cached);
+    return {
+      ...result,
+      jobs: result.jobs.map((job, index) => cached[index]
+        ? publicJob(cached[index], queuePositions.get(job.id) || 0) : job),
+    };
   }
   function queryWorkspace({ page, emails, search = "", sortBy, sortDir, ...filters }, principal) {
     if (typeof search !== "string" || search.length > 254 || search.includes("\0")) {
@@ -164,7 +206,9 @@ export function createJobService({
   function queryAdmin(input, principal) {
     access.requireAdmin(principal);
     const options = normalizeAdminJobQuery(input);
-    return query(options.page, options.email ? [options.email] : null, principal, true, options);
+    return query(options.page, options.email ? [options.email] : null, principal, true, {
+      ...options, adminSort: true,
+    });
   }
   function selection(cursor, emails, principal, global = false, options = {}) {
     assertOpen();
@@ -173,11 +217,16 @@ export function createJobService({
   }
   function checkCapacity(principal) {
     const { limits } = access.getSettings();
-    const queued = [...jobs.values()].filter((job) => !job.deleted && !job.pendingCreation && job.status === "queued");
-    const own = queued.filter((job) => job.scope === principal.scope).length;
+    let queued = 0;
+    let own = 0;
+    for (const job of jobs.values()) {
+      if (job.deleted || job.pendingCreation || job.status !== "queued") continue;
+      queued += 1;
+      if (job.scope === principal.scope) own += 1;
+    }
     const ownLimit = principal.kind === "guest" ? limits.guestQueue : limits.keyQueue;
     const reserved = [...queueReservations.values()].reduce((sum, value) => sum + value, 0);
-    if (queued.length + reserved >= limits.queue || own + (queueReservations.get(principal.scope) || 0) >= ownLimit) {
+    if (queued + reserved >= limits.queue || own + (queueReservations.get(principal.scope) || 0) >= ownLimit) {
       throw Object.assign(httpError(429, "任务队列已满，请稍后重试"), { retryAfter: 2 });
     }
   }
@@ -194,6 +243,8 @@ export function createJobService({
   async function create(body, principal, selectedMail) {
     assertOpen();
     access.require(principal, "authorization");
+    const authorizationProfile = authorizationProfileFrom(body);
+    assertSIWCSessionRequired(authorizationProfile);
     const mailIntegration = selectedMail || integrations.mail(body.integrations?.mail, principal);
     const email = String(body.email || "").trim().toLowerCase();
     const hasAuthorizationMode = Object.hasOwn(body, "authorizationMode")
@@ -213,7 +264,7 @@ export function createJobService({
     return withLock(email, async () => {
       assertOpen();
       await access.checkScope(principal.scope, "authorization");
-      const existing = await find(email, principal);
+      const existing = await find(email, principal, authorizationProfile);
       if (existing) {
         const existingMode = normalizeAuthorizationMode(existing.authorizationMode);
         const effectiveMode = requestedAuthorizationMode || existingMode;
@@ -244,6 +295,7 @@ export function createJobService({
         return reserveQueue(principal, async () => ({
           job: present(await factory.create(email, credentials, proxy, principal, mailIntegration, {
             authorizationMode,
+            authorizationProfile,
             requestedWorkspaceId: body.requestedWorkspaceId,
           })), created: true, updated: false,
         }));
@@ -252,6 +304,8 @@ export function createJobService({
   }
   async function createBatch(body, principal) {
     access.require(principal, "authorization");
+    const authorizationProfile = authorizationProfileFrom(body);
+    assertSIWCSessionRequired(authorizationProfile);
     const mailIntegration = integrations.mail(body.integrations?.mail, principal);
     const entries = input.parseBatchEntries(body.text, mailIntegration.config);
     const results = await mapBounded(entries, (entry) => create({
@@ -261,6 +315,8 @@ export function createJobService({
         : Object.hasOwn(body, "authorization_mode")
           ? { authorization_mode: body.authorization_mode }
           : {}),
+      // 批量拆条前完成三种别名归一化，单条调用只接收规范键，避免漏传 oauth_profile。
+      authorizationProfile,
       ...(Object.hasOwn(body, "proxyUrl") ? { proxyUrl: body.proxyUrl } : {}),
     }, principal, mailIntegration));
     return {
@@ -379,9 +435,14 @@ export function createJobService({
             continuesCheckpoint ? job.environmentProxyTemplate : proxy,
             continuesCheckpoint ? {} : access.getSettings().integrations,
           );
-          if (body.integrations?.mail !== undefined) {
-            const selectedMail = integrations.mail(body.integrations.mail, principal);
-            if (!continuesCheckpoint) options.mailIntegration = selectedMail;
+          // 任务已保存自己的取件地址时，重试/重登沿用该地址；重新授权
+          // 页面携带的默认集成不能把自动收码降级为手动输入。显式传入
+          // mailApiUrl 才表示用户要替换任务级取件地址。
+          options.preserveMailIntegration = Boolean(
+            hasSavedMailbox(job) && !Object.hasOwn(body, "mailApiUrl"),
+          );
+          if (body.integrations?.mail !== undefined && !options.preserveMailIntegration) {
+            options.mailIntegration = integrations.mail(body.integrations.mail, principal);
           }
           assertJobMailIntegration(job, options.mailIntegration);
         }
@@ -404,7 +465,10 @@ export function createJobService({
         case "setup-2fa": await auxiliary.startTotp(job, options); break;
         case "add-password": await auxiliary.startPassword(job, options); break;
         case "input": await commands.submitLocked(job, body); break;
-        case "cancel": await commands.cancel(job, cancellation); break;
+        case "cancel":
+          await commands.cancel(job, cancellation);
+          await execution.discardRunOutput(job);
+          break;
         case "sms-number": {
           const profile = integrations.sms(body.integrations?.sms, principal);
           await sms.acquire(job, profile.providerId, profile.config, { source: profile.source });
@@ -437,7 +501,7 @@ export function createJobService({
     }
     const operated = await mapBounded(eligible, (job) => operate(job,
       action === "reauthorize" ? job.status === "completed" ? "regenerate" : "retry" : action, body, principal));
-    return { jobs: operated.map(present), started: operated.length, skipped: selected.length - eligible.length };
+    return { jobs: presentMany(operated), started: operated.length, skipped: selected.length - eligible.length };
   }
   async function manageBatch(action, ids, principal) {
     access.requireAdmin(principal);
@@ -477,8 +541,10 @@ export function createJobService({
       .filter((job) => !job.deleted && !job.pendingCreation && predicate(job))
       .map((job) => ({ job, cancellation: requestCancellation(job) }))
       .filter(({ cancellation }) => cancellation);
-    await mapBounded(selected, ({ job, cancellation }) =>
-      withLock(job.email, () => commands.cancel(job, cancellation)));
+    await mapBounded(selected, ({ job, cancellation }) => withLock(job.email, async () => {
+      await commands.cancel(job, cancellation);
+      await execution.discardRunOutput(job);
+    }));
     return selected.length;
   }
   async function cancelAll(principal) {
@@ -523,21 +589,78 @@ export function createJobService({
       ...(job.status === "totp_setup_otp" ? { totpSecret: job.totpSetupSecret, otpauthUri: job.totpSetupUri } : {}),
     };
   }
+  function interruptIdleJobs() {
+    if (isClosing()) return;
+    for (const job of jobs.values()) {
+      if (job.pendingCreation || job.deleted || !occupiesActiveSlot(job)
+        || ["canceling", "finalizing"].includes(job.status)) continue;
+      // 升级前的运行快照首次巡检从当前时刻起算，不拿日志更新时间续命。
+      if (!Number.isFinite(Date.parse(job.lastProgressAt || ""))) markJobProgress(job);
+      if (!isJobIdle(job, idleTimeoutMs)) continue;
+      const message = `任务连续 ${Math.ceil(idleTimeoutMs / 1_000)} 秒没有有效进展，等待超时；可以重新授权重试`;
+      const cancellation = commands.requestCancel(job, { reason: "idle_timeout", message });
+      appendJobLog(job, `[idle-timeout] ${message}。\n`);
+      const isCurrentCancellation = () => !job.deleted
+        && job.operationId === cancellation.operationId && job.runId === cancellation.runId;
+      // 先终止进程再等邮箱锁；锁内的上游请求不能让超时进程继续运行。
+      let finalizingCancellation = false;
+      const operation = execution.stop(job, { reason: "idle_timeout" })
+        .then(() => withLock(job.email, async () => {
+          if (!isCurrentCancellation()) return;
+          finalizingCancellation = true;
+          await commands.cancel(job, cancellation);
+        }))
+        .catch(async (error) => {
+          const finalizingCurrent = finalizingCancellation && !job.deleted
+            && job.operationId === cancellation.operationId && job.runId === null;
+          if (!isCurrentCancellation() && !finalizingCurrent) return;
+          const auxiliaryFinalization = finalizingCancellation
+            && ["totp_setup", "password_add"].includes(cancellation.mode);
+          const failure = `等待超时后的清理或保存失败：${error.message}`;
+          if (auxiliaryFinalization) {
+            job.status = "finalizing";
+            job.runMode = cancellation.mode;
+            job.prompt = "超时收尾保存失败，恢复材料已保留，请重启服务恢复";
+          } else job.prompt = finalizingCancellation
+            ? "等待超时，取消状态保存失败，请检查存储后重试"
+            : "等待超时，后台进程清理失败，请重试取消";
+          job.lastError = failure;
+          appendJobLog(job, `[idle-timeout] ${failure}\n`);
+          touchJob(job);
+          await persistence.saveMetadata(job).catch(() => {});
+        })
+        .finally(schedule);
+      pending.add(operation);
+      void operation.finally(() => pending.delete(operation)).catch(() => {});
+    }
+  }
   async function reconcile() {
+    // 权限巡检即使还在等待 IO，也不能阻止下一秒检查其它任务的闲置时限。
+    interruptIdleJobs();
     if (sweepFlight) return sweepFlight;
     sweepFlight = (async () => {
+      // 只在本轮巡检合并相同工作区/模块读取；启动和输入提交仍独立复核权限。
+      const permissions = new Map();
+      const checkPermission = (scope, module) => {
+        if (!permissions.has(scope)) permissions.set(scope, new Map());
+        const modules = permissions.get(scope);
+        if (!modules.has(module)) {
+          modules.set(module, Promise.resolve().then(() => access.checkScope(scope, module)));
+        }
+        return modules.get(module);
+      };
       for (const job of [...jobs.values()]) {
         if (job.pendingCreation || job.deleted) continue;
         if (isActive(job.status) || execution.hasRun(job)) {
           if (job.smsClient) {
-            try { await access.checkScope(job.scope, "sms"); }
+            try { await checkPermission(job.scope, "sms"); }
             catch {
               sms.stop(job);
               sms.release(job, "idle");
               await persistence.saveMetadata(job);
             }
           }
-          try { await access.checkScope(job.scope, moduleForMode(job.runMode || job.queuedMode)); }
+          try { await checkPermission(job.scope, moduleForMode(job.runMode || job.queuedMode)); }
           catch {
             const cancellation = requestCancellation(job);
             if (cancellation) await withLock(job.email, () => commands.cancel(job, cancellation));
@@ -554,7 +677,8 @@ export function createJobService({
   function forPrincipal(principal) {
     scopeOf(principal);
     return {
-      get: (id) => get(id, principal), find: (email) => find(email, principal),
+      get: (id) => get(id, principal), find: (email, authorizationProfile) =>
+        find(email, principal, authorizationProfile),
       resolveForUpload: (ids) => resolveForUpload(ids, principal), present,
       query: (options) => queryWorkspace(options, principal),
       queryAdmin: (options) => queryAdmin(options, principal),
@@ -578,6 +702,15 @@ export function createJobService({
     startStudio: (email, credentials, principal, options = {}) => withLock(email, async () => {
       assertOpen();
       access.require(principal, "authorization");
+      const authorizationProfile = authorizationProfileFrom(options);
+      let siwcSession = null;
+      if (authorizationProfile === "siwc") {
+        if (options.resultMode !== "callback" || options.authorizationMode === "web"
+          || options.authorization_mode === "web") {
+          throw Object.assign(httpError(400, "SIWC 仅支持 OAuth callback 结果"), { code: "siwc_result_mode_invalid" });
+        }
+        siwcSession = normalizeSIWCCallbackSession(options.siwcSession);
+      }
       await access.assertFingerprintConfiguration();
       await access.checkScope(principal.scope, "authorization");
       const proxy = normalizeProxyUrl(options.proxyUrl);
@@ -588,10 +721,25 @@ export function createJobService({
         : null;
       const authorizationMode = requestedAuthorizationMode || "oauth";
       const requestedWorkspaceId = String(options.requestedWorkspaceId || "").trim();
-      const mailIntegration = integrations.mail(options.integrations?.mail, principal);
       resolveAuthorizationProxyPool(proxy, access.getSettings().integrations);
-      const existing = await find(email, principal);
+      const existing = await find(email, principal, authorizationProfile);
+      // 已有取件地址时，Studio 重登不需要解析调用方当前的默认邮件集成；
+      // 这样配置失效或发生变化也不会破坏任务自身的自动收码链路。
+      const preserveMailIntegration = Boolean(
+        existing && hasSavedMailbox(existing) && !Object.hasOwn(credentials, "mailApiUrl"),
+      );
+      const mailIntegration = preserveMailIntegration
+        ? existing.mailIntegration
+        : integrations.mail(options.integrations?.mail, principal);
       if (existing) {
+        if (siwcSession && existing.siwcSession?.session_id === siwcSession.session_id) {
+          if (existing.siwcSession.authorization_url !== siwcSession.authorization_url
+            || existing.siwcSession.redirect_uri !== siwcSession.redirect_uri) {
+            throw Object.assign(httpError(409, "SIWC 同一事务参数不一致"), { code: "siwc_session_mismatch" });
+          }
+          // 远程读取重试复用同一操作，不重复密码/TOTP，也不重放授权码。
+          return existing;
+        }
         if (!isTerminalStatus(existing.status)) {
           throw Object.assign(httpError(409, "同一邮箱已有任务正在进行"), {
             code: "external_busy",
@@ -605,7 +753,33 @@ export function createJobService({
           jobs.set(existing.id, existing);
           if (modeChanged) switchAuthorizationMode(existing, effectiveMode);
           if (requestedWorkspaceId) existing.requestedWorkspaceId = requestedWorkspaceId;
-          await commands.updateCredentials(existing, credentials, { hasProxyUpdate: true, proxyUrl: proxy, mailIntegration });
+          if (siwcSession) {
+            existing.siwcSession = siwcSession;
+            existing.resultMode = "callback";
+            existing.siwcCallbackResult = null;
+            existing.siwcCallbackOperationId = null;
+          }
+          // Studio 重登未传 `inbox_url` 时沿用任务已保存的取件地址和 POST 请求体；
+          // 只有显式传入新的地址才替换，避免 TOTP/密码重登把自动收码降级为手动输入。
+          const nextCredentials = Object.hasOwn(credentials, "mailApiUrl")
+            ? {
+              ...credentials,
+              mailRequestBody: typeof credentials.mailRequestBody === "string"
+                ? credentials.mailRequestBody : "",
+            }
+            : {
+              ...credentials,
+              mailApiUrl: existing.mailApiUrl,
+              mailRequestBody: existing.mailRequestBody,
+            };
+          await commands.updateCredentials(existing, nextCredentials, {
+            hasProxyUpdate: true,
+            proxyUrl: proxy,
+            mailIntegration,
+            // SIWC 重登只复用任务自己的收件箱；显式更换邮箱地址仍由
+            // nextCredentials.mailApiUrl 更新，但不替换任务的请求方法/请求头。
+             preserveMailIntegration,
+          });
           await commands.relogin(existing);
         });
         return existing;
@@ -614,6 +788,8 @@ export function createJobService({
         return reserveQueue(principal, () =>
           factory.create(email, credentials, proxy, principal, mailIntegration, {
             authorizationMode,
+            authorizationProfile,
+            ...(siwcSession ? { siwcSession } : {}),
             ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
           }));
       });
@@ -621,11 +797,15 @@ export function createJobService({
     startWorkspace: async (jobId, workspaceId, principal, options = {}) => {
       assertOpen();
       access.require(principal, "authorization");
+      const requestedAuthorizationProfile = authorizationProfileFrom(options);
+      assertAuthorizationProfileMutable(requestedAuthorizationProfile);
       await access.assertFingerprintConfiguration();
       await access.checkScope(principal.scope, "authorization");
       const requestedWorkspaceId = String(workspaceId || "").trim();
       if (!requestedWorkspaceId) throw httpError(400, "workspace_id 不能为空");
       let job = await get(jobId, principal);
+      const jobAuthorizationProfile = normalizeAuthorizationProfile(job.authorizationProfile);
+      assertAuthorizationProfileMutable(jobAuthorizationProfile);
       const requestedAuthorizationMode = Object.hasOwn(options, "authorizationMode")
         || Object.hasOwn(options, "authorization_mode")
         ? normalizeAuthorizationMode(options.authorizationMode ?? options.authorization_mode)
@@ -713,15 +893,33 @@ export function createJobService({
         await sweepFlight?.catch(() => {});
         // 已接受的创建事务先结束，再取消；防止关机后才提交的新排队任务漏过清理。
         while (pending.size) await Promise.allSettled([...pending]);
+        // 先让执行器 drain 已退出的 SIWC callback 收尾。显式取消/撤权
+        // 仍在执行器关闭后由当前 operation fence，不能复活旧结果。
+        let executionCloseError = null;
+        try {
+          await execution.close();
+        } catch (error) {
+          executionCloseError = error;
+        }
         // 已退出且只待确认元数据的授权不按“用户取消”处理；保留登记的 run
-        // 与不可变结果，下一次启动恢复。显式取消/撤权仍走正常取消路径。
-        try { await cancelMatching((job) => !(job.status === "finalizing"
-          && job.runOutputSaved && job.runId && !job.child
-          && ["full", "refresh"].includes(job.runMode))); }
+        // 与不可变结果，下一次启动恢复。
+        const preservedSIWCCandidates = [...jobs.values()]
+          .filter(isPreservedSIWCCandidate);
+        try {
+          await cancelMatching((job) => !(
+            job.status === "finalizing"
+            && job.runOutputSaved && job.runId && !job.child
+            && ["full", "refresh"].includes(job.runMode)
+          ));
+          // saveError 已保留合法候选，但第一次写入失败；关闭前重试原样登记，
+          // 让下一次启动只恢复这一个 run/operation。
+          await Promise.all(preservedSIWCCandidates.map((job) => persistence.saveMetadata(job)));
+        }
         finally {
-          await Promise.all([execution.close(), mail.close(), sms.close(), queue.close()]);
+          await Promise.all([mail.close(), sms.close(), queue.close()]);
           while (pending.size) await Promise.allSettled([...pending]);
         }
+        if (executionCloseError) throw executionCloseError;
       })();
       return closePromise;
     },
@@ -740,6 +938,18 @@ export function createJobService({
       ? "chatgpt-web-session.json"
       : "sub2api-import-oauth.json");
     return true;
+  }
+
+  function isPreservedSIWCCandidate(job) {
+    return normalizeAuthorizationProfile(job?.authorizationProfile) === "siwc"
+      && job.status === "finalizing"
+      && job.runOutputSaved === true
+      && Boolean(job.runId)
+      && !job.child
+      && job.runMode === "full"
+      && job.runOutputPath === createRunOutputPath(job.outputPath, job.runId)
+      && job.siwcStatus === "callback_ready"
+      && job.siwcCallbackOperationId === job.operationId;
   }
 }
 

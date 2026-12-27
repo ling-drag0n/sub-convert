@@ -7,6 +7,8 @@ export function selectionJob(job) {
   return {
     id: job.id, email: job.email, status: job.status,
     authorizationMode: job.authorizationMode || "oauth",
+    authorizationProfile: job.authorizationProfile || "codex",
+    ...(job.authorizationProfile === "siwc" ? { siwcStatus: job.siwcStatus || null } : {}),
     resultAuthorizationMode: job.resultAuthorizationMode || null,
     canDownload: Boolean(job.resultSaved),
     canCheckPromotions: canCheckPromotions(job),
@@ -23,6 +25,7 @@ export function selectionJob(job) {
 export function publicJob(job, queuePosition = 0) {
   const repair = getAutoRepairEligibility(job);
   const promotion = promotionForJob(job);
+  const autoEmailOtp = Boolean(job.mailApiUrl || job.autoEmailOtp || job.mailIntegration?.config?.url);
   return {
     ...selectionJob(job),
     promotion,
@@ -33,11 +36,14 @@ export function publicJob(job, queuePosition = 0) {
     lastOperationType: job.lastOperationType || "initial_authorization",
     completedAt: job.completedAt,
     lastError: sanitizeJob(job, job.lastError),
-    loginMode: job.loginMode || ((job.mailApiUrl || job.autoEmailOtp) ? "email_otp" : "manual"),
+    loginMode: job.loginMode || (autoEmailOtp ? "email_otp" : "manual"),
     hasPassword: Boolean(job.password || job.hasPasswordCredential),
     hasMailRequestBody: Boolean(job.mailRequestBody),
-    hasTotpKey: Boolean(job.totpSecret || job.hasTotpCredential), autoEmailOtp: Boolean(job.mailApiUrl || job.autoEmailOtp),
+    hasTotpKey: Boolean(job.totpSecret || job.hasTotpCredential), autoEmailOtp,
     mailStatus: job.mailStatus, mailApiError: sanitizeJob(job, job.mailApiError),
+    mailPollAttempts: Number.isInteger(job.mailPollAttempts) ? job.mailPollAttempts : 0,
+    mailPollStartedAt: job.mailPollStartedAt || null,
+    mailLastCheckedAt: job.mailLastCheckedAt || null,
     currentPhone: job.currentPhone, phoneError: sanitizeJob(job, job.phoneError),
     totpSetupError: sanitizeJob(job, job.totpSetupError) || null,
     passwordAddError: sanitizeJob(job, job.passwordAddError) || null,

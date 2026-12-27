@@ -21,6 +21,13 @@ export function createJobRecordStore({
 
   const sortColumns = new Map([
     ["email", "email"],
+    ["source", `CASE
+      WHEN scope LIKE 'admin:%' THEN '管理员'
+      WHEN scope LIKE 'guest:%' THEN '访客'
+      WHEN scope LIKE 'key:%' THEN COALESCE(
+        (SELECT NULLIF(name, '') FROM access_keys WHERE id=SUBSTR(app_jobs.scope, 5)), 'Key 工作区')
+      ELSE 'Key 工作区'
+    END`],
     ["status", "status"],
     ["prompt", "COALESCE(view ->> 'prompt', '')"],
     ["createdAt", "created_at"],
@@ -29,13 +36,21 @@ export function createJobRecordStore({
       : "COALESCE(NULLIF(view ->> 'lastOperationAt', '')::timestamptz, created_at)"],
   ]);
 
-  function orderClause({ sortBy, sortDir }) {
+  function orderClause({ sortBy, sortDir, adminSort = false }) {
     if (sortBy === undefined && sortDir === undefined) return "updated_at DESC, id DESC";
-    const column = sortColumns.get(sortBy);
+    const column = sortBy === "prompt" && adminSort
+      ? "COALESCE(NULLIF(view ->> 'lastError', ''), NULLIF(view ->> 'prompt', ''), '')"
+      : sortColumns.get(sortBy);
     if (!column || !["asc", "desc"].includes(sortDir)) {
       throw Object.assign(new Error("任务排序字段或方向无效"), { status: 400 });
     }
-    return `${column} ${sortDir === "asc" ? "ASC" : "DESC"}, id DESC`;
+    // 显式文本排序采用确定性字符顺序，避免 PG 的系统区域设置与 SQLite
+    // 默认二进制顺序不同，导致相同筛选在两种后端下出现不同的跨页结果。
+    const expression = database.kind === "postgres"
+      && ["email", "source", "status", "prompt"].includes(sortBy)
+      ? `(${column}) COLLATE "C"` : column;
+    const tieBreaker = database.kind === "postgres" ? 'id COLLATE "C" DESC' : "id DESC";
+    return `${expression} ${sortDir === "asc" ? "ASC" : "DESC"}, ${tieBreaker}`;
   }
 
   async function saveMetadata({
@@ -138,6 +153,18 @@ export function createJobRecordStore({
       [String(scope), String(email)],
     );
     return normalizeRow(result.rows[0]);
+  }
+
+  // app_jobs 以 id 为主键，业务层依据加密快照确认 profile；
+  // app_credentials 仍以 scope+email 共享账号登录资料，不存 OAuth grant。
+  async function findCandidates(scope, email) {
+    const result = await database.query(
+      `SELECT * FROM app_jobs
+        WHERE scope=$1 AND email=$2
+        ORDER BY updated_at DESC, id DESC`,
+      [String(scope), String(email)],
+    );
+    return result.rows.map(normalizeRow);
   }
 
   function baseFilterClause(scope, emails, options = {}) {
@@ -377,7 +404,8 @@ export function createJobRecordStore({
       await tx(`DELETE FROM app_jobs WHERE ${where}`, params);
       for (const row of rows.rows) {
         await tx(
-          "DELETE FROM app_credentials WHERE scope=$1 AND email=$2",
+          `DELETE FROM app_credentials WHERE scope=$1 AND email=$2
+             AND NOT EXISTS (SELECT 1 FROM app_jobs WHERE scope=$1 AND email=$2)`,
           [row.scope, row.email],
         );
       }
@@ -403,6 +431,7 @@ export function createJobRecordStore({
     get,
     snapshots,
     find,
+    findCandidates,
     query,
     selection,
     scanIds,

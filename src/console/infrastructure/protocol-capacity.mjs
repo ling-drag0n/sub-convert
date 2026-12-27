@@ -126,7 +126,7 @@ export function createProtocolCapacity({
     callback = null;
   }
 
-  function snapshot({ configuredLimit = options.configuredLimit, active = 0 } = {}) {
+  function snapshot({ configuredLimit = options.configuredLimit, active = 0, includeResources = true } = {}) {
     const configured = finiteNonNegative(configuredLimit, 0);
     const reserved = Math.max(0, finiteNonNegative(active, 0));
     const capacities = calculateCapacities(resources, Math.floor(reserved));
@@ -155,7 +155,7 @@ export function createProtocolCapacity({
       configuredLimit: configured,
       active: Math.floor(reserved),
       reason: reasons.join("+"),
-      resources: cloneJson({
+      ...(includeResources ? { resources: cloneJson({
         ...resources,
         capacities: {
           configured,
@@ -163,7 +163,7 @@ export function createProtocolCapacity({
           memory: capacities.memory,
           cpu: capacities.cpu,
         },
-      }),
+      }) } : {}),
       started,
       closed,
     };

@@ -47,6 +47,56 @@ test("邮件请求区分调用方取消和自身超时", { timeout: 5_000 }, asy
   }), /收码接口请求超时/);
 });
 
+test("基线后发现新邮件验证码会自动提交，不把旧验证码当成新验证码", { timeout: 5_000 }, async (t) => {
+  const requestedAt = Date.now();
+  const oldMessage = {
+    id: "old-message",
+    received_at: new Date(requestedAt - 60_000).toISOString(),
+    body: "OpenAI verification code: 111111",
+  };
+  const newMessage = {
+    id: "new-message",
+    received_at: new Date(requestedAt + 1_000).toISOString(),
+    body: "OpenAI security verification code: 654321",
+  };
+  let requests = 0;
+  let submitted;
+  const mail = createMailAutomation({
+    pollIntervalMs: 1,
+    timeoutMs: 1_000,
+    submitCode: async (...args) => { submitted = args; },
+    fetchForRequest: () => async () => {
+      requests += 1;
+      const messages = requests === 1 ? [oldMessage] : [oldMessage, newMessage];
+      return new Response(JSON.stringify({ messages }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  t.after(() => mail.close());
+  const job = {
+    status: "email_otp",
+    child: {},
+    mailApiUrl: "https://mail.fixture.test/inbox",
+    mailOtpRequestedAt: requestedAt,
+    mailPollRunning: false,
+    mailSeenCandidateKeys: new Set(),
+    mailCandidateCounts: new Map(),
+    mailIntegration: { source: "personal", config: {} },
+    logs: "",
+  };
+
+  await mail.baseline(job);
+  await mail.poll(job);
+
+  assert.ok(submitted, "应提交新邮件验证码");
+  assert.equal(submitted[0], job);
+  assert.equal(submitted[1].code, "654321");
+  assert.notEqual(submitted[1].code, "111111");
+  assert.equal(job.mailPollRunning, false);
+});
+
 test("关闭邮件服务会中断正在读取的基线请求", { timeout: 5_000 }, async (t) => {
   let requestArrived;
   const arrived = new Promise((resolve) => { requestArrived = resolve; });
@@ -246,6 +296,43 @@ test("个人 GET 配置在账号自带 URL 上附带个人请求头", { timeout:
   assert.equal(captured.url, "https://personal-mail.example.test/inbox");
   assert.equal(captured.options.method, "GET");
   assert.equal(captured.options.headers.authorization, "Bearer PERSONAL_GET");
+});
+
+test("hasMailbox 识别固定邮件集成 URL", async (t) => {
+  const mail = createMailAutomation({ submitCode: async () => {} });
+  t.after(() => mail.close());
+  assert.equal(mail.hasMailbox({
+    mailApiUrl: "",
+    mailIntegration: {
+      source: "personal",
+      config: { method: "GET", url: "https://mail.fixture.test/inbox", headers: {} },
+    },
+  }), true);
+});
+
+test("固定 GET 邮件集成使用配置 URL，不因账号未单独保存 URL 而失效", async (t) => {
+  let captured;
+  const mail = createMailAutomation({
+    submitCode: async () => {},
+    fetchForRequest: () => (url, options) => {
+      captured = { url, options };
+      return new Response(JSON.stringify({ messages: [] }), { status: 200 });
+    },
+  });
+  t.after(() => mail.close());
+  const job = {
+    mailApiUrl: "",
+    mailIntegration: {
+      source: "personal",
+      config: { method: "GET", url: "https://mail.fixture.test/inbox", headers: {} },
+    },
+    mailSeenCandidateKeys: new Set(),
+    logs: "",
+  };
+  await mail.baseline(job);
+  assert.equal(mail.hasMailbox(job), true);
+  assert.equal(captured.url, "https://mail.fixture.test/inbox");
+  assert.equal(captured.options.method, "GET");
 });
 
 test("后台 GET 配置未指定固定 URL 时不向账号 URL 泄漏请求头", { timeout: 5_000 }, async (t) => {

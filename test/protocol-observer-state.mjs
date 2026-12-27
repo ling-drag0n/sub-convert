@@ -37,6 +37,7 @@ function createFixture(overrides = {}) {
     persistence: { saveMetadata: async () => { calls.persistenceSaves += 1; } },
     mail: {
       poll: async () => { calls.mailPoll += 1; },
+      hasMailbox: (job) => Boolean(job.mailApiUrl || job.mailIntegration?.config?.url),
       stop: () => { calls.mailStop += 1; },
     },
     sms: {
@@ -150,6 +151,8 @@ test("新邮箱或手机提示后的普通日志不会重复触发收码轮询",
     mailApiUrl: "https://mail.fixture.test",
   });
   mail.observer.consume(mail.job, "Email OTP (r=resend, q=quit):");
+  assert.equal(mail.job.prompt, "正在自动获取邮箱验证码");
+  assert.match(mail.job.logs, /检测到已保存取件地址，开始自动获取本次新邮箱验证码/);
   const mailPolls = mail.calls.mailPoll;
   mail.observer.consume(mail.job, "普通 stdout 日志 1\n普通 stdout 日志 2\n");
   assert.equal(mail.calls.mailPoll, mailPolls);
@@ -163,6 +166,20 @@ test("新邮箱或手机提示后的普通日志不会重复触发收码轮询",
   const smsPolls = sms.calls.smsPoll;
   sms.observer.consume(sms.job, "普通 stderr 诊断 1\n普通 stderr 诊断 2\n", "stderr");
   assert.equal(sms.calls.smsPoll, smsPolls);
+});
+
+test("固定邮件集成提供 URL 时，即使任务没有单独 mailApiUrl 也自动轮询", () => {
+  const { observer, job, calls } = createFixture({
+    mailApiUrl: null,
+    mailIntegration: {
+      source: "personal",
+      config: { method: "GET", url: "https://mail.fixture.test/inbox", headers: {} },
+    },
+  });
+  observer.consume(job, "Email OTP (r=resend, q=quit):");
+  assert.equal(job.status, "email_otp");
+  assert.equal(job.prompt, "正在自动获取邮箱验证码");
+  assert.equal(calls.mailPoll, 1);
 });
 
 test("手动清空 parserTail 会丢弃旧的未完成半提示", () => {

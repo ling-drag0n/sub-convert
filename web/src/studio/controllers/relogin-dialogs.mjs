@@ -8,13 +8,9 @@ import {
   phoneChallengeMessage
 } from "../domain/relogin-input.mjs";
 
-function getDialogMethod(dialog) {
-  return dialog?.showModal ? "showModal" : "show";
-}
-
-function openDialog(dialog) {
+function openDialog(dialog, modal = true) {
   if (!dialog) return;
-  const method = getDialogMethod(dialog);
+  const method = modal && dialog.showModal ? "showModal" : "show";
   if (dialog.open) return;
   dialog[method]?.();
 }
@@ -134,9 +130,16 @@ export function createReloginDialogs({
     resolve?.(value);
   }
 
+  // 关闭弹窗不等于取消验证；挑战仍由重登行内控件接管，避免弹窗被遮挡时
+  // 只能重新发起整次登录。显式“取消登录”仍调用 closeEmailCodeDialog(null)。
+  function dismissEmailCodeDialog() {
+    elements.reloginEmailCodeDialog?.removeAttribute("open");
+    closeDialog(elements.reloginEmailCodeDialog);
+  }
+
   function showEmailCodeDialog(candidate, challenge) {
     assertActive();
-    if (phoneChallengePending) closePhoneDialog(null);
+    closePhoneDialog(null);
     closeEmailCodeDialog(null);
     setDialogOwner(candidate?.uid);
     const expiresIn = Math.max(1, Number(challenge?.expires_in) || 180);
@@ -146,13 +149,17 @@ export function createReloginDialogs({
     }
     if (elements.reloginEmailCodeDescription) {
       elements.reloginEmailCodeDescription.textContent =
-        ["oauth_required", "oauth_invalid_code"].includes(challenge?.reason)
+        challenge?.reason === "email_otp_timeout"
+          ? "自动取件在等待时限内没有发现本次新验证码。请输入最新验证码，或重新发送后再提交。"
+        : ["oauth_required", "oauth_invalid_code"].includes(challenge?.reason)
           ? "账号已进入 Codex OAuth 授权，服务要求追加邮箱验证。请输入本次新收到的 6 位邮箱验证码。"
           : "登录请求已触发验证码发送。请查看邮箱后输入刚收到的 6 位邮箱验证码。";
     }
     if (elements.reloginEmailCodeInput) elements.reloginEmailCodeInput.value = "";
     if (elements.reloginEmailCodeError) {
-      elements.reloginEmailCodeError.textContent = [
+      elements.reloginEmailCodeError.textContent = challenge?.reason === "email_otp_timeout"
+        ? (challenge.message || "自动获取邮箱验证码超时，请输入最新验证码")
+        : [
         "invalid_code",
         "oauth_invalid_code"
       ].includes(challenge?.reason)
@@ -175,7 +182,9 @@ export function createReloginDialogs({
     emailCodeClock = scope.interval(tick, 1000);
     return new Promise(resolve => {
       resolveEmailCode = resolve;
-      openDialog(elements.reloginEmailCodeDialog);
+      // 邮箱挑战同时保留表格内联输入；使用非模态 dialog，避免弹窗遮住
+      // 行内输入框，用户可按账号行或弹窗任一入口提交同一 challenge。
+      openDialog(elements.reloginEmailCodeDialog, false);
       queueMicrotask(() => elements.reloginEmailCodeInput?.focus());
     });
   }
@@ -220,6 +229,13 @@ export function createReloginDialogs({
     resolve?.(value);
   }
 
+  // 保留 resolvePhoneChallenge 和倒计时，让表格中的手机号/验证码控件可以
+  // 在弹窗关闭后继续提交同一个 challenge。
+  function dismissPhoneDialog() {
+    elements.reloginPhoneDialog?.removeAttribute("open");
+    closeDialog(elements.reloginPhoneDialog);
+  }
+
   function submitPhoneChallenge(value) {
     const resolve = resolvePhoneChallenge;
     if (!resolve || phoneChallengePending) return;
@@ -254,9 +270,18 @@ export function createReloginDialogs({
 
   function showPhoneDialog(candidate, challenge) {
     assertActive();
+    // 同一任务可能先经历邮箱验证再进入手机号绑定；原弹窗必须先关闭，
+    // 否则浏览器会把后续手机号弹窗压在旧邮箱弹窗后面。
+    closeEmailCodeDialog(null);
     const continuing = phoneChallengePending && dialogOwnerUid === candidate?.uid;
     const wasNumberStep = !elements.reloginPhoneNumberField.hidden;
-    closePhoneDialog(null);
+    if (continuing) {
+      clearPhoneCodeClock();
+      phoneChallengePending = false;
+      elements.reloginPhoneDialog?.removeAttribute("aria-busy");
+    } else {
+      closePhoneDialog(null);
+    }
     setDialogOwner(candidate?.uid);
     const type = String(challenge?.type || "phone_number").toLowerCase();
     const expiresIn = Math.max(1, Number(challenge?.expires_in) || 180);
@@ -301,7 +326,10 @@ export function createReloginDialogs({
       const repeatMessage = continuing && wasNumberStep === numberStep
         ? (numberStep ? "请核对手机号后重新提交" : "请核对手机验证码后重新提交") : "";
       elements.reloginPhoneError.textContent = numberStep && !phoneChannel
-        ? "当前没有可用的验证码发送方式" : phoneChallengeMessage(challenge) || repeatMessage;
+        ? "当前没有可用的验证码发送方式"
+        : String(challenge?.message || "").trim()
+          || phoneChallengeMessage(challenge)
+          || repeatMessage;
     }
     if (elements.submitReloginPhone) {
       // 空值和格式错误由表单明确提示，不静默禁用按钮或依赖某次 input 事件。
@@ -324,7 +352,8 @@ export function createReloginDialogs({
     phoneCodeClock = scope.interval(tick, 1000);
     return new Promise(resolve => {
       resolvePhoneChallenge = resolve;
-      openDialog(elements.reloginPhoneDialog);
+      // 手机号挑战同样允许在表格行内填写，弹窗只提供聚焦的快捷入口。
+      openDialog(elements.reloginPhoneDialog, false);
       queueMicrotask(() =>
         (numberStep
           ? elements.reloginPhoneNumberInput
@@ -382,7 +411,8 @@ export function createReloginDialogs({
       elements.probeRecoveryPasswordFields.hidden = false;
     }
     if (elements.probeRecoveryInboxField) {
-      elements.probeRecoveryInboxField.hidden = true;
+      // 密码 + 2FA 后也可能继续要求邮箱 OTP；收件箱不是邮箱登录方式专属字段。
+      elements.probeRecoveryInboxField.hidden = false;
     }
     onStatusChange?.("reauthorizing");
     const closeOnAbort = () => closeRecoveryDialog(null);
@@ -464,13 +494,42 @@ export function createReloginDialogs({
     submitPhoneChallenge(numberStep ? { phone_number: value, channel: phoneChannel } : { phone_code: value });
   }
 
+  function submitEmailCode(value) {
+    const code = normalizeVerificationCode(value);
+    if (!resolveEmailCode) return { ok: false, message: "当前没有等待中的邮箱验证码" };
+    if (!code) return { ok: false, message: "请输入 6 位邮箱验证码" };
+    closeEmailCodeDialog(code);
+    return { ok: true };
+  }
+
+  function submitPhoneFromRow(value) {
+    if (!resolvePhoneChallenge || phoneChallengePending || !value) {
+      return { ok: false, message: "当前没有等待中的手机号验证" };
+    }
+    const numberStep = !elements.reloginPhoneNumberField.hidden;
+    if (numberStep) {
+      const channel = String(value.channel || phoneChannel || "").toLowerCase();
+      if (PHONE_CHANNELS.includes(channel)) phoneChannel = channel;
+      if (!phoneChannel) return { ok: false, message: "当前没有可用的验证码发送方式" };
+      const phone = normalizePhoneNumber(value.phone_number ?? value.phone ?? "");
+      if (!phone) return { ok: false, message: "请输入以 + 开头、含国家或地区代码的 7–15 位国际手机号" };
+      submitPhoneChallenge({ phone_number: phone, channel: phoneChannel });
+      return { ok: true };
+    }
+    const code = normalizePhoneVerificationCode(value.phone_code ?? value.code ?? "");
+    if (!code) return { ok: false, message: "请输入 4–8 位数字验证码" };
+    submitPhoneChallenge({ phone_code: code });
+    return { ok: true };
+  }
+
   function handleRecoveryModeChange() {
     const emailMode = elements.probeRecoveryMode?.value === EMAIL_OTP_MODE;
     if (elements.probeRecoveryPasswordFields) {
       elements.probeRecoveryPasswordFields.hidden = emailMode;
     }
     if (elements.probeRecoveryInboxField) {
-      elements.probeRecoveryInboxField.hidden = !emailMode;
+      // 两种登录方式都保留收件箱输入，后续邮箱验证才能自动收码。
+      elements.probeRecoveryInboxField.hidden = false;
     }
     for (const element of [
       elements.probeRecoveryPassword,
@@ -493,7 +552,7 @@ export function createReloginDialogs({
       mode,
       password: emailMode ? undefined : elements.probeRecoveryPassword?.value,
       mfa: emailMode ? undefined : elements.probeRecoveryMfa?.value,
-      inboxUrl: emailMode ? elements.probeRecoveryInbox?.value : undefined
+      inboxUrl: elements.probeRecoveryInbox?.value
     });
     if (!candidate) {
       if (elements.probeRecoveryError) {
@@ -540,7 +599,12 @@ export function createReloginDialogs({
     );
     scope.listen(elements.reloginEmailCodeDialog, "cancel", event => {
       event.preventDefault();
-      closeEmailCodeDialog(null);
+      dismissEmailCodeDialog();
+    });
+    scope.listen(elements.reloginEmailCodeDialog, "keydown", event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      dismissEmailCodeDialog();
     });
 
     for (const input of [elements.reloginPhoneNumberInput, elements.reloginPhoneCodeInput]) {
@@ -566,7 +630,12 @@ export function createReloginDialogs({
     scope.listen(elements.cancelReloginPhone, "click", cancelPhoneDialog);
     scope.listen(elements.reloginPhoneDialog, "cancel", event => {
       event.preventDefault();
-      cancelPhoneDialog();
+      dismissPhoneDialog();
+    });
+    scope.listen(elements.reloginPhoneDialog, "keydown", event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      dismissPhoneDialog();
     });
 
     scope.listen(elements.cancelProbeConfirmation, "click", () =>
@@ -622,9 +691,13 @@ export function createReloginDialogs({
     showReloginConfirmation,
     resolveReloginDialog,
     showEmailCodeDialog,
+    submitEmailCode,
     closeEmailCodeDialog,
+    dismissEmailCodeDialog,
     showPhoneDialog,
+    submitPhoneFromRow,
     closePhoneDialog,
+    dismissPhoneDialog,
     showProbeConfirmation,
     settleProbeConfirmation,
     showRecoveryDialog,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  clearCandidateSecrets,
   mergeLoginCandidates,
   parseReloginInput,
   serializeLoginCandidate,
@@ -26,6 +27,50 @@ test("自动模式在密码、2FA 和备用收件箱同时存在时优先密码�
   assert.equal(parsed.candidates[0].password, "fixture-password");
   assert.equal(parsed.candidates[0].mfaSecret, SECRET);
   assert.equal(parsed.candidates[0].inboxUrl, INBOX);
+});
+
+test("自动模式支持密码、2FA、收件箱按邮箱----密码----2FA----收件箱顺序输入", () => {
+  const parsed = parseReloginInput(
+    `${EMAIL}----fixture-password----${SECRET}----${INBOX}`,
+  );
+  assert.deepEqual(parsed.issues, []);
+  assert.equal(parsed.candidates.length, 1);
+  assert.equal(parsed.candidates[0].authMode, "password_2fa");
+  assert.equal(parsed.candidates[0].password, "fixture-password");
+  assert.equal(parsed.candidates[0].mfaSecret, SECRET);
+  assert.equal(parsed.candidates[0].inboxUrl, INBOX);
+});
+
+test("自动模式支持密码和收件箱按邮箱----密码----收件箱顺序输入", () => {
+  const parsed = parseReloginInput(`${EMAIL}----fixture-password----${INBOX}`);
+  assert.deepEqual(parsed.issues, []);
+  assert.equal(parsed.candidates.length, 1);
+  assert.equal(parsed.candidates[0].authMode, "password");
+  assert.equal(parsed.candidates[0].password, "fixture-password");
+  assert.equal(parsed.candidates[0].mfaSecret, "");
+  assert.equal(parsed.candidates[0].inboxUrl, INBOX);
+  assert.equal(serializeLoginCandidate(parsed.candidates[0]), `${EMAIL}----fixture-password----${INBOX}`);
+});
+
+test("自动模式支持邮箱和收件箱按邮箱----收件箱顺序输入", () => {
+  const parsed = parseReloginInput(`${EMAIL}----${INBOX}`);
+  assert.deepEqual(parsed.issues, []);
+  assert.equal(parsed.candidates.length, 1);
+  assert.equal(parsed.candidates[0].authMode, "email_otp");
+  assert.equal(parsed.candidates[0].password, "");
+  assert.equal(parsed.candidates[0].inboxUrl, INBOX);
+});
+
+test("收件箱链接完整保留邮箱末尾数字并支持 URL 编码", () => {
+  const email = "alice987654@example.test";
+  const inbox = `https://icloud-api.top/s/ABC1234567890123/${encodeURIComponent(email)}`;
+  const parsed = parseReloginInput(`${email}----fixture-password----${inbox}`);
+
+  assert.deepEqual(parsed.issues, []);
+  assert.equal(parsed.candidates.length, 1);
+  assert.equal(parsed.candidates[0].email, email);
+  assert.equal(parsed.candidates[0].inboxUrl, inbox);
+  assert.equal(parsed.candidates[0].authMode, "password");
 });
 
 test("显式邮箱验证码模式保持邮箱路线，即使输入包含密码字段", () => {
@@ -142,6 +187,23 @@ test("密码候选重新渲染到输入框时不丢失备用收件箱", () => {
   assert.equal(reparsed.candidates[0].inboxUrl, INBOX);
 });
 
+test("授权后清理一次性凭据仍保留收件箱地址供下一次自动取码", () => {
+  const candidate = {
+    email: EMAIL,
+    password: "fixture-password",
+    mfaSecret: SECRET,
+    mfaCode: "123456",
+    emailCode: "654321",
+    inboxUrl: INBOX,
+  };
+  const cleared = clearCandidateSecrets(candidate, { completed: true });
+  assert.equal(cleared.password, "");
+  assert.equal(cleared.mfaSecret, "");
+  assert.equal(cleared.mfaCode, "");
+  assert.equal(cleared.emailCode, "");
+  assert.equal(cleared.inboxUrl, INBOX);
+});
+
 test("密码路线请求仍携带备用收件箱，显式邮箱路线不发送密码和 2FA", async () => {
   const requests = [];
   const fetchImpl = async (_url, init) => {
@@ -166,6 +228,11 @@ test("密码路线请求仍携带备用收件箱，显式邮箱路线不发送�
   })).candidates[0];
   await startRelogin(passwordCandidate, { fetchImpl });
 
+  const passwordInboxCandidate = parseReloginInput(
+    `${EMAIL}----fixture-password----${INBOX}`,
+  ).candidates[0];
+  await startRelogin(passwordInboxCandidate, { fetchImpl });
+
   const emailCandidate = parseReloginInput(JSON.stringify({
     email: EMAIL,
     auth_mode: "email_otp",
@@ -175,14 +242,19 @@ test("密码路线请求仍携带备用收件箱，显式邮箱路线不发送�
   })).candidates[0];
   await startRelogin(emailCandidate, { fetchImpl });
 
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
   assert.equal(requests[0].auth_mode, "password_2fa");
   assert.equal(requests[0].password, "fixture-password");
   assert.equal(requests[0].mfa_secret, SECRET);
   assert.equal(requests[0].inbox_url, INBOX);
-  assert.equal(requests[1].auth_mode, "email_otp");
-  assert.equal(requests[1].password, undefined);
+  assert.equal(requests[1].auth_mode, "password");
+  assert.equal(requests[1].password, "fixture-password");
   assert.equal(requests[1].mfa_secret, undefined);
   assert.equal(requests[1].mfa_code, undefined);
   assert.equal(requests[1].inbox_url, INBOX);
+  assert.equal(requests[2].auth_mode, "email_otp");
+  assert.equal(requests[2].password, undefined);
+  assert.equal(requests[2].mfa_secret, undefined);
+  assert.equal(requests[2].mfa_code, undefined);
+  assert.equal(requests[2].inbox_url, INBOX);
 });

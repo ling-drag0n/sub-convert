@@ -1,12 +1,16 @@
 import fs from "node:fs/promises";
 import { publicJob, selectionJob } from "../domain/job-view.mjs";
-import { createPublishedOutputPath, readValidatedOutput } from "../../job-output.mjs";
+import { createPublishedOutputPath, createRunOutputPath, readValidatedOutput } from "../../job-output.mjs";
+import { readSIWCCallbackOutput } from "./siwc-callback-output.mjs";
 import { oauthWorkspaceState } from "../../oauth-workspaces.mjs";
 import { normalizeAuthorizationMode } from "../../../shared/authorization-mode.mjs";
+import { normalizeAuthorizationProfile } from "../../../shared/authorization-profile.mjs";
+import { validateSIWCCallbackResult } from "../../../shared/siwc-contract.mjs";
 import { needsPromotionRecheck, promotionForJob } from "../../../shared/promotion-contract.mjs";
 
 const RUNTIME_KEYS = new Set([
-  "child", "metadataWritePromise", "mailPollToken", "mailPollRunning", "mailCandidateCounts",
+  "child", "metadataWritePromise", "mailPollToken", "mailPollRunning", "mailPollAttempts",
+  "mailPollStartedAt", "mailLastCheckedAt", "mailCandidateCounts",
   "mailSeenCandidateKeys", "smsClient", "mailClient",
   "parser", "controller", "signal", "pending", "autoRepairPromises",
 ]);
@@ -53,6 +57,8 @@ export function createDatabaseJobPersistence({
   }
 
   function credentialsAad(scope, email) {
+    // 密码/TOTP 属于同一登录账号，继续共享现有账号层密文；OAuth 注册、
+    // 输出和事务按 job/profile 隔离。仅改 AAD 而不改表键会破坏另一任务。
     return `credential:${scope}:${normalizeEmail(email)}`;
   }
 
@@ -109,6 +115,7 @@ export function createDatabaseJobPersistence({
     if (!job || job.deleted) throw new TypeError("job is required");
     const scope = requireScope(explicitScope || job.scope);
     job.scope = scope;
+    job.authorizationProfile = normalizeAuthorizationProfile(job.authorizationProfile);
     const payload = secrets.seal(jobSnapshot(job), `job:${scope}:${job.id}`);
     const view = publicView(job, sanitizeJob);
     const selection = selectionView(job);
@@ -121,6 +128,14 @@ export function createDatabaseJobPersistence({
       mailRequestBody: typeof credentials.mailRequestBody === "string" ? credentials.mailRequestBody : "",
       operationId: typeof credentials.operationId === "string" ? credentials.operationId : null,
     };
+    if (job.authorizationProfile === "siwc") {
+      // SIWC 的密码/TOTP 与同邮箱登录资料共享；代理和取件地址仍由 SIWC
+      // 任务快照保存，凭据表不接受调用方把这些共享字段改写掉。
+      const shared = await loadCredentials(email, scope);
+      for (const key of ["proxyUrl", "mailApiUrl", "mailRequestBody", "operationId"]) {
+        credentialValue[key] = shared[key];
+      }
+    }
     const sealedCredentials = secrets.seal(
       credentialValue,
       credentialsAad(scope, email),
@@ -142,9 +157,10 @@ export function createDatabaseJobPersistence({
     return job;
   }
 
-  async function loadCredentials(email, scope) {
+  async function loadCredentials(email, scope, authorizationProfile) {
     const normalizedScope = requireScope(scope);
     const normalizedEmail = normalizeEmail(email);
+    normalizeAuthorizationProfile(authorizationProfile);
     const sealedValue = await records.loadCredentials(normalizedScope, normalizedEmail);
     if (!sealedValue) return {
       password: "", totpSecret: "", proxyUrl: null, mailApiUrl: "", mailRequestBody: "", operationId: null,
@@ -161,9 +177,10 @@ export function createDatabaseJobPersistence({
     };
   }
 
-  async function saveCredentials(email, credentials = {}, scope) {
+  async function saveCredentials(email, credentials = {}, scope, authorizationProfile) {
     const normalizedScope = requireScope(scope);
     const normalizedEmail = normalizeEmail(email);
+    const profile = normalizeAuthorizationProfile(authorizationProfile ?? credentials.authorizationProfile ?? credentials.authorization_profile);
     const value = {
       password: typeof credentials.password === "string" ? credentials.password : "",
       totpSecret: credentials.totpSecret ? normalizeTotpSecret(credentials.totpSecret) : "",
@@ -172,6 +189,14 @@ export function createDatabaseJobPersistence({
       mailRequestBody: typeof credentials.mailRequestBody === "string" ? credentials.mailRequestBody : "",
       operationId: typeof credentials.operationId === "string" ? credentials.operationId : null,
     };
+    if (profile === "siwc") {
+      // SIWC 任务只更新同邮箱共享的密码/TOTP；代理、取件地址和请求体
+      // 继续由任务快照负责，避免重登资料覆盖另一个登录配置。
+      const shared = await loadCredentials(normalizedEmail, normalizedScope);
+      for (const key of ["proxyUrl", "mailApiUrl", "mailRequestBody", "operationId"]) {
+        value[key] = shared[key];
+      }
+    }
     if (!value.password && !value.totpSecret && !value.proxyUrl && !value.mailApiUrl && !value.mailRequestBody) {
       await deleteCredentials(normalizedEmail, normalizedScope);
       return true;
@@ -181,8 +206,11 @@ export function createDatabaseJobPersistence({
     return true;
   }
 
-  async function deleteCredentials(email, scope) {
-    await records.deleteCredentials(requireScope(scope), normalizeEmail(email));
+  async function deleteCredentials(email, scope, authorizationProfile) {
+    const normalizedScope = requireScope(scope);
+    const normalizedEmail = normalizeEmail(email);
+    normalizeAuthorizationProfile(authorizationProfile);
+    await records.deleteCredentials(normalizedScope, normalizedEmail);
   }
 
   async function get(id, scope) {
@@ -213,14 +241,26 @@ export function createDatabaseJobPersistence({
     });
   }
 
-  async function find(email, scope) {
+  async function find(email, scope, authorizationProfile = "codex") {
     const normalizedScope = requireScope(scope);
     const normalizedEmail = normalizeEmail(email);
+    const normalizedProfile = normalizeAuthorizationProfile(authorizationProfile);
     const local = [...jobs.values()].find((job) => !job.deleted && job.scope === normalizedScope
-      && normalizeEmail(job.email) === normalizedEmail);
+      && normalizeEmail(job.email) === normalizedEmail
+      && normalizeAuthorizationProfile(job.authorizationProfile) === normalizedProfile);
     if (local) return local;
-    const row = await records.find(normalizedScope, normalizedEmail);
-    return row ? hydrateRecord(row) : null;
+    const rows = typeof records.findCandidates === "function"
+      ? await records.findCandidates(normalizedScope, normalizedEmail)
+      : typeof records.find === "function" ? [await records.find(normalizedScope, normalizedEmail)] : [];
+    for (const row of rows.filter(Boolean)) {
+      // 先按加密快照确认 profile，结果和事务从不借用另一授权任务。
+      const job = hydrate(row);
+      if (normalizeAuthorizationProfile(job?.authorizationProfile) !== normalizedProfile) continue;
+      const credentials = await loadCredentials(job.email, job.scope, normalizedProfile);
+      applyCredentials(job, credentials);
+      return job;
+    }
+    return null;
   }
 
   async function query(scope, requestedPage = 1, emails = null, options = {}) {
@@ -272,6 +312,38 @@ export function createDatabaseJobPersistence({
     for (const row of rows) {
       const { job, credentials } = await hydrateRecordWithCredentials(row);
       if (!job) continue;
+      if (job.authorizationProfile === "siwc") {
+        let callback = job.siwcCallbackOperationId === job.operationId ? job.siwcCallbackResult : null;
+        // Only recover the exact output registered for this run; never read or
+        // remove an arbitrary path copied into a stale snapshot.
+        const candidatePath = job.runId && job.outputPath && job.runOutputPath === createRunOutputPath(job.outputPath, job.runId)
+          ? job.runOutputPath : null;
+        if (!callback && candidatePath) {
+          try {
+            callback = await readSIWCCallbackOutput(candidatePath, job.siwcSession);
+          } catch {}
+        }
+        try {
+          callback = validateSIWCCallbackResult(callback, job.siwcSession);
+          job.siwcCallbackResult = callback;
+          job.siwcCallbackOperationId = job.operationId;
+          job.siwcStatus = "callback_ready";
+          job.status = "completed";
+          job.prompt = "SIWC 回调已恢复，等待授权服务兑换验证";
+          job.lastError = null;
+        } catch {
+          job.siwcCallbackResult = null;
+          job.siwcStatus = "interaction_required";
+          job.status = "failed";
+          job.prompt = "SIWC 授权因服务重启中断，请从授权服务重新开始";
+          job.lastError = "SIWC_INTERACTION_REQUIRED";
+        }
+        Object.assign(job, { resultSaved: false, pendingCreation: false, runId: null, runMode: null,
+          runOutputPath: null, environmentAttemptId: null, environmentProfileId: null, environmentProxyTemplate: null });
+        await saveMetadata(job, row.scope);
+        if (candidatePath) await fs.rm(candidatePath, { force: true }).catch(() => {});
+        continue;
+      }
       const recovery = await recoverAuxiliaryResult(job, credentials);
       const publishedRecovered = await recoverPublishedOutput(job);
       const persistedResultVerified = await verifyPersistedResult(job);
@@ -349,6 +421,8 @@ export function createDatabaseJobPersistence({
       } catch {
         job.authorizationMode = "oauth";
       }
+      // 仅历史缺省字段回退 Codex；未知/损坏值不改变协议后继续执行。
+      job.authorizationProfile = normalizeAuthorizationProfile(job.authorizationProfile);
       try {
         job.resultAuthorizationMode = job.resultAuthorizationMode
           ? normalizeAuthorizationMode(job.resultAuthorizationMode)
@@ -380,7 +454,7 @@ export function createDatabaseJobPersistence({
   async function hydrateRecordWithCredentials(row) {
     const job = hydrate(row);
     if (!job) return { job: null, credentials: {} };
-    const credentials = await loadCredentials(job.email, job.scope);
+    const credentials = await loadCredentials(job.email, job.scope, job.authorizationProfile);
     applyCredentials(job, credentials);
     return { job, credentials };
   }
@@ -389,6 +463,20 @@ export function createDatabaseJobPersistence({
     // 凭据表是唯一来源；空值也必须覆盖，避免清空后从旧任务快照复活。
     job.password = credentials.password || "";
     job.totpSecret = credentials.totpSecret || "";
+    if (normalizeAuthorizationProfile(job.authorizationProfile) === "siwc") {
+      // SIWC 的代理和收码资料属于当前任务，保存在加密任务快照，不从
+      // 同邮箱共享凭据表覆盖。旧版本快照缺字段时才回退共享值。
+      if (!Object.hasOwn(job, "proxyUrl")) job.proxyUrl = credentials.proxyUrl || null;
+      if (!Object.hasOwn(job, "mailApiUrl")) job.mailApiUrl = credentials.mailApiUrl || "";
+      if (!Object.hasOwn(job, "mailRequestBody")) job.mailRequestBody = credentials.mailRequestBody || "";
+      job.credentialOperationId = undefined;
+      job.hasPasswordCredential = Boolean(job.password);
+      job.hasTotpCredential = Boolean(job.totpSecret);
+      job.autoEmailOtp = Boolean(job.mailApiUrl);
+      job.loginMode = job.password ? "password" : "email_otp";
+      if (job.totpSecret) job.totpKnownEnabled = true;
+      return;
+    }
     job.proxyUrl = credentials.proxyUrl || null;
     job.mailApiUrl = credentials.mailApiUrl || "";
     job.mailRequestBody = credentials.mailRequestBody || "";
@@ -537,8 +625,17 @@ export function createDatabaseJobPersistence({
 
 function jobSnapshot(job) {
   const snapshot = toJsonSafe(job);
+  snapshot.authorizationProfile = normalizeAuthorizationProfile(snapshot.authorizationProfile);
   // 当前操作的 pendingNewPassword / totpSetupSecret 仍是必要恢复材料。
-  for (const key of CREDENTIAL_KEYS) delete snapshot[key];
+  // SIWC 不把密码/TOTP 写入任务快照，但必须保留该任务自己的代理和收码
+  // 地址，否则服务重启或再次重授权时只能退回手动邮箱验证码。
+  const siwcRuntimeKeys = snapshot.authorizationProfile === "siwc"
+    ? new Set(["proxyUrl", "mailApiUrl", "mailRequestBody"])
+    : new Set();
+  for (const key of CREDENTIAL_KEYS) {
+    if (siwcRuntimeKeys.has(key)) continue;
+    delete snapshot[key];
+  }
   return snapshot;
 }
 
@@ -548,6 +645,7 @@ function publicView(job, sanitizeJob) {
     ...view,
     id: String(job.id),
     email: String(job.email || ""),
+    authorizationProfile: normalizeAuthorizationProfile(job.authorizationProfile),
     status: String(job.status || ""),
     lastError: sanitizeJob(job, job.lastError) || null,
     resultSaved: Boolean(job.resultSaved),
@@ -558,8 +656,9 @@ function publicView(job, sanitizeJob) {
     hasTotpCredential: Boolean(job.totpSecret || job.hasTotpCredential),
     totpKnownEnabled: Boolean(job.totpKnownEnabled || job.totpSecret || job.hasTotpCredential),
     loginCheckpointAvailable: Boolean(job.loginCheckpointAvailable),
-    loginMode: job.loginMode || ((job.mailApiUrl || job.autoEmailOtp) ? "email_otp" : "manual"),
-    autoEmailOtp: Boolean(job.mailApiUrl || job.autoEmailOtp),
+    loginMode: job.loginMode || ((job.mailApiUrl || job.autoEmailOtp || job.mailIntegration?.config?.url)
+      ? "email_otp" : "manual"),
+    autoEmailOtp: Boolean(job.mailApiUrl || job.autoEmailOtp || job.mailIntegration?.config?.url),
     mailStatus: job.mailStatus || null,
     mailApiError: sanitizeJob(job, job.mailApiError) || null,
     currentPhone: job.currentPhone || null,
@@ -592,6 +691,7 @@ function viewJob(row) {
     id: String(row.id),
     scope: String(row.scope || view.scope || ""),
     email: String(row.email || view.email || ""),
+    authorizationProfile: normalizeAuthorizationProfile(view.authorizationProfile),
     status: String(row.status || view.status || ""),
     createdAt: view.createdAt || row.created_at || null,
     updatedAt: view.updatedAt || row.updated_at || null,
@@ -601,6 +701,7 @@ function viewJob(row) {
 function selectionView(job) {
   return {
     ...selectionJob(job),
+    authorizationProfile: normalizeAuthorizationProfile(job.authorizationProfile),
     completedAt: job.completedAt || null,
     updatedAt: job.updatedAt || null,
   };

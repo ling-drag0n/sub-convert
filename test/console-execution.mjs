@@ -8,6 +8,7 @@ import test from "node:test";
 import { createJobExecution } from "../src/console/application/job-execution.mjs";
 import { createJobQueue } from "../src/console/application/job-queue.mjs";
 import { isActiveStatus, occupiesActiveSlot } from "../src/console/domain/job-state.mjs";
+import { selectFingerprintProfile } from "../src/fingerprint-profiles.mjs";
 
 test("缺少代理时执行器拒绝启动协议进程", async (t) => {
   const fixture = await createFixture({ getProxyPoolImpl: () => null });
@@ -126,6 +127,23 @@ test("自动 TOTP 后转邮箱验证码时保持可输入，stderr 不破坏分�
   assert.equal(job.authAutomationAttempt.automatic.mfa, true);
   child.stderr.emit("data", Buffer.from("[info] waiting for user input\n"));
   assert.equal(job.status, "email_otp");
+});
+
+test("固定邮件集成没有账号级 URL 时，启动前仍执行邮箱基线读取", async (t) => {
+  let baselineCalls = 0;
+  const fixture = await createFixture({
+    baseline: async () => { baselineCalls += 1; },
+  });
+  t.after(fixture.cleanup);
+  fixture.job.mailApiUrl = "";
+  fixture.job.mailIntegration = {
+    source: "personal",
+    config: { method: "GET", url: "https://mail.fixture.test/inbox", headers: {} },
+  };
+
+  await fixture.execution.prepare(fixture.job, "full", "queue-1");
+
+  assert.equal(baselineCalls, 1);
 });
 
 test("协议退出时处理没有末尾换行的完整错误，不丢失失败原因", async (t) => {
@@ -788,30 +806,91 @@ test("普通认证错误销毁临时环境", async () => {
   await fixture.cleanup();
 });
 
-test("明确浏览器安全验证时终止任务，不更换指纹、重新排队或接受迟到结果", async (t) => {
-    const code = "security_challenge_required";
-    const prompt = "登录需要浏览器安全验证";
-    const fixture = await createFixture({ childOptions: { closeOnSigterm: false } });
-    t.after(() => fixture.cleanup());
-    const { execution, job, child, calls } = fixture;
-    await execution.prepare(job, "full", "queue-1");
-    child.stderr.emit("data", Buffer.from("[verification-stop"));
-    child.stderr.emit("data", Buffer.from(`ped:${code}] fixture\n`));
-    child.stderr.emit("data", Buffer.from(`[verification-stopped:${code}] fixture\n`));
-    child.emit("close", 0, null);
-    await waitForRunFinalization(execution, job);
-    assert.equal(job.status, "failed");
-    assert.equal(job.verificationFailure, code);
-    assert.equal(job.prompt, prompt);
-    assert.match(job.lastError, /官方登录页/);
-    assert.doesNotMatch(job.logs, /正在更换|重新分配代理/);
-    assert.equal(calls.fingerprintSelections, 1);
-    assert.equal(calls.enqueues.length, 0);
-    assert.equal(calls.submissions.length, 0);
-    assert.equal(calls.success.length, 0);
-    assert.equal(calls.failure.length, 1);
-    assert.equal(job.resultSaved, false);
-    assert.equal(job.environmentAttemptId, null);
+test("明确浏览器安全验证时自动重建 SID 和指纹并重新排队", async (t) => {
+  const code = "security_challenge_required";
+  const fixture = await createFixture({
+    selectProfileImpl: async (options = {}) => selectFingerprintProfile({
+      settings: { mode: "fixed", fixedProfile: "chrome146" },
+      supportedProfiles: ["chrome145", "chrome146"],
+      excludeProfile: options.excludeProfile,
+    }),
+  });
+  t.after(() => fixture.cleanup());
+  const { execution, job, child, calls } = fixture;
+  await execution.prepare(job, "full", "queue-1");
+  const firstAttempt = job.environmentAttemptId;
+  job.status = "email_otp";
+  job.loginCheckpointAvailable = true;
+  await fs.writeFile(job.checkpointPath, JSON.stringify({ stage: "email_verified" }));
+  child.stderr.emit("data", Buffer.from(`[verification-stopped:${code}] fixture\n`));
+  assert.equal(job.status, "starting");
+  await fixture.flush();
+
+  assert.equal(calls.enqueues.length, 1);
+  assert.equal(job.environmentAttemptId, null);
+  assert.equal(job.environmentProfileId, null);
+  assert.equal(job.loginCheckpointAvailable, false);
+  assert.equal(job.verificationFailure, null);
+  assert.match(job.logs, /正在建立第 1\/10 个新环境/);
+  await assert.rejects(fs.access(job.checkpointPath));
+
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+  await execution.prepare(job, "full", "queue-2");
+
+  assert.notEqual(job.environmentAttemptId, firstAttempt);
+  assert.equal(job.environmentProfileId, "chrome145");
+  assert.equal(calls.fingerprintSelections, 2);
+  assert.equal(calls.fingerprintSelectionOptions[0].excludeProfile, null);
+  assert.equal(calls.fingerprintSelectionOptions[1].excludeProfile, "chrome146");
+  await fixture.cleanup();
+});
+
+test("安全验证没有第二个指纹时终止且不启动第二个授权进程", async (t) => {
+  const fixture = await createFixture({
+    selectProfileImpl: async (options = {}) => selectFingerprintProfile({
+      settings: { mode: "fixed", fixedProfile: "chrome146" },
+      supportedProfiles: ["chrome146"],
+      excludeProfile: options.excludeProfile,
+    }),
+  });
+  t.after(fixture.cleanup);
+  const { execution, job, child, calls, failed } = fixture;
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from("[verification-stopped:security_challenge_required]\n"));
+  await fixture.flush();
+  assert.equal(calls.enqueues.length, 1);
+
+  job.status = "starting";
+  job.queueRunId = "queue-2";
+  await execution.prepare(job, "full", "queue-2");
+  await failed;
+
+  assert.equal(job.status, "failed");
+  assert.equal(calls.failure.length, 1);
+  assert.equal(calls.enqueues.length, 1);
+  assert.equal(calls.fingerprintSelections, 2);
+  assert.equal(calls.runnerStarts, 1);
+  assert.equal(job.environmentAttemptId, null);
+});
+
+test("安全验证达到环境重建上限后停止，不再重新排队", async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, job, child, calls, failed } = fixture;
+  job.proxyRiskRetryCount = 10;
+
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from("[verification-stopped:security_challenge_required]\n"));
+  await failed;
+
+  assert.equal(job.status, "failed");
+  assert.match(job.lastError, /10/);
+  assert.equal(calls.enqueues.length, 0);
+  assert.equal(calls.failure.length, 1);
+  assert.equal(calls.runnerStarts, 1);
+  assert.equal(job.environmentAttemptId, null);
 });
 
 test("辅助任务 Sentinel 环境构造失败销毁环境", async () => {
@@ -1317,6 +1396,8 @@ async function createFixture({
     persistenceSaves: 0,
     locks: [],
     fingerprintSelections: 0,
+    fingerprintSelectionOptions: [],
+    runnerStarts: 0,
   };
   const runner = {
     children: [child],
@@ -1326,6 +1407,7 @@ async function createFixture({
       const next = this.children.shift() || createChild(childOptions);
       this.calls.push({ args, options: args.at(-1) });
       this.started.push(next);
+      calls.runnerStarts += 1;
       return next;
     },
     terminate(target, signal) {
@@ -1345,6 +1427,9 @@ async function createFixture({
   };
   const mail = {
     baseline,
+    hasMailbox(job) {
+      return Boolean(job.mailApiUrl || job.mailIntegration?.config?.url);
+    },
     stop(job) {
       calls.mailStop = (calls.mailStop || 0) + 1;
       job.mailStatus = "stopped";
@@ -1410,6 +1495,7 @@ async function createFixture({
     commands,
     selectFingerprintProfile: async (options = {}) => {
       calls.fingerprintSelections += 1;
+      calls.fingerprintSelectionOptions.push({ ...options });
       return selectProfileImpl(options);
     },
     getProxyPool: getProxyPoolImpl,

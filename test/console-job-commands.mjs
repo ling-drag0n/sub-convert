@@ -161,6 +161,52 @@ test("仅邮箱更新保留完整水合的凭据，不隐式读取或回填旧�
   assert.equal(fixture.calls.savedMetadata, 0);
 });
 
+test("部分重登资料未携带收件箱时沿用任务已有取件地址", async () => {
+  let saved;
+  const fixture = createFixture({
+    async saveCredentials(_email, credentials) { saved = credentials; },
+  });
+  const job = createJob({
+    mailApiUrl: "http://mail.fixture.test/api/messages",
+    mailRequestBody: '{"mailbox":"existing"}',
+    totpSecret: "FIXTURE-TOTP",
+  });
+
+  await fixture.commands.updateCredentials(job, {
+    password: "new-password",
+    totpSecret: "FIXTURE-TOTP",
+  });
+
+  assert.equal(saved.mailApiUrl, job.mailApiUrl);
+  assert.equal(saved.mailRequestBody, job.mailRequestBody);
+  assert.equal(job.mailApiUrl, "http://mail.fixture.test/api/messages");
+  assert.equal(job.mailStatus, "baseline");
+});
+
+test("SIWC 重登忽略外部邮件集成并保留任务级收件箱配置", async () => {
+  let saved;
+  const fixture = createFixture({
+    async saveCredentials(_email, credentials) { saved = credentials; },
+  });
+  const taskMail = { source: "personal", config: { method: "GET", url: null, headers: {} } };
+  const externalMail = { source: "default", config: { method: "POST", url: "https://other-mail.fixture.test/inbox", headers: {} } };
+  const job = createJob({
+    authorizationProfile: "siwc",
+    mailApiUrl: "https://icloud-api.top/s/TOKEN/account%40example.com",
+    mailRequestBody: "",
+    mailIntegration: taskMail,
+  });
+
+  await fixture.commands.updateCredentials(job, {
+    password: "new-password",
+    totpSecret: "",
+  }, { mailIntegration: externalMail, preserveMailIntegration: true });
+
+  assert.equal(job.mailIntegration, taskMail);
+  assert.equal(job.mailApiUrl, "https://icloud-api.top/s/TOKEN/account%40example.com");
+  assert.equal(saved.mailApiUrl, job.mailApiUrl);
+});
+
 test("重新登录直接使用已水合凭据，不重复读取或重写凭据表", async () => {
   const fixture = createFixture({
     async saveCredentials() { throw new Error("重新登录不应重写未更改的凭据"); },
@@ -309,6 +355,45 @@ test("新的完整授权使用显式邮件配置，未指定则继续保留任�
   job.status = "failed";
   await fixture.commands.retry(job);
   assert.equal(job.mailIntegration, next);
+});
+
+test("已有取件地址的普通 OAuth 重试忽略页面默认邮件配置", async () => {
+  const fixture = createFixture();
+  const original = { source: "personal", config: { method: "GET", url: null, headers: {} } };
+  const job = createJob({
+    status: "failed",
+    mailIntegration: original,
+    mailApiUrl: "https://mail.fixture.test/s/TOKEN/account%40example.test",
+  });
+
+  await fixture.commands.retry(job, {
+    mailIntegration: { source: "default", config: { method: "POST", url: "https://other.test", headers: {} } },
+    preserveMailIntegration: true,
+  });
+
+  assert.equal(job.mailIntegration, original);
+  assert.equal(job.mailApiUrl, "https://mail.fixture.test/s/TOKEN/account%40example.test");
+});
+
+test("只有固定邮件集成 URL 时，普通 OAuth 重试也保留任务邮件快照", async () => {
+  const fixture = createFixture();
+  const original = {
+    source: "default",
+    config: { method: "GET", url: "https://original.test", headers: {} },
+  };
+  const job = createJob({
+    status: "failed",
+    mailApiUrl: null,
+    mailIntegration: original,
+  });
+
+  await fixture.commands.retry(job, {
+    mailIntegration: { source: "personal", config: { method: "POST", url: "https://other.test", headers: {} } },
+    preserveMailIntegration: true,
+  });
+
+  assert.equal(job.mailIntegration, original);
+  assert.equal(job.mailApiUrl, null);
 });
 
 function createFixture({

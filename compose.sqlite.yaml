@@ -12,6 +12,7 @@ services:
       ONBOARDING_HOST: 0.0.0.0
       ONBOARDING_PORT: 4400
       ONBOARDING_OUTPUT_ROOT: /var/lib/sub-convert/jobs
+      ONBOARDING_JOB_IDLE_TIMEOUT_MS: ${ONBOARDING_JOB_IDLE_TIMEOUT_MS:-300000}
       SUB_CONVERT_MASTER_KEY_FILE: /run/secrets/sub_convert_master_key
       TOSUB2_PYTHON: python3
     ports:
