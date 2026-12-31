@@ -33,10 +33,12 @@ export function AuthorizationDialogs({
           personalConfigured={settings.smsPersonalConfigured}
           options={settings.smsOptions}
           loading={settings.smsLoading}
+          optionsQueried={settings.smsOptionsQueried}
+          optionsError={settings.smsOptionsError}
           error={settings.smsError}
           onChangeProvider={settings.updateSmsProvider}
           onChangeField={settings.updateSmsField}
-          onSelectPriceOption={settings.selectSmsPriceOption}
+          onSelectPriceOptions={settings.selectSmsPriceOptions}
           onSourceChange={settings.setSmsSource}
           onClearPersonal={settings.clearSmsPersonal}
           onLoadOptions={settings.loadSmsOptions}

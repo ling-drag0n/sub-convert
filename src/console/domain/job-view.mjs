@@ -50,6 +50,8 @@ export function publicJob(job, queuePosition = 0) {
     passwordAddedAt: job.passwordAddedAt || null,
     smsProviderId: job.smsProviderId, smsProviderName: job.smsProviderName,
     smsServiceLabel: job.smsServiceLabel, smsStatus: job.smsStatus,
+    smsCountry: job.smsCountry || null, smsActualCost: job.smsActualCost || null,
+    smsCanGetAnotherSms: job.smsCanGetAnotherSms == null ? null : Boolean(job.smsCanGetAnotherSms),
     smsError: sanitizeJob(job, job.smsError),
     securityCheckRequired: Boolean(job.securityCheckRequired || job.verificationFailure), canResume: job.status === "resume_available",
     restartRequired: job.restartRequired,

@@ -3,6 +3,7 @@ const REGION_NAMES = typeof Intl.DisplayNames === "function"
   : null;
 
 export function formatSmsCountryName(option) {
+  if (option?.countryLabel) return option.countryLabel;
   if (option?.iso && REGION_NAMES) {
     try {
       return REGION_NAMES.of(option.iso) || option.title;
@@ -12,5 +13,10 @@ export function formatSmsCountryName(option) {
 }
 
 export function formatSmsPriceOption(option) {
-  return `${formatSmsCountryName(option)} | 价格 ${option?.price} | 库存 ${option?.count}`;
+  const minPrice = option?.minPrice ?? "";
+  const maxPrice = option?.maxPrice ?? option?.price;
+  const priceText = minPrice && String(minPrice) !== String(maxPrice)
+    ? `${minPrice}–${maxPrice}`
+    : maxPrice;
+  return `${formatSmsCountryName(option)} | 价格 ${priceText} | 库存 ${option?.count}`;
 }

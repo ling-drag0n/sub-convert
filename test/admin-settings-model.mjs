@@ -3,6 +3,7 @@ import test from "node:test";
 import { normalizeSub2ApiConfig } from "../src/console/domain/sub2api-config.mjs";
 import {
   buildSettingsPayload,
+  buildSmsPriceSelection,
   changeSub2ApiTarget,
   countConfiguredSecrets,
   makeSettingsDraft,
@@ -107,6 +108,39 @@ test("清除已配置秘密必须由明确的清除操作提交", () => {
   assert.equal(cleared.sms.config, null);
   assert.equal(cleared.sub2api.adminApiKey, null);
   assert.equal(cleared.proxyUrl, null);
+});
+
+test("短信配置编辑保留公开路线且不回写配置标记或已隐藏的密钥", () => {
+  const routes = [{ country: "1001", maxPrice: "0.2", priority: 1, enabled: true }];
+  const draft = makeSettingsDraft({
+    integrations: {
+      sms: {
+        providerId: "smsbower",
+        config: { configured: true, apiKey: { configured: true }, service: "dr", routes },
+      },
+    },
+  });
+  assert.equal(draft.smsConfigured, true);
+  assert.equal(draft.smsApiKey, "");
+  const publicConfig = { service: "dr", routes };
+  assert.deepEqual(JSON.parse(draft.smsConfig), publicConfig);
+  assert.deepEqual(buildSettingsPayload(draft).integrations.sms.config, publicConfig);
+  assert.deepEqual(
+    buildSettingsPayload({ ...draft, smsApiKey: " fixture-replacement-key " }).integrations.sms.config,
+    { ...publicConfig, apiKey: "fixture-replacement-key" },
+  );
+  assert.equal(buildSettingsPayload({ ...draft, clearSmsConfig: true }).integrations.sms.config, null);
+});
+
+test("短信价格查询使用尚未保存的密钥，留空时仅使用后台默认配置", () => {
+  const draft = makeSettingsDraft();
+  assert.deepEqual(buildSmsPriceSelection(draft), { source: "default" });
+  assert.deepEqual(buildSmsPriceSelection({
+    ...draft, smsApiKey: " fixture-new-key ", smsConfig: '{"service":"dr"}',
+  }), {
+    source: "personal",
+    config: { providerId: "smsbower", config: { service: "dr", apiKey: "fixture-new-key" } },
+  });
 });
 
 test("服务器代理池保存前会去重并统一为逐行文本", () => {

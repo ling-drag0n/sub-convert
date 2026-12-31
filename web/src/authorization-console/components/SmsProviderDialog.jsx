@@ -1,7 +1,7 @@
 import React from "react";
-import { Check, CircleAlert, ExternalLink, KeyRound, LoaderCircle, RefreshCw, Settings2, X } from "lucide-react";
-import { SMS_PROVIDER_EXTERNAL_LINKS } from "../model/settings.mjs";
-import { formatSmsPriceOption } from "../model/sms.mjs";
+import { Check, CircleAlert, ExternalLink, KeyRound, Settings2, X } from "lucide-react";
+import { normalizeSmsBowerRoutes, SMS_PROVIDER_EXTERNAL_LINKS } from "../model/settings.mjs";
+import { SmsPricePicker } from "./SmsPricePicker.jsx";
 
 export function SmsProviderDialog({
   definitions,
@@ -12,10 +12,12 @@ export function SmsProviderDialog({
   personalConfigured = false,
   options,
   loading,
+  optionsQueried = false,
+  optionsError = "",
   error,
   onChangeProvider,
   onChangeField,
-  onSelectPriceOption,
+  onSelectPriceOptions,
   onSourceChange,
   onClearPersonal,
   onLoadOptions,
@@ -49,35 +51,38 @@ export function SmsProviderDialog({
         </div>}
         {source === "personal" && definition && (
           <div className="provider-config-section">
-            <div className="provider-description-row">
+            {provider.id !== "smsbower" && <div className="provider-description-row">
               <div className="provider-description">{definition.description}</div>
               {SMS_PROVIDER_EXTERNAL_LINKS[provider.id] && (
                 <a className="provider-external-link" href={SMS_PROVIDER_EXTERNAL_LINKS[provider.id].href} target="_blank" rel="noopener noreferrer">
                   <ExternalLink size={13} aria-hidden="true" />{SMS_PROVIDER_EXTERNAL_LINKS[provider.id].label}
                 </a>
               )}
-            </div>
+            </div>}
             <div className="provider-config-grid">
               {(definition.fields || []).filter((field) => field.type !== "hidden").map((field) => (
-                <label key={field.key} className={`settings-field ${["price-select", "textarea"].includes(field.type) ? "wide-settings-field" : ""}`}>
-                  <span>{field.label}</span>
-                  {field.type === "price-select" ? (
-                    <div className="price-select-row">
-                      <div className="price-select-box">
-                        <Settings2 size={15} />
-                        <select value={provider.config.country || ""} onChange={(event) => {
-                          const selected = options.find((option) => String(option.country) === event.target.value);
-                          if (selected) onSelectPriceOption(selected);
-                        }} disabled={!options.length || loading} aria-label="SMSBower 国家与价格">
-                          {!options.length && <option value={provider.config.country || ""}>{loading ? "正在查询实时价格..." : "请先查询实时价格"}</option>}
-                          {options.map((option) => <option key={option.country} value={option.country}>{formatSmsPriceOption(option)}</option>)}
-                        </select>
-                      </div>
-                      <button type="button" className="price-refresh-button" onClick={onLoadOptions} disabled={loading || !provider.config.apiKey}>
-                        {loading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}{loading ? "查询中" : "查询价格"}
-                      </button>
-                    </div>
-                  ) : field.type === "textarea" ? (
+                field.type === "price-select" ? (
+                  <div key={field.key} className="sms-price-field wide-settings-field">
+                    <SmsPricePicker
+                      options={options}
+                      routes={normalizeSmsBowerRoutes(provider.config)}
+                      loading={loading}
+                      hasQueried={optionsQueried}
+                      canLoad={Boolean(provider.config.apiKey?.trim())}
+                      error={optionsError}
+                      onLoad={onLoadOptions}
+                      onChange={onSelectPriceOptions}
+                    />
+                  </div>
+                ) : <label key={field.key} className={`settings-field ${field.type === "textarea" ? "wide-settings-field" : ""}`}>
+                  <span className="sms-settings-field-label">{field.label}
+                    {provider.id === "smsbower" && field.key === "apiKey" && (
+                      <a className="provider-external-link" href={SMS_PROVIDER_EXTERNAL_LINKS.smsbower.href} target="_blank" rel="noopener noreferrer">
+                        <ExternalLink size={13} aria-hidden="true" />获取 API 密钥
+                      </a>
+                    )}
+                  </span>
+                  {field.type === "textarea" ? (
                     <textarea className="settings-textarea" value={provider.config[field.key] || ""} onChange={(event) => onChangeField({ [field.key]: event.target.value })} placeholder={field.placeholder} rows="8" autoComplete="off" spellCheck="false" />
                   ) : (
                     <div>

@@ -179,3 +179,141 @@ test("后台排序快速切换忽略迟到结果，排序失败后可切换恢�
   await expectRows(table, sorted(jobs, "status", "desc").slice(0, 20));
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
+
+test("全局任务表头滚动固定且账号行不粘顶", { timeout: 120_000 }, async (t) => {
+  const { page, table, jobs } = await openTable(t);
+  const scroll = page.locator(".admin-job-table-scroll");
+  const screenshotDir = path.resolve("artifacts/screenshots");
+  await fs.mkdir(screenshotDir, { recursive: true });
+
+  try {
+    for (const theme of ["light", "dark"]) {
+      await page.setViewportSize({ width: 1440, height: 768 });
+      const themeButton = page.getByRole("button", {
+        name: theme === "light" ? "亮色" : "暗色", exact: true,
+      });
+      if (await page.locator(".admin-shell").getAttribute("data-theme") !== theme) {
+        await themeButton.click();
+      }
+      await expect(page.locator(".admin-shell")).toHaveAttribute("data-theme", theme);
+
+      for (const width of [1440, 768, 320]) {
+        await page.setViewportSize({ width, height: 768 });
+        await expect(scroll).toBeVisible();
+        await expect(scroll.locator("tbody.admin-job-row")).toHaveCount(20);
+        const firstAccount = scroll.locator("tbody.admin-job-row").first().locator("th.admin-job-account");
+
+        await scroll.evaluate((element) => {
+          element.scrollTop = 0;
+          element.scrollLeft = 0;
+        });
+        await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(0);
+        await expect(firstAccount).toBeVisible();
+        const baseline = await scroll.evaluate((element) => {
+          const headerCell = element.querySelector("thead th:nth-child(2)");
+          const account = element.querySelector("tbody.admin-job-row th.admin-job-account");
+          const scrollRect = element.getBoundingClientRect();
+          const headerRect = headerCell.getBoundingClientRect();
+          const accountRect = account.getBoundingClientRect();
+          const hit = document.elementFromPoint(
+            headerRect.left + Math.min(headerRect.width / 2, Math.max(1, innerWidth - headerRect.left - 1)),
+            headerRect.top + Math.min(headerRect.height / 2, Math.max(1, innerHeight - headerRect.top - 1)),
+          );
+          return {
+            scrollTopBoundary: scrollRect.top + 1,
+            headerTop: headerRect.top,
+            accountTop: accountRect.top,
+            accountPosition: getComputedStyle(account).position,
+            hitInThead: Boolean(hit?.closest("thead")),
+          };
+        });
+        assert.equal(baseline.accountPosition, "static", `${theme}/${width} 账号行不应使用 sticky`);
+        assert.equal(baseline.hitInThead, true, `${theme}/${width} 账号列表头点击区域应命中 thead`);
+
+        for (const requestedTop of [0, 80, 180, 360]) {
+          await scroll.evaluate((element, top) => { element.scrollTop = top; }, requestedTop);
+          await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(requestedTop);
+          const metrics = await scroll.evaluate((element) => {
+            const headerCell = element.querySelector("thead th:nth-child(2)");
+            const accounts = [...element.querySelectorAll("tbody.admin-job-row th.admin-job-account")].slice(0, 5);
+            const scrollRect = element.getBoundingClientRect();
+            const headerRect = headerCell.getBoundingClientRect();
+            const accountRects = accounts.map((account) => {
+              const rect = account.getBoundingClientRect();
+              return { top: rect.top, bottom: rect.bottom, position: getComputedStyle(account).position };
+            });
+            return {
+              scrollTopBoundary: scrollRect.top + 1,
+              headerTop: headerRect.top,
+              accountRects,
+            };
+          });
+          assert.ok(Math.abs(metrics.headerTop - metrics.scrollTopBoundary) <= 3,
+            `${theme}/${width}/${requestedTop} 表头应固定在滚动区顶部`);
+          assert.equal(metrics.accountRects[0].position, "static",
+            `${theme}/${width}/${requestedTop} 首行账号应保持普通文档流`);
+          assert.ok(metrics.accountRects.every(({ position }) => position === "static"),
+            `${theme}/${width}/${requestedTop} 账号行不得粘顶堆叠`);
+          if (requestedTop > 0) {
+            assert.ok(metrics.accountRects[0].top <= baseline.accountTop - requestedTop + 3,
+              `${theme}/${width}/${requestedTop} 首行账号应随 scrollTop 向上离开`);
+          }
+          if (requestedTop >= 180) {
+            assert.ok(metrics.accountRects[0].bottom <= metrics.scrollTopBoundary + 1,
+              `${theme}/${width}/${requestedTop} 首行账号应离开可视滚动区`);
+          }
+          const roundedTops = new Set(metrics.accountRects.map(({ top }) => Math.round(top)));
+          assert.equal(roundedTops.size, metrics.accountRects.length,
+            `${theme}/${width}/${requestedTop} 多个账号行不应堆叠在同一顶部位置`);
+        }
+
+        await scroll.evaluate((element) => {
+          element.scrollTop = 360;
+          element.scrollLeft = 0;
+        });
+        await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(360);
+        await page.screenshot({
+          path: path.join(screenshotDir, `admin-job-header-${width}-${theme}.png`), fullPage: true,
+        });
+
+        await scroll.evaluate((element) => {
+          element.scrollTop = 0;
+          element.scrollLeft = Math.floor((element.scrollWidth - element.clientWidth) / 2);
+        });
+        await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(0);
+        const horizontal = await scroll.evaluate((element) => {
+          const headerCell = element.querySelector("thead th:nth-child(2)");
+          const headerRect = headerCell.getBoundingClientRect();
+          const scrollRect = element.getBoundingClientRect();
+          return {
+            scrollLeft: element.scrollLeft,
+            headerTop: headerRect.top,
+            scrollTopBoundary: scrollRect.top + 1,
+          };
+        });
+        assert.ok(horizontal.scrollLeft > 0 || width === 1440,
+          `${theme}/${width} 窄屏表格应支持横向滚动`);
+        assert.ok(Math.abs(horizontal.headerTop - horizontal.scrollTopBoundary) <= 3,
+          `${theme}/${width} 横向滚动后表头仍应遮挡在顶部`);
+        const accountSort = table.getByRole("button", { name: "账号", exact: true });
+        await accountSort.click();
+        await expectRows(table, sorted(jobs, "email", "asc").slice(0, 20));
+        await accountSort.click();
+        await expectRows(table, sorted(jobs, "email", "desc").slice(0, 20));
+        await accountSort.click();
+        await expectRows(table, sorted(jobs).slice(0, 20));
+        await scroll.evaluate((element) => { element.scrollTop = 0; });
+        await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBe(0);
+        await expect(scroll.locator("tbody.admin-job-row").first().locator("th.admin-job-account")).toBeVisible();
+        await page.screenshot({
+          path: path.join(screenshotDir, `admin-job-header-${width}-${theme}-returned-to-top.png`), fullPage: true,
+        });
+      }
+    }
+  } catch (error) {
+    await page.screenshot({
+      path: path.join(screenshotDir, "admin-job-header-before.png"), fullPage: true,
+    }).catch(() => {});
+    throw error;
+  }
+});

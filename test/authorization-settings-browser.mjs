@@ -285,17 +285,27 @@ try {
   await mailDialog.getByRole("tab", { name: "POST" }).click();
   await mailDialog.locator('input[type="url"]').fill("https://mail-personal.fixture/messages");
   await mailDialog.locator("textarea").fill('{"Authorization":"Bearer personal-mail-token"}');
+  await mailDialog.locator("details.mail-retrieval-options summary").click();
+  await mailDialog.getByLabel("邮件正文地址模板").fill("/reader/{cursor}/body");
+  await mailDialog.getByLabel("邮件列表字段路径").fill("data.messages");
+  await assertPrivateDialogResponsive(mailDialog, "通用列表与正文配置");
   await mailDialog.getByRole("button", { name: "保存到本机" }).click();
   await expect(mailDialog).toBeHidden();
   const mailSettings = (await readPersonal(scopeA))?.value;
   assert.equal(mailSettings.mail.source, "personal");
   assert.equal(mailSettings.mail.config.url, "https://mail-personal.fixture/messages");
   assert.equal(mailSettings.mail.config.headers.Authorization, "Bearer personal-mail-token");
+  assert.equal(mailSettings.mail.config.detailUrl, "/reader/{cursor}/body");
+  assert.equal(mailSettings.mail.config.messagesPath, "data.messages");
   assert.equal(adminSettingWrites.length, 0, "个人邮件配置不应写入后台 settings");
 
   const personalBeforeCancel = JSON.stringify(await readPersonal(scopeA));
   await mailButton.click();
   await expect(mailDialog.locator('input[type="url"]')).toHaveValue("https://mail-personal.fixture/messages");
+  await mailDialog.locator("details.mail-retrieval-options summary").click();
+  await expect(mailDialog.getByLabel("邮件正文地址模板")).toHaveValue("/reader/{cursor}/body");
+  await expect(mailDialog.getByLabel("邮件列表字段路径")).toHaveValue("data.messages");
+  console.log("通用邮件列表/正文配置：浏览器填写、保存、回显与响应式布局通过");
   await expect(mailDialog.locator("textarea")).toHaveValue(JSON.stringify({
     Authorization: "Bearer personal-mail-token",
   }, null, 2));
@@ -318,13 +328,14 @@ try {
     await route.fulfill(smsOptionsFailed
       ? { status: 502, json: { error: "fixture 接码平台暂不可用" } }
       : { json: { providerId: "smsbower", options: [
-        { country: "7", price: "0.18" }, { country: "8", price: "0.21" },
+        { country: "7", title: "测试国家甲", price: "0.18", count: 8 },
+        { country: "8", title: "测试国家乙", price: "0.21", count: 12 },
       ] } });
   });
   await smsDialog.getByRole("button", { name: "查询价格" }).click();
-  await expect(smsDialog.getByRole("alert")).toHaveText("fixture 接码平台暂不可用");
+  await expect(smsDialog.getByRole("alert")).toContainText("fixture 接码平台暂不可用");
   smsOptionsFailed = false;
-  await smsDialog.getByRole("button", { name: "查询价格" }).click();
+  await smsDialog.getByRole("button", { name: /^(查询价格|刷新价格)$/ }).click();
   await expect(smsDialog.getByRole("alert")).toHaveCount(0);
   await expect.poll(() => smsOptionsBody).toBeTruthy();
   assert.equal(smsOptionsBody.integrations.sms.source, "personal");
@@ -332,12 +343,14 @@ try {
   assert.equal(smsOptionsBody.integrations.sms.config.config.apiKey, "personal-sms-key");
   assert.deepEqual(Object.keys(smsOptionsBody.integrations), ["sms"]);
   assert.doesNotMatch(JSON.stringify(smsOptionsBody), /(?:mail|sub2api|default-.*-key)/i);
-  const smsPrice = smsDialog.getByRole("combobox", { name: "SMSBower 国家与价格" });
-  await smsPrice.selectOption("8");
-  await expect(smsPrice).toHaveValue("8");
-  await expect(smsPrice.locator("option")).toHaveCount(2);
-  await smsPrice.selectOption("7");
-  await expect(smsPrice).toHaveValue("7");
+  const smsPriceEight = smsDialog.getByRole("checkbox", { name: "选择 测试国家乙 价格 0.21", exact: true });
+  const smsPriceSeven = smsDialog.getByRole("checkbox", { name: "选择 测试国家甲 价格 0.18", exact: true });
+  await smsPriceEight.check();
+  await expect(smsPriceEight).toBeChecked();
+  await expect(smsDialog.getByRole("checkbox")).toHaveCount(2);
+  await smsPriceEight.uncheck();
+  await smsPriceSeven.check();
+  await expect(smsPriceSeven).toBeChecked();
   await page.evaluate(() => {
     window.fixtureStorageSetItem = Storage.prototype.setItem;
     Storage.prototype.setItem = () => { throw new Error("fixture storage full"); };
@@ -473,6 +486,8 @@ try {
   await expect.poll(() => createBody).toBeTruthy();
   assert.equal(createBody.integrations.mail.source, "personal");
   assert.equal(createBody.integrations.mail.config.headers.Authorization, "Bearer personal-mail-token");
+  assert.equal(createBody.integrations.mail.config.detailUrl, "/reader/{cursor}/body");
+  assert.equal(createBody.integrations.mail.config.messagesPath, "data.messages");
   assert.equal(createBody.integrations.sms, undefined);
   assert.equal(createBody.integrations.sub2api, undefined);
   assert.doesNotMatch(JSON.stringify(createBody), /(?:default-sms-key|default-sub2api-key)/);

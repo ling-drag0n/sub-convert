@@ -312,6 +312,11 @@ export function createDatabaseJobPersistence({
     for (const row of rows) {
       const { job, credentials } = await hydrateRecordWithCredentials(row);
       if (!job) continue;
+      // 短信订单只属于当前进程的运行态。服务重启后不恢复外部订单，也不
+      // 写入“待人工处理”队列；任务按普通中断失败/恢复，下一轮重新取号。
+      const smsInterrupted = Boolean(job.smsOrderId || job.smsClient
+        || ["requesting", "number_acquired", "waiting_sms", "submitting"].includes(job.smsStatus));
+      if (smsInterrupted) clearSmsRuntime(job);
       if (job.authorizationProfile === "siwc") {
         let callback = job.siwcCallbackOperationId === job.operationId ? job.siwcCallbackResult : null;
         // Only recover the exact output registered for this run; never read or
@@ -348,7 +353,7 @@ export function createDatabaseJobPersistence({
       const publishedRecovered = await recoverPublishedOutput(job);
       const persistedResultVerified = await verifyPersistedResult(job);
       job.pendingCreation = false;
-      let shouldSave = recovery.changed || publishedRecovered;
+      let shouldSave = recovery.changed || publishedRecovered || smsInterrupted;
       if (job.resultSaved && !publishedRecovered && !persistedResultVerified) {
         // 结果文件已丢失或不再匹配任务身份时，不能继续暴露为可下载结果。
         job.resultSaved = false;
@@ -623,6 +628,16 @@ export function createDatabaseJobPersistence({
   });
 }
 
+function clearSmsRuntime(job) {
+  Object.assign(job, {
+    smsProviderId: null, smsProviderName: null, smsServiceLabel: null,
+    smsRoute: null, smsCountry: null, smsActualCost: null, smsActivationTime: null,
+    smsCanGetAnotherSms: null, smsActivationOperator: null,
+    smsOrderId: null, smsNumber: null, smsClient: null, smsPollToken: null,
+    smsStatus: "idle", smsError: null, smsLastSubmittedCode: null,
+  });
+}
+
 function jobSnapshot(job) {
   const snapshot = toJsonSafe(job);
   snapshot.authorizationProfile = normalizeAuthorizationProfile(snapshot.authorizationProfile);
@@ -669,6 +684,9 @@ function publicView(job, sanitizeJob) {
     smsProviderId: job.smsProviderId || null,
     smsProviderName: job.smsProviderName || null,
     smsServiceLabel: job.smsServiceLabel || null,
+    smsCountry: job.smsCountry || null,
+    smsActualCost: job.smsActualCost || null,
+    smsCanGetAnotherSms: job.smsCanGetAnotherSms == null ? null : Boolean(job.smsCanGetAnotherSms),
     smsStatus: job.smsStatus || null,
     smsError: sanitizeJob(job, job.smsError) || null,
     lastAuthAutomated: Boolean(job.lastAuthAutomated),

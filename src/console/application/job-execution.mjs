@@ -195,7 +195,26 @@ export function createJobExecution({
         ? mail.hasMailbox(job)
         : Boolean(job.mailApiUrl || job.mailIntegration?.config?.url);
       if (["full", "totp_setup", "password_add"].includes(mode) && hasMailbox) {
-        await mail.baseline(job);
+        // baseline 在协议子进程启动前执行；先让任务状态和日志落库，
+        // 避免收件箱接口慢时页面长时间停留在“启动中”而没有任何进展。
+        job.mailStatus = "baseline";
+        job.mailApiError = null;
+        job.prompt = "正在检查收件箱旧验证码";
+        touchJob(job);
+        appendJobLog(job, "[mail] 开始检查收件箱并记录旧验证码，完成后启动授权协议。\n");
+        const baseline = mail.baseline(job);
+        try {
+          await persistence.saveMetadata(job);
+        } finally {
+          // 即使首次状态落库失败，也要等待收件箱请求结束，避免后台
+          // 基线请求在任务失败后继续改写同一条任务记录。
+          await baseline;
+        }
+        if (currentQueueRun(job, queueRunId)) {
+          job.prompt = "正在建立登录会话";
+          touchJob(job);
+          await persistence.saveMetadata(job);
+        }
       }
       if (
         !isActive(job.status)

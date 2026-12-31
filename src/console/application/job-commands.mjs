@@ -318,7 +318,15 @@ export function createJobCommands({ persistence, input, mail, sms, auxiliary, en
     } else if (action === "resend_phone") {
       requireStage(job, "phone_otp");
       sms.stop(job);
-      if (job.smsOrderId) job.smsStatus = "number_acquired";
+      if (job.smsOrderId) {
+        // SMSBower 等支持供应商级重发的适配器先请求 status=3，
+        // 再让协议层发送 r；不支持该能力的供应商沿用原流程。
+        const requestedAnother = await sms.requestAnother?.(job);
+        if (!requestedAnother && job.smsCanGetAnotherSms === false) {
+          throw httpError(409, "当前 SMSBower 订单不允许再次收码，请更换手机号");
+        }
+        if (!requestedAnother) job.smsStatus = "number_acquired";
+      }
       job.phoneError = null;
       line = "r";
       prompt = job.currentPhone ? `正在向 ${job.currentPhone} 重新发送验证码` : "正在重新发送手机验证码";

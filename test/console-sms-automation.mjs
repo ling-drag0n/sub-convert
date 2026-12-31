@@ -87,6 +87,7 @@ test("stop cancels an in-flight getNumber and getSms without waiting for provide
     apiKey: "smsbower-test-key",
     service: "dr",
     country: "1001",
+    maxPrice: "0.42",
   });
   while (requests < 1) await new Promise((resolve) => setTimeout(resolve, 0));
   automation.stop(acquireJob);
@@ -102,6 +103,7 @@ test("stop cancels an in-flight getNumber and getSms without waiting for provide
       apiKey: "smsbower-test-key",
       service: "dr",
       country: "1001",
+      maxPrice: "0.42",
     }, { fetchImpl, smsBowerApiBase: "https://sms.example/api" }),
     smsPollToken: null,
     smsLastSubmittedCode: null,
@@ -150,6 +152,7 @@ test("close cancels price queries and is idempotent while release keeps an indep
     apiKey: "smsbower-test-key",
     service: "dr",
     country: "1001",
+    maxPrice: "0.42",
   }, { fetchImpl, smsBowerApiBase: "https://sms.example/api" });
   const releaseJob = {
     email: "release@example.test",
@@ -214,7 +217,7 @@ test("同一短信订单的轮询与释放固定使用取号时的客户端", as
     },
   });
   t.after(() => automation.close());
-  const config = { apiKey: "initial-sms-key", service: "dr", country: "1001" };
+  const config = { apiKey: "initial-sms-key", service: "dr", country: "1001", maxPrice: "0.42" };
   const job = { scope: "key:a", email: "a@fixture.test", status: "phone", child: {}, logs: "" };
   await automation.acquire(job, "smsbower", config, { source: "personal" });
   config.apiKey = "changed-sms-key";

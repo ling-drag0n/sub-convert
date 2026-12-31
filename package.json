@@ -25,7 +25,7 @@
     "test:sqlite": "node scripts/verify-sqlite.mjs",
     "test:capacity:sqlite": "node test/sqlite-capacity.mjs",
     "build": "vite build web",
-    "check:studio": "node --test test/reference-engine.mjs test/studio-api.mjs test/studio-concurrency.mjs test/auth-contract.mjs test/relogin-preference.mjs test/studio-client.mjs test/console-client-access.mjs test/studio-network.mjs test/studio-compat.mjs test/studio-compat-races.mjs test/redact.mjs test/upstream-verification.mjs test/oauth-result.mjs test/oauth-export-identity.mjs test/oauth-transaction.mjs test/oauth-transaction-protocol.mjs test/oauth-direct-protocol.mjs test/oauth-token-request.mjs test/oauth-refresh-lock.mjs test/refresh-transaction-adversarial.mjs test/web-session-cookies.mjs test/oauth-workspaces.mjs test/workspace-switching.mjs test/web-server.mjs test/job-output.mjs test/job-output-generation.mjs",
+    "check:studio": "node --test test/reference-engine.mjs test/studio-api.mjs test/studio-concurrency.mjs test/auth-contract.mjs test/relogin-preference.mjs test/studio-client.mjs test/console-client-access.mjs test/studio-network.mjs test/studio-compat.mjs test/studio-compat-races.mjs test/relogin-start-progress.mjs test/mail-url-format.mjs test/icmail-automation.mjs test/generic-mail-retrieval.mjs test/mail-retrieval-config.mjs test/mail-retrieval-ui.mjs test/redact.mjs test/upstream-verification.mjs test/oauth-result.mjs test/oauth-export-identity.mjs test/oauth-transaction.mjs test/oauth-transaction-protocol.mjs test/oauth-direct-protocol.mjs test/oauth-token-request.mjs test/oauth-refresh-lock.mjs test/refresh-transaction-adversarial.mjs test/web-session-cookies.mjs test/oauth-workspaces.mjs test/workspace-switching.mjs test/web-server.mjs test/job-output.mjs test/job-output-generation.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
     "check:bootstrap": "node test/console-bootstrap.mjs",
     "check:refactor": "node --test --test-timeout=60000 test/console-runtime.mjs test/console-http.mjs test/console-storage.mjs test/job-factory-transaction.mjs test/console-persistence.mjs test/console-execution.mjs test/console-sub2api.mjs test/sub2api-import.mjs test/sub2api-monitor.mjs test/sub2api-monitor-storage.mjs test/console-auxiliary.mjs test/auxiliary-finalization-recovery.mjs test/console-job-commands.mjs test/console-mail-automation.mjs test/console-sms-automation.mjs test/protocol-runner.mjs test/workspace-architecture.mjs test/workspace-lifecycle.mjs test/convert-lifecycle.mjs test/convert-selection.mjs test/page-import-lifecycle.mjs test/workspace-controls.mjs",
@@ -48,7 +48,8 @@
     "test:admin-management": "node --test --test-timeout=60000 test/admin-query.mjs test/admin-query-store.mjs test/admin-job-sorting.mjs test/admin-management.mjs test/admin-management-actions.mjs test/admin-audit.mjs && node test/admin-management-browser.mjs && node --test --test-timeout=90000 test/admin-table-preferences-browser.mjs test/admin-table-sort-browser.mjs",
     "test:admin-sorting": "node --test --test-timeout=60000 test/admin-query.mjs test/admin-query-store.mjs test/admin-job-sorting.mjs && node --test --test-timeout=90000 test/admin-table-sort-browser.mjs",
     "test:capacity:admin": "node test/admin-management-capacity.mjs",
-    "test:settings": "node test/authorization-settings-browser.mjs",
+    "test:settings": "node test/authorization-settings-browser.mjs && npm run test:sms-settings",
+    "test:sms-settings": "node --test --test-timeout=60000 test/sms-price-selection.mjs && node test/sms-price-picker-browser.mjs && node test/admin-sms-settings-browser.mjs",
     "test:actions": "node test/authorization-actions-browser.mjs",
     "test:production": "node --test test/production-console.mjs",
     "preview:verify": "node scripts/verify-production-preview.mjs",
@@ -70,12 +71,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/poxiao33/toSub2.git"
+    "url": "git+https://github.com/ling-drag0n/sub-convert.git"
   },
   "bugs": {
-    "url": "https://github.com/poxiao33/toSub2/issues"
+    "url": "https://github.com/ling-drag0n/sub-convert/issues"
   },
-  "homepage": "https://github.com/poxiao33/toSub2#readme",
+  "homepage": "https://github.com/ling-drag0n/sub-convert#readme",
   "dependencies": {
     "jsdom": "26.1.0",
     "pg": "8.23.1"

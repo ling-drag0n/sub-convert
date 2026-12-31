@@ -51,6 +51,21 @@ export function MailRequestDialog({
             <span>请求头 JSON</span>
             <textarea className="settings-textarea" value={settings.headersText} onChange={(event) => onChange({ headersText: event.target.value })} placeholder={'{"Authorization":"Bearer ...","Referer":"https://mail.example/"}'} rows="7" autoComplete="off" spellCheck="false" />
           </label>
+          <details className="settings-field wide-settings-field mail-retrieval-options">
+            <summary>列表与正文设置 <small>可选，留空自动识别</small></summary>
+            <div className="mail-retrieval-options-grid">
+              <label className="settings-field">
+                <span>邮件正文地址模板</span>
+                <input className="mail-request-url-input" type="text" value={settings.detailUrl} onChange={(event) => onChange({ detailUrl: event.target.value })} placeholder="/v1/inbox/messages/{cursor}" autoComplete="off" spellCheck="false" />
+                <small>例如 /api/messages/{"{id}"}；支持 {"{id}"}、{"{cursor}"}、{"{message_id}"}。</small>
+              </label>
+              <label className="settings-field">
+                <span>邮件列表字段路径</span>
+                <input className="mail-request-url-input" type="text" value={settings.messagesPath} onChange={(event) => onChange({ messagesPath: event.target.value })} placeholder="messages 或 data.messages" autoComplete="off" spellCheck="false" />
+                <small>例如 &#123;&quot;messages&quot;:[...]&#125; 填 messages；留空自动识别。</small>
+              </label>
+            </div>
+          </details>
         </div>}
         {source === "personal" && !personalConfigured && <div className="dialog-hint">未配置个人邮件 API 时，仍可在任务中使用单账号收件箱地址或手动输入验证码。</div>}
         {error && <div className="dialog-error" role="alert"><CircleAlert size={15} />{error}</div>}

@@ -864,7 +864,7 @@ td {
   vertical-align: middle;
 }
 
-th {
+thead th {
   position: sticky;
   z-index: 2;
   top: 0;
@@ -2712,8 +2712,17 @@ input[type="checkbox"] {
 
 @media (max-width: 640px) {
   .app-header {
-    height: 54px;
-    padding: 0 12px;
+    height: auto;
+    min-height: 54px;
+    padding: 10px 12px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .header-actions {
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .brand-mark {

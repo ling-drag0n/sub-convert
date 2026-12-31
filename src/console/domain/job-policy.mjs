@@ -146,22 +146,10 @@ export function isPermanentAccountFailure(message) {
 export function newSmsState() {
   return {
     smsProviderId: null, smsProviderName: null, smsServiceLabel: null,
+    smsRoute: null, smsCountry: null, smsActualCost: null, smsActivationTime: null,
+    smsCanGetAnotherSms: null, smsActivationOperator: null,
     smsOrderId: null, smsNumber: null, smsClient: null,
     smsStatus: "idle", smsError: null, smsPollToken: null, smsLastSubmittedCode: null,
-  };
-}
-
-export function restoredSmsState(metadata = {}) {
-  const orderId = metadata.sms_order_id || metadata.luban_request_id;
-  const number = metadata.sms_number || metadata.luban_number;
-  if (!orderId || !number) return newSmsState();
-  return {
-    ...newSmsState(),
-    smsProviderId: metadata.sms_provider_id || "luban",
-    smsProviderName: metadata.sms_provider_name || (metadata.sms_provider_id === "smsbower" ? "SMSBower" : "LubanSMS"),
-    smsServiceLabel: metadata.sms_service_label || metadata.luban_service_id || null,
-    smsOrderId: String(orderId), smsNumber: String(number), smsStatus: "error",
-    smsError: "服务重启后已停止自动收短信，可手动输入验证码或换号",
   };
 }
 

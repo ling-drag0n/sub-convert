@@ -1,4 +1,5 @@
 import { normalizeProxyPoolText } from "../../../../shared/proxy-pool.mjs";
+import { normalizeMailRetrievalConfig } from "../../../../shared/mail-retrieval.mjs";
 
 export const SMS_PROVIDER_EXTERNAL_LINKS = Object.freeze({
   luban: {
@@ -37,6 +38,8 @@ export function normalizeMailRequestSettings(value) {
     method: String(stored.method || "GET").toUpperCase() === "POST" ? "POST" : "GET",
     url: typeof stored.url === "string" ? stored.url.trim() : "",
     headersText: headersText.trim() || "{}",
+    detailUrl: typeof stored.detailUrl === "string" ? stored.detailUrl.trim() : "",
+    messagesPath: typeof stored.messagesPath === "string" ? stored.messagesPath.trim() : "",
   };
 }
 
@@ -59,10 +62,12 @@ export function buildMailRequestConfig(settings) {
       throw new Error("请填写有效的 HTTP 或 HTTPS 请求 URL");
     }
   }
+  const retrieval = normalizeMailRetrievalConfig(normalized);
   return {
     method: normalized.method,
     url: normalized.url,
     headers,
+    ...retrieval,
   };
 }
 
@@ -70,7 +75,10 @@ export function formatMailRequestSummary(settings) {
   try {
     const config = buildMailRequestConfig(settings);
     const headerCount = Object.keys(config.headers).length;
-    return `${config.method === "POST" ? "已配置统一 URL · " : ""}${headerCount} 个请求头`;
+    const flow = config.detailUrl
+      ? `列表${config.messagesPath || "自动识别"} · 正文模板`
+      : "直接取码";
+    return `${config.method} · ${flow} · ${headerCount} 个请求头`;
   } catch {
     return "配置需要检查";
   }
@@ -115,6 +123,53 @@ export function withSmsProviderDefaults(definitions, settings) {
   return { selectedProviderId, configs };
 }
 
+// SMSBower 的国家和最高价格必须来自同一次价格/库存查询；仅有默认国家
+// 或旧的 maxPrice 都不能视为可用配置。
+export function hasSmsBowerPriceSnapshot(config) {
+  if (normalizeSmsBowerRoutes(config).length) return true;
+  const country = String(config?.country || "").trim();
+  const maxPrice = String(config?.maxPrice || "").trim();
+  return /^\d{1,5}$/.test(country)
+    && /^\d+(?:\.\d{1,6})?$/.test(maxPrice)
+    && Number.isFinite(Number(maxPrice))
+    && Number(maxPrice) > 0;
+}
+
+export function normalizeSmsBowerRoutes(config) {
+  const value = config && typeof config === "object" ? config : {};
+  const routes = Array.isArray(value.routes) ? value.routes : [];
+  const source = routes.length ? routes : (value.country && value.maxPrice ? [value] : []);
+  const seen = new Set();
+  return source.map((route, index) => {
+    const country = String(route?.country || "").trim();
+    const maxPrice = String(route?.maxPrice ?? route?.price ?? "").trim();
+    const minPrice = String(route?.minPrice ?? "").trim();
+    return {
+      country,
+      countryLabel: String(route?.countryLabel || route?.title || "").trim(),
+      minPrice,
+      maxPrice,
+      priority: Number.isFinite(Number(route?.priority)) ? Number(route.priority) : index + 1,
+      enabled: route?.enabled !== false,
+    };
+  }).filter((route) => route.enabled && /^\d{1,5}$/.test(route.country)
+    && /^\d+(?:\.\d{1,6})?$/.test(route.maxPrice)
+    && Number(route.maxPrice) > 0)
+    .sort((left, right) => left.priority - right.priority)
+    .filter((route) => {
+      const key = smsBowerRouteKey(route);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((route, index) => ({ ...route, priority: index + 1 }));
+}
+
+export function smsBowerRouteKey(option) {
+  const price = String(option?.maxPrice ?? option?.price ?? "").trim();
+  return `${String(option?.country || "").trim()}|${price && Number.isFinite(Number(price)) ? Number(price) : price}`;
+}
+
 export function inspectCustomSmsEntries(value) {
   const lines = String(value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (!lines.length) return { count: 0, error: "请粘贴至少一条手机号和接码 API" };
@@ -150,7 +205,10 @@ export function resolveSmsProvider(definitions, settings) {
   const customEntries = definition?.id === "custom"
     ? inspectCustomSmsEntries(config.entries)
     : null;
-  const ready = requiredFieldsReady && !customEntries?.error;
+  const priceSnapshotReady = definition?.id === "smsbower"
+    ? hasSmsBowerPriceSnapshot(config)
+    : true;
+  const ready = requiredFieldsReady && priceSnapshotReady && !customEntries?.error;
   const summary = definition?.id === "custom"
     ? (customEntries?.count ? `${customEntries.count} 个号码` : "")
     : definition
@@ -168,6 +226,7 @@ export function resolveSmsProvider(definitions, settings) {
     ready,
     summary,
     customEntries,
+    priceSnapshotReady,
   };
 }
 

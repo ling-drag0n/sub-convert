@@ -35,7 +35,15 @@ export function useMailSettings({ features = {}, scope, isAdmin = false }) {
       setDraft(storedConfig);
       setDraftSource(persistedSource);
     }
-  }, [open, persistedSource, storedConfig.method, storedConfig.url, storedConfig.headersText]);
+  }, [
+    open,
+    persistedSource,
+    storedConfig.method,
+    storedConfig.url,
+    storedConfig.headersText,
+    storedConfig.detailUrl,
+    storedConfig.messagesPath,
+  ]);
   useEffect(() => {
     setOpen(false);
     setDraft(storedConfig);

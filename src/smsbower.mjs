@@ -1,5 +1,6 @@
 const DEFAULT_API_BASE = "https://smsbower.page/stubs/handler_api.php";
 const DEFAULT_TIMEOUT_MS = 12_000;
+const MAX_RESPONSE_BYTES = 1_000_000;
 
 export class SmsBowerError extends Error {
   constructor(message, options = {}) {
@@ -7,6 +8,7 @@ export class SmsBowerError extends Error {
     this.name = "SmsBowerError";
     this.code = options.code ?? null;
     this.terminal = Boolean(options.terminal);
+    this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }
 
@@ -36,10 +38,23 @@ export function createSmsBowerClient(options = {}) {
         redirect: "error",
         signal,
       });
+      const contentLength = Number(response.headers?.get?.("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
+        throw new SmsBowerError("接码平台响应过大", { terminal: true });
+      }
       const text = (await response.text()).trim();
       signal.throwIfAborted();
-      if (!response.ok) throw new SmsBowerError(`接码平台返回 HTTP ${response.status}`, { terminal: response.status < 500 });
+      if (!response.ok) {
+        const retryable = [408, 425, 429].includes(response.status) || response.status >= 500;
+        throw new SmsBowerError(`接码平台返回 HTTP ${response.status}`, {
+          terminal: !retryable,
+          retryAfterMs: retryAfterMs(response.headers?.get?.("retry-after")),
+        });
+      }
       if (!text) throw new SmsBowerError("接码平台返回了空响应");
+      if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
+        throw new SmsBowerError("接码平台响应过大", { terminal: true });
+      }
       return text;
     } catch (error) {
       if (options.signal?.aborted) throw abortError(options.signal);
@@ -57,16 +72,64 @@ export function createSmsBowerClient(options = {}) {
     throw responseError(text, "更新号码状态失败");
   }
 
+  async function getNumberLegacy(service, country, maxPrice = "", options = {}) {
+    const params = { service, country };
+    if (maxPrice !== "") params.maxPrice = maxPrice;
+    const text = await request("getNumber", params, options);
+    const match = /^ACCESS_NUMBER:([^:]+):(\+?\d+)$/.exec(text);
+    if (!match) throw responseError(text, "获取手机号失败");
+    let number;
+    try {
+      number = normalizePhoneNumber(match[2]);
+    } catch (error) {
+      error.requestId = match[1];
+      throw error;
+    }
+    return { number, requestId: match[1] };
+  }
+
   return {
-    async getNumber(service, country, maxPrice = "", options = {}) {
+    getNumber: getNumberLegacy,
+
+    async getNumberV2(service, country, minPrice = "", maxPrice = "", options = {}) {
       const params = { service, country };
+      if (minPrice !== "") params.minPrice = minPrice;
       if (maxPrice !== "") params.maxPrice = maxPrice;
-      const text = await request("getNumber", params, options);
-      const match = /^ACCESS_NUMBER:([^:]+):(\+?\d+)$/.exec(text);
-      if (!match) throw responseError(text, "获取手机号失败");
+      let payload;
+      try {
+        payload = parseJsonResponse(
+          await request("getNumberV2", params, options),
+          "V2 获取手机号返回格式不正确",
+        );
+      } catch (error) {
+        if (error.code !== "BAD_ACTION" && !String(error.code || "").startsWith("ACCESS_")) throw error;
+        const legacy = await getNumberLegacy(service, country, maxPrice, options);
+        return { ...legacy, activationCost: null, canGetAnotherSms: null, activationTime: null, activationOperator: null };
+      }
+      const requestId = payload?.activationId ?? payload?.activation_id;
+      const rawNumber = payload?.phoneNumber ?? payload?.phone_number;
+      if (requestId == null || rawNumber == null) {
+        const code = payload?.error || payload?.code || payload?.message || payload;
+        if (String(code || "") === "BAD_ACTION") {
+          const legacy = await getNumberLegacy(service, country, maxPrice, options);
+          return { ...legacy, activationCost: null, canGetAnotherSms: null, activationTime: null, activationOperator: null };
+        }
+        throw responseError(code, "获取手机号失败");
+      }
+      let number;
+      try {
+        number = normalizePhoneNumber(rawNumber);
+      } catch (error) {
+        error.requestId = String(requestId);
+        throw error;
+      }
       return {
-        number: normalizePhoneNumber(match[2]),
-        requestId: match[1],
+        requestId: String(requestId),
+        number,
+        activationCost: optionalNumber(payload.activationCost ?? payload.activation_cost),
+        canGetAnotherSms: toBoolean(payload.canGetAnotherSms ?? payload.can_get_another_sms),
+        activationTime: payload.activationTime ?? payload.activation_time ?? null,
+        activationOperator: payload.activationOperator ?? payload.activation_operator ?? null,
       };
     },
 
@@ -82,9 +145,31 @@ export function createSmsBowerClient(options = {}) {
       );
     },
 
+    async getPriceTiers(service, options = {}) {
+      try {
+        const [pricesText, countriesText] = await Promise.all([
+          request("getPricesV2", { service }, options),
+          request("getCountries", {}, options),
+        ]);
+        return normalizePriceTiers(
+          parseJsonResponse(pricesText, "V2 价格接口返回格式不正确"),
+          parseJsonResponse(countriesText, "国家接口返回格式不正确"),
+          service,
+        );
+      } catch (error) {
+        if (error.code !== "BAD_ACTION") throw error;
+        return this.getPriceOptions(service, options);
+      }
+    },
+
     async getSms(activationId, options = {}) {
       const text = await request("getStatus", { id: activationId }, options);
-      if (text === "STATUS_WAIT_CODE" || text.startsWith("STATUS_WAIT_RETRY")) return { status: "waiting" };
+      if (text === "STATUS_WAIT_CODE") return { status: "waiting" };
+      if (text.startsWith("STATUS_WAIT_RETRY")) {
+        const lastCode = text.slice("STATUS_WAIT_RETRY".length).replace(/^:/, "").trim();
+        return lastCode ? { status: "waiting", lastCode } : { status: "waiting" };
+      }
+      if (text === "STATUS_WAIT_RESEND") return { status: "waiting", canRequestAnother: true };
       if (text === "STATUS_CANCEL") throw new SmsBowerError("号码激活已被平台取消", { code: text, terminal: true });
       if (text.startsWith("STATUS_OK:")) {
         const code = findSixDigitCode(text.slice("STATUS_OK:".length));
@@ -96,6 +181,10 @@ export function createSmsBowerClient(options = {}) {
 
     markReady(activationId, options = {}) {
       return setStatus(activationId, 1, options);
+    },
+
+    requestAnother(activationId, options = {}) {
+      return setStatus(activationId, 3, options);
     },
 
     complete(activationId, options = {}) {
@@ -132,9 +221,15 @@ function responseError(value, fallback) {
     NO_ACTIVATION: "激活订单不存在",
     BAD_STATUS: "号码状态不正确",
     EARLY_CANCEL_DENIED: "当前订单暂时不允许取消",
+    WRONG_MAX_PRICE: "最高价格低于当前可用价格",
   };
-  const terminal = /^(?:BAD_KEY|BAD_ACTION|BAD_SERVICE|NO_BALANCE|NO_ACTIVATION|BAD_STATUS|BANNED)/.test(code);
+  const terminal = /^(?:BAD_KEY|BAD_ACTION|BAD_SERVICE|NO_BALANCE|NO_ACTIVATION|BAD_STATUS|BANNED|WRONG_MAX_PRICE)/.test(code);
   return new SmsBowerError(`${fallback}：${descriptions[code] || code}`, { code, terminal });
+}
+
+function retryAfterMs(value) {
+  const seconds = Number(String(value || "").trim());
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1_000, 120_000) : null;
 }
 
 function findSixDigitCode(value) {
@@ -147,6 +242,18 @@ function parseJsonResponse(value, fallback) {
   } catch {
     throw responseError(value, fallback);
   }
+}
+
+function optionalNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function toBoolean(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (value === true || value === 1 || value === "1" || String(value).toLowerCase() === "true") return true;
+  if (value === false || value === 0 || value === "0" || String(value).toLowerCase() === "false") return false;
+  return null;
 }
 
 function normalizePriceOptions(prices, countries, service) {
@@ -191,6 +298,55 @@ function normalizePriceOptions(prices, countries, service) {
     || left.title.localeCompare(right.title)
   ));
   if (!result.length) throw new SmsBowerError("OpenAI 当前没有可购买的国家号码", { terminal: true });
+  return result;
+}
+
+function normalizePriceTiers(prices, countries, service) {
+  if (!prices || typeof prices !== "object" || Array.isArray(prices)) {
+    throw new SmsBowerError("V2 价格接口返回格式不正确", { terminal: true });
+  }
+  const countryIndex = new Map();
+  collectCountryRecords(countries).forEach((country) => {
+    const keys = [country.activate_org_code, country.id, country.slug, country.title,
+      country.eng, country.chn, country.iso, country.__alias];
+    keys.filter((key) => key !== undefined && key !== null && key !== "")
+      .forEach((key) => countryIndex.set(String(key).toLowerCase(), country));
+  });
+
+  const result = [];
+  for (const [countryKey, services] of Object.entries(prices)) {
+    const details = services?.[service] || services;
+    const countryInfo = countryIndex.get(String(countryKey).toLowerCase()) || {};
+    const country = String(countryInfo.activate_org_code ?? countryKey);
+    if (!/^\d{1,5}$/.test(country) || !details || typeof details !== "object") continue;
+    const rows = Array.isArray(details)
+      ? details.map((item) => ({ price: item?.price ?? item?.cost, count: item?.count }))
+      : Object.entries(details).map(([priceKey, value]) => ({
+        price: value && typeof value === "object"
+          ? value.price ?? value.cost ?? priceKey.replace(/^price/i, "")
+          : priceKey.replace(/^price/i, ""),
+        count: value && typeof value === "object" ? value.count : value,
+      }));
+    for (const row of rows) {
+      const price = Number(row.price);
+      const count = Number(row.count);
+      if (!Number.isFinite(price) || price < 0 || !Number.isFinite(count) || count <= 0) continue;
+      result.push({
+        country,
+        title: safeMessage(countryInfo.chn || countryInfo.title || countryInfo.eng || fallbackCountryName(country)),
+        iso: /^[A-Z]{2}$/.test(String(countryInfo.iso || "").toUpperCase())
+          ? String(countryInfo.iso).toUpperCase() : "",
+        prefix: String(countryInfo.prefix || "").replace(/\D/g, "").slice(0, 4),
+        service,
+        price,
+        count: Math.floor(count),
+      });
+    }
+  }
+  result.sort((left, right) => left.price - right.price
+    || right.count - left.count
+    || left.title.localeCompare(right.title));
+  if (!result.length) throw new SmsBowerError("OpenAI 当前没有可购买的价格档位", { terminal: true });
   return result;
 }
 

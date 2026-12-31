@@ -9,7 +9,7 @@ import { LOGIN_TOTP_SECRET } from "../shared/auth-contract.mjs";
 const defaults = () => ({
   integrations: {
     mail: { method: "POST", url: "https://default.test/mail", headers: { authorization: "default-mail-secret" } },
-    sms: { providerId: "smsbower", config: { apiKey: "default-sms-secret", service: "dr", country: "1001" } },
+    sms: { providerId: "smsbower", config: { apiKey: "default-sms-secret", service: "dr", country: "1001", maxPrice: "0.42" } },
     sub2api: { baseUrl: "https://default.test", adminApiKey: "default-sub-secret" },
   },
 });
@@ -46,7 +46,7 @@ test("来源与个人配置类型严格校验；未知字段不进入短信供�
   const sms = resolver.sms({
     source: "personal", config: {
       providerId: "smsbower",
-      config: { apiKey: "personal-sms-secret", apiBase: "http://127.0.0.1", country: "1001" },
+      config: { apiKey: "personal-sms-secret", apiBase: "http://127.0.0.1", country: "1001", maxPrice: "0.42" },
     },
   }, KEY);
   assert.equal(sms.providerId, "smsbower");

@@ -34,10 +34,13 @@ export function createSmsAutomation({
     return promise;
   }
 
-  function clientFor(providerId, config, { source = "personal", scope = "" } = {}) {
+  function clientFor(providerId, config, {
+    source = "personal", scope = "", requireMaxPrice = false,
+  } = {}) {
     assertPrivateIntegrationSource(source, scope);
     return createSmsProvider(providerId, config, {
       ...providerOptions,
+      ...(providerId === "smsbower" && requireMaxPrice ? { requireMaxPrice: true } : {}),
       ...(source === "personal" && providerId === "custom" ? { fetchImpl: personalFetchImpl } : {}),
       acquireCustomSmsEntry(entries) {
         const namespace = source === "personal" ? scope : "default";
@@ -48,6 +51,38 @@ export function createSmsAutomation({
         return entries[index];
       },
     });
+  }
+
+  function routeCandidates(client, providerId) {
+    if (providerId !== "smsbower" || typeof client.getRoutes !== "function") return [null];
+    const routes = client.getRoutes();
+    if (!Array.isArray(routes) || !routes.length) return [null];
+    return [...routes]
+      .filter((route) => route && route.enabled !== false)
+      .sort((left, right) => Number(left.priority || 0) - Number(right.priority || 0));
+  }
+
+  function shouldTryNextRoute(providerId, error) {
+    if (providerId !== "smsbower") return false;
+    if (error?.code && ["NO_NUMBERS", "WRONG_MAX_PRICE"].includes(String(error.code))) return true;
+    return false;
+  }
+
+  function orderMetadata(order, route) {
+    const country = order?.country || route?.country || null;
+    const actualCost = order?.activationCost ?? order?.actualCost ?? null;
+    const activationTime = order?.activationTime || null;
+    const canGetAnotherSms = order?.canGetAnotherSms == null
+      ? null
+      : String(order.canGetAnotherSms) === "1" || order.canGetAnotherSms === true;
+    return {
+      smsRoute: route || null,
+      smsCountry: country,
+      smsActualCost: actualCost == null ? null : String(actualCost),
+      smsActivationTime: activationTime,
+      smsCanGetAnotherSms: canGetAnotherSms,
+      smsActivationOperator: order?.activationOperator || null,
+    };
   }
 
   async function options(providerId, config, signal, context) {
@@ -72,18 +107,39 @@ export function createSmsAutomation({
     }
   }
 
+  async function releaseRejectedOrder(job, client, requestId) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await track(client.release(requestId));
+        return;
+      } catch (error) {
+        const message = safeSmsProviderError(error, client.apiKey);
+        appendJobLog(job, `[sms] ${client.name} 号码释放失败：${message}，${attempt === 0 ? "正在重试" : "请在平台控制台检查订单"}。\n`);
+      }
+    }
+    // 保留未释放订单，后续取号和关闭流程继续重试，取消成功前不再购买。
+    Object.assign(job, {
+      smsOrderId: String(requestId), smsNumber: null, smsClient: client, smsStatus: "error",
+      smsError: "短信订单取消失败，请在平台控制台处理后重试",
+    });
+    touchJob(job);
+    if (job.outputPath) await persistence.saveMetadata(job);
+    throw httpError(502, job.smsError);
+  }
+
   async function acquire(job, providerId, config, { source = "personal" } = {}) {
     requireStage(job, "phone");
     if (closed) throw httpError(503, "控制台正在关闭");
     if (job.smsStatus === "requesting") throw httpError(409, "正在获取手机号，请不要重复提交");
     let client;
     try {
-      client = clientFor(providerId, config, { source, scope: job.scope });
+      client = clientFor(providerId, config, { source, scope: job.scope, requireMaxPrice: true });
     } catch (error) {
       if (error.status) throw error;
       throw httpError(400, safeSmsProviderError(error, config?.apiKey));
     }
-    release(job);
+    await release(job);
+    if (job.smsOrderId) throw httpError(502, "短信订单取消失败，请在平台控制台处理后重试");
     orders.add(job);
     Object.assign(job, {
       smsClient: client, smsProviderId: client.id, smsProviderName: client.name,
@@ -93,26 +149,70 @@ export function createSmsAutomation({
     const controller = new AbortController();
     acquires.set(job, controller);
     let order;
+    let selectedRoute = null;
+    const releasedRequestIds = new Set();
     try {
-      order = await track(client.getNumber({ signal: controller.signal }));
+      const routes = routeCandidates(client, providerId);
+      let lastError;
+      for (const route of routes) {
+        let transientAttempt = 0;
+        while (true) {
+          try {
+            if (typeof client.getNumberForRoute === "function" && route) {
+              order = await track(client.getNumberForRoute(route, { signal: controller.signal }));
+            } else {
+              order = await track(client.getNumber({ signal: controller.signal }));
+            }
+            selectedRoute = route;
+            break;
+          } catch (error) {
+            if (controller.signal.aborted) throw error;
+            lastError = error;
+            if (error?.requestId && typeof client.release === "function") {
+              await releaseRejectedOrder(job, client, error.requestId);
+              releasedRequestIds.add(String(error.requestId));
+            }
+            if (!shouldTryNextRoute(providerId, error)
+              && error?.terminal === false && transientAttempt === 0) {
+              transientAttempt += 1;
+              await delay(error.retryAfterMs || 500, undefined, { signal: controller.signal });
+              continue;
+            }
+            if (!shouldTryNextRoute(providerId, error) || route === routes.at(-1)) throw error;
+            appendJobLog(job, `[sms] ${client.name} 当前国家无可用号码，切换到备用国家继续取号。\n`);
+            break;
+          }
+        }
+        if (order) break;
+      }
+      if (!order && lastError) throw lastError;
       if (controller.signal.aborted || closed || job.status !== "phone" || !job.child) {
-        await track(client.release(order.requestId)).catch(() => {});
+        await releaseRejectedOrder(job, client, order.requestId);
         throw httpError(409, "任务已经不在手机号输入步骤，平台号码已释放");
       }
       Object.assign(job, {
         smsOrderId: order.requestId, smsNumber: order.number,
         smsStatus: "number_acquired", smsError: null,
+        ...orderMetadata(order, selectedRoute),
       });
       await persistence.saveMetadata(job);
       appendJobLog(job, `[sms] 已从 ${client.name} 获取手机号并提交，等待短信发送结果。\n`);
       await submitInputLocked(job, { action: "phone", value: order.number }, { source: "sms-provider" });
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (order?.requestId && job.smsOrderId === order.requestId) release(job, "error");
+      const failedRequestId = order?.requestId || error?.requestId;
+      if (failedRequestId && job.smsOrderId === failedRequestId) release(job, "error");
+      else if (error?.requestId && !releasedRequestIds.has(String(error.requestId))) {
+        // getNumber 已拿到 activation id 但号码格式校验失败时，仍要取消外部订单。
+        await releaseRejectedOrder(job, client, error.requestId);
+      }
+      if (!order && !job.smsOrderId) {
+        orders.delete(job);
+        job.smsClient = null;
+      }
       if (job.status === "phone") {
         job.smsStatus = "error";
         job.smsError = safeSmsProviderError(error, client.apiKey);
-        if (!order) job.smsClient = null;
         touchJob(job);
       }
       if (error.status) throw error;
@@ -130,6 +230,30 @@ export function createSmsAutomation({
     job.smsPollToken = null;
   }
 
+  // 请求当前订单的下一条短信。只有支持供应商级重发的适配器才执行
+  // status=3；Luban/自定义接码没有该能力时保持原有协议重发行为。
+  async function requestAnother(job) {
+    const client = job.smsClient;
+    const orderId = job.smsOrderId;
+    if (!client || !orderId || typeof client.requestAnother !== "function") return false;
+    if (job.smsCanGetAnotherSms === false) {
+      return false;
+    }
+    try {
+      await track(client.requestAnother(orderId));
+      job.smsStatus = "waiting_sms";
+      job.smsError = null;
+      touchJob(job);
+      return true;
+    } catch (error) {
+      job.smsStatus = "error";
+      job.smsError = safeSmsProviderError(error, client.apiKey);
+      touchJob(job);
+      if (error.status) throw error;
+      throw httpError(502, safeSmsProviderError(error, client.apiKey));
+    }
+  }
+
   function poll(job) {
     if (closed || !job.smsClient || !job.smsOrderId || job.smsPollToken
       || job.status !== "phone_otp" || !["number_acquired", "waiting_sms"].includes(job.smsStatus)) {
@@ -137,7 +261,14 @@ export function createSmsAutomation({
     }
     const controller = new AbortController();
     polls.set(job, controller);
-    return track(runPoll(job, controller));
+    const promise = runPoll(job, controller).catch((error) => {
+      if (controller.signal.aborted) return;
+      job.smsStatus = "error";
+      job.smsError = safeSmsProviderError(error);
+      appendJobLog(job, `[sms] 自动轮询异常：${job.smsError}\n`);
+      touchJob(job);
+    });
+    return track(promise);
   }
 
   async function runPoll(job, controller) {
@@ -145,6 +276,8 @@ export function createSmsAutomation({
     const orderId = job.smsOrderId;
     const client = job.smsClient;
     const startedAt = Date.now();
+    const shouldMarkReady = job.smsStatus === "number_acquired";
+    let nextPollDelayMs = pollIntervalMs;
     const current = () => !controller.signal.aborted && job.smsPollToken === token
       && job.smsOrderId === orderId && job.status === "phone_otp" && job.child;
     job.smsPollToken = token;
@@ -152,7 +285,7 @@ export function createSmsAutomation({
     job.smsError = null;
     touchJob(job);
     try {
-      if (client.markReady) {
+      if (shouldMarkReady && client.markReady) {
         await client.markReady(orderId, { signal: controller.signal }).catch((error) => {
           if (controller.signal.aborted) return;
           appendJobLog(job, `[sms] ${client.name} 更新号码就绪状态失败：${safeSmsProviderError(error)}\n`);
@@ -172,25 +305,29 @@ export function createSmsAutomation({
             }
             await withLock(job.email, async () => {
               if (!current()) return;
-              job.smsLastSubmittedCode = result.code;
               job.smsStatus = "submitting";
               job.smsError = null;
               appendJobLog(job, `[sms] 已从 ${client.name} 获取短信验证码并自动提交。\n`);
               await submitInputLocked(job, { action: "phone_otp", value: result.code }, { source: "sms-provider" });
+              // 只有协议输入已成功写入，才记为最近提交验证码；否则瞬时
+              // 提交失败时允许下一轮继续提交同一个有效验证码。
+              job.smsLastSubmittedCode = result.code;
             });
             return;
           }
           job.smsStatus = "waiting_sms";
           job.smsError = null;
+          nextPollDelayMs = pollIntervalMs;
         } catch (error) {
           if (controller.signal.aborted) return;
           if (!current()) return;
           job.smsStatus = error.terminal ? "error" : "waiting_sms";
           job.smsError = `${safeSmsProviderError(error)}，${error.terminal ? "可以手动输入验证码或更换手机号" : "正在自动重试"}`;
+          nextPollDelayMs = error.retryAfterMs || pollIntervalMs;
           touchJob(job);
           if (error.terminal) return;
         }
-        await delay(pollIntervalMs, undefined, { signal: controller.signal });
+        await delay(nextPollDelayMs, undefined, { signal: controller.signal });
       }
       if (current()) {
         job.smsStatus = "error";
@@ -213,20 +350,32 @@ export function createSmsAutomation({
     const client = job.smsClient;
     const providerName = job.smsProviderName || client?.name || "接码平台";
     stop(job);
+    if (orderId && client && !job.smsNumber && job.smsStatus === "error") {
+      return track(releaseRejectedOrder(job, client, orderId).then(() => {
+        job.smsOrderId = null;
+        return release(job, nextStatus, errorMessage);
+      }).catch(() => {}));
+    }
     orders.delete(job);
     Object.assign(job, {
       smsOrderId: null, smsNumber: null, smsClient: null, smsLastSubmittedCode: null,
       smsStatus: nextStatus, smsError: errorMessage,
     });
     if (nextStatus === "idle") {
-      Object.assign(job, { smsProviderId: null, smsProviderName: null, smsServiceLabel: null });
+      Object.assign(job, {
+        smsProviderId: null, smsProviderName: null, smsServiceLabel: null,
+        smsRoute: null, smsCountry: null, smsActualCost: null, smsActivationTime: null,
+        smsCanGetAnotherSms: null, smsActivationOperator: null,
+      });
     }
+    let cleanupPromise = Promise.resolve();
     if (orderId && client) {
-      void track(client.release(orderId)).catch(() => {
+      cleanupPromise = track(client.release(orderId)).catch(() => {
         appendJobLog(job, `[sms] ${providerName} 号码释放请求失败，请在平台控制台检查订单。\n`);
       });
     }
     if (job.outputPath) void persistence.saveMetadata(job).catch(() => {});
+    return cleanupPromise;
   }
 
   function complete(job) {
@@ -263,5 +412,5 @@ export function createSmsAutomation({
     return closePromise;
   }
 
-  return { acquire, options, poll, stop, release, complete, close };
+  return { acquire, options, poll, stop, requestAnother, release, complete, close };
 }

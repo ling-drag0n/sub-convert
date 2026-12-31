@@ -4,7 +4,7 @@ import { normalizeMailRequestConfig } from "../console/domain/mail-config.mjs";
 import { normalizeProxyPoolText } from "../../shared/proxy-pool.mjs";
 import { normalizeSub2ApiTarget, sameSub2ApiTarget } from "../../shared/sub2api-target.mjs";
 import { normalizeSub2ApiConfig } from "../console/domain/sub2api-config.mjs";
-import { createSmsProvider } from "../sms-providers.mjs";
+import { createSmsProvider, isSmsProviderConfigured } from "../sms-providers.mjs";
 import {
   buildFingerprintProfileRows,
   normalizeFingerprintSettings,
@@ -315,8 +315,8 @@ export function createAccessService({
         mailMethod: principal?.kind === "admin" ? secretSettings.integrations.mail?.method || "GET" : "GET",
         sub2apiConfigured: principal?.kind === "admin" && Boolean(secretSettings.integrations.sub2api?.baseUrl
           && secretSettings.integrations.sub2api?.adminApiKey),
-        smsConfigured: principal?.kind === "admin" && Boolean(secretSettings.integrations.sms?.providerId
-          && (secretSettings.integrations.sms?.config?.apiKey || secretSettings.integrations.sms?.config?.entries)),
+        smsConfigured: principal?.kind === "admin"
+          && isSmsProviderConfigured(secretSettings.integrations.sms?.providerId, secretSettings.integrations.sms?.config),
         smsProviderId: principal?.kind === "admin" ? secretSettings.integrations.sms?.providerId || null : null,
         proxyConfigured: Boolean(secretSettings.integrations.proxyUrl),
         proxyEnabled: secretSettings.integrations.proxyEnabled === true,

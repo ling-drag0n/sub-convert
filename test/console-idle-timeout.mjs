@@ -63,6 +63,7 @@ test("交互验证和收码轮询不会被空闲看门狗提前取消", () => {
     job({ status: "phone" }),
     job({ status: "phone_otp", smsStatus: "polling" }),
     job({ status: "mfa_otp" }),
+    job({ status: "starting", mailStatus: "baseline" }),
   ]) {
     assert.equal(
       isJobIdle(value, TIMEOUT_MS, Date.parse("2026-12-22T15:00:00.000Z")),

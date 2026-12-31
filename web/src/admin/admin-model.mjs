@@ -1,4 +1,5 @@
 import { normalizeProxyPoolText } from "../../../shared/proxy-pool.mjs";
+import { normalizeMailRetrievalConfig } from "../../../shared/mail-retrieval.mjs";
 import { normalizeSub2ApiTarget, sameSub2ApiTarget } from "../../../shared/sub2api-target.mjs";
 
 export const LIMIT_FIELDS = Object.freeze([
@@ -81,13 +82,20 @@ export function makeSettingsDraft(value, fingerprintProfiles = {}) {
   const sub2api = integrations.sub2api || {};
   const fingerprint = settings.fingerprint || {};
   const profileData = fingerprintProfiles || {};
+  const smsConfigValue = sms.config && typeof sms.config === "object" && !Array.isArray(sms.config)
+    ? Object.fromEntries(Object.entries(sms.config).filter(([key]) => key !== "configured"
+      && !/(?:api[_-]?key|token|password|secret|authorization|headers?|proxyUrl|entries)/i.test(key)))
+    : {};
   return {
     limits: { ...(settings.limits || {}) },
     mailMethod: mail.method || "GET",
     mailUrl: mail.url || "",
+    mailDetailUrl: mail.detailUrl || "",
+    mailMessagesPath: mail.messagesPath || "",
     mailHeaders: "",
     smsProviderId: sms.providerId || "",
-    smsConfig: "",
+    smsConfig: Object.keys(smsConfigValue).length ? JSON.stringify(smsConfigValue, null, 2) : "",
+    smsApiKey: "",
     savedSub2apiBaseUrl: sub2api.baseUrl || "",
     sub2apiBaseUrl: sub2api.baseUrl || "",
     sub2apiAdminKey: "",
@@ -150,12 +158,34 @@ function parseOptionalJson(value, label) {
   return parsed;
 }
 
+export function buildSmsPriceSelection(draft) {
+  const apiKey = String(draft.smsApiKey || "").trim();
+  if (!apiKey) return { source: "default" };
+  return {
+    source: "personal",
+    config: {
+      providerId: "smsbower",
+      config: { ...parseOptionalJson(draft.smsConfig, "短信配置"), apiKey },
+    },
+  };
+}
+
 export function buildSettingsPayload(draft) {
   const mailHeaders = parseOptionalJson(draft.mailHeaders, "邮件请求头");
-  const smsConfig = parseOptionalJson(draft.smsConfig, "短信配置");
+  const mailRetrieval = normalizeMailRetrievalConfig({
+    detailUrl: draft.mailDetailUrl,
+    messagesPath: draft.mailMessagesPath,
+  });
+  const parsedSmsConfig = parseOptionalJson(draft.smsConfig, "短信配置");
+  const smsConfig = draft.smsApiKey?.trim()
+    ? { ...(parsedSmsConfig || {}), apiKey: draft.smsApiKey.trim() }
+    : parsedSmsConfig;
   const mail = {
     method: draft.mailMethod,
-    url: draft.mailMethod === "POST" ? draft.mailUrl.trim() : "",
+    url: draft.mailUrl.trim(),
+    ...mailRetrieval,
+    ...(Object.hasOwn(draft, "mailDetailUrl") ? { detailUrl: mailRetrieval.detailUrl || "" } : {}),
+    ...(Object.hasOwn(draft, "mailMessagesPath") ? { messagesPath: mailRetrieval.messagesPath || "" } : {}),
   };
   if (draft.clearMailHeaders) mail.headers = null;
   else if (mailHeaders !== undefined) mail.headers = mailHeaders;

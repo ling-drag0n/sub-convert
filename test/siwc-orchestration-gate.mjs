@@ -64,7 +64,14 @@ async function post(adapter, body) {
       },
       body: JSON.stringify(body),
     });
-    return { status: response.status, body: await response.json() };
+    const text = await response.text();
+    if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
+      const events = text.trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(events.at(-1)?.type, "result");
+      assert.ok(events.slice(0, -1).every((event) => event.type === "progress"));
+      return { status: response.status, body: events.at(-1) };
+    }
+    return { status: response.status, body: JSON.parse(text) };
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

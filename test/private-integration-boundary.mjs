@@ -49,7 +49,7 @@ test("访客拥有公开模块时也只能使用个人 Sub2API/SMS，邮件省�
       },
       sms: {
         providerId: "smsbower",
-        config: { apiKey: "default-sms-secret", service: "dr", country: "1001" },
+        config: { apiKey: "default-sms-secret", service: "dr", country: "1001", maxPrice: "0.42" },
       },
       sub2api: {
         baseUrl: "http://default-sub2api.fixture",
@@ -130,7 +130,7 @@ test("访客拥有公开模块时也只能使用个人 Sub2API/SMS，邮件省�
         source: "personal",
         config: {
           providerId: "smsbower",
-          config: { apiKey: "personal-sms-secret", service: "dr", country: "1001" },
+          config: { apiKey: "personal-sms-secret", service: "dr", country: "1001", maxPrice: "0.42" },
         },
       },
     },

@@ -38,6 +38,7 @@ export function isJobIdle(job, timeoutMs, now = Date.now()) {
     !occupiesActiveSlot(job) ||
     ["canceling", "finalizing"].includes(job.status) ||
     INTERACTIVE_STATUSES.has(job.status) ||
+    job.mailStatus === "baseline" ||
     job.mailPollRunning === true ||
     job.smsStatus === "polling"
   ) return false;

@@ -30,7 +30,7 @@ import { closeHttpServer, consoleUrls, listen } from "./infrastructure/http-serv
 import { createConsoleHttpHandler } from "./http/console-handler.mjs";
 import { createConsoleApi, consoleFeatures } from "./http/console-api.mjs";
 import { readJson, sendJson } from "./http/responses.mjs";
-import { newSmsState, normalizeProxyUrl, restoredSmsState, sanitizeJob } from "./domain/job-policy.mjs";
+import { newSmsState, normalizeProxyUrl, sanitizeJob } from "./domain/job-policy.mjs";
 import { validMailUrl } from "./domain/mail-config.mjs";
 import { isActiveStatus } from "./domain/job-state.mjs";
 import { DirectTlsProfileCatalog } from "../tls-transport.mjs";
@@ -102,7 +102,6 @@ export async function createConsoleApplication(options = {}) {
     jobs, outputRoot: config.outputRoot, repository,
     recordStore: createJobRecordStore({ database }), secrets,
     input: { normalizeTotpSecret: input.normalizeTotpSecret, normalizeProxyUrl },
-    sms: { newState: newSmsState, restoredState: restoredSmsState },
     diagnostics: { sanitizeJob },
   });
   const sms = createSmsAutomation({

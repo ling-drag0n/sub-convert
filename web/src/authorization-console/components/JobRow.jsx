@@ -240,6 +240,9 @@ export function JobRow({
   const autoEmailWaiting = job.status === "email_otp"
     && job.autoEmailOtp
     && job.mailStatus !== "timeout";
+  const mailBaselineWaiting = job.autoEmailOtp
+    && ["starting", "working"].includes(job.status)
+    && ["baseline", "error"].includes(job.mailStatus);
   const inputConfig = autoEmailWaiting ? null : getInputConfig(job.status, job.currentPhone);
   const terminal = TERMINAL_JOB_STATUSES.includes(job.status);
   return (
@@ -294,14 +297,20 @@ export function JobRow({
           </div>
         </div>
       </td>
-      <td><StatusBadge status={job.status} /></td>
+      <td><StatusBadge status={job.status} job={job} /></td>
       <td className="step-cell">
         <div className="prompt-line">{job.prompt}</div>
         {job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}
         {job.autoRepairBlocked && <div className="row-error">号池监控已永久跳过：{extractResponseMessage(job.autoRepairBlockedReason || "")}</div>}
         {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
         {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
-        {job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
+        {job.mailApiError && (job.status === "email_otp" || mailBaselineWaiting) && <div className="mail-error">{mailBaselineWaiting ? "收件箱初始检查失败：" : ""}{job.mailApiError}</div>}
+        {mailBaselineWaiting && job.mailStatus === "baseline" && (
+          <div className="mail-status"><MailCheck size={13} />收件箱：正在检查旧验证码，完成后启动授权协议</div>
+        )}
+        {mailBaselineWaiting && job.mailStatus === "error" && (
+          <div className="mail-status"><CircleAlert size={13} />收件箱：初始检查失败，正在继续启动授权协议</div>
+        )}
         {job.status === "email_otp" && job.autoEmailOtp && job.mailStatus === "polling" && (
           <div className="mail-status"><MailCheck size={13} />收码接口：正在自动获取本次新邮箱验证码</div>
         )}

@@ -14,11 +14,16 @@ import {
 } from "lucide-react";
 import "../../ui/job-status.css";
 
-export function StatusBadge({ status }) {
+export function StatusBadge({ status, job }) {
+  const effectiveStatus = job?.mailStatus === "baseline"
+    && ["starting", "working"].includes(status)
+    ? "mail_baseline"
+    : status;
   const config = {
     queued: ["排队中", <LoaderCircle key="icon" size={14} />],
     starting: ["启动中", <LoaderCircle key="icon" className="spin" size={14} />],
     working: ["处理中", <LoaderCircle key="icon" className="spin" size={14} />],
+    mail_baseline: ["检查收件箱", <LoaderCircle key="icon" className="spin" size={14} />],
     password: ["待密码", <KeyRound key="icon" size={14} />],
     mfa_otp: ["待 2FA", <Shield key="icon" size={14} />],
     totp_starting: ["准备 2FA", <LoaderCircle key="icon" className="spin" size={14} />],
@@ -35,8 +40,8 @@ export function StatusBadge({ status }) {
     canceled: ["已取消", <Ban key="icon" size={14} />],
     reauth_required: ["待重新授权", <RefreshCw key="icon" size={14} />],
     resume_available: ["可继续", <RotateCcw key="icon" size={14} />],
-  }[status] || [status, null];
-  return <span className={`status-badge ${status}`}>{config[1]}{config[0]}</span>;
+  }[effectiveStatus] || [effectiveStatus, null];
+  return <span className={`status-badge ${effectiveStatus}`}>{config[1]}{config[0]}</span>;
 }
 
 export function LoginConfigBadges({ job }) {

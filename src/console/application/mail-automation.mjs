@@ -41,13 +41,15 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     );
     const personalAccountTarget = source === "personal"
       && config.method === "GET" && !config.url && validMailUrl(job.mailApiUrl);
-    const useConfiguredHeaders = configured || personalAccountTarget;
+    const useConfiguredRequest = configured || personalAccountTarget;
     return Object.freeze({
       source,
       method: configured ? config.method : "GET",
       url: configured ? config.url : validMailUrl(job.mailApiUrl) ? job.mailApiUrl : null,
-      headers: useConfiguredHeaders ? Object.freeze({ ...config.headers }) : Object.freeze({}),
+      headers: useConfiguredRequest ? Object.freeze({ ...config.headers }) : Object.freeze({}),
       body: configured && config.method === "POST" ? job.mailRequestBody || "" : "",
+      ...(useConfiguredRequest && config.detailUrl ? { detailUrl: config.detailUrl } : {}),
+      ...(useConfiguredRequest && config.messagesPath ? { messagesPath: config.messagesPath } : {}),
       configured,
     });
   }
@@ -57,6 +59,8 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
       method: context.method,
       headers: context.headers,
       body: context.body,
+      ...(context.detailUrl ? { detailUrl: context.detailUrl } : {}),
+      ...(context.messagesPath ? { messagesPath: context.messagesPath } : {}),
     };
   }
 
@@ -74,6 +78,13 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
     const controller = new AbortController();
     requests.get(job)?.abort();
     requests.set(job, controller);
+    const baselinePrompt = "正在检查收件箱旧验证码";
+    const shouldAnnounce = job.mailStatus !== "baseline" || job.prompt !== baselinePrompt;
+    job.mailStatus = "baseline";
+    job.mailApiError = null;
+    job.prompt = baselinePrompt;
+    touchJob(job);
+    if (shouldAnnounce) appendJobLog(job, "[mail] 开始检查收件箱并记录旧验证码，完成后启动授权协议。\n");
     return track((async () => {
       try {
         const candidates = await fetchMailboxOtpCandidates(context.url, {
@@ -89,6 +100,7 @@ export function createMailAutomation({ submitCode, pollIntervalMs = 2_500, timeo
         if (controller.signal.aborted) return;
         job.mailStatus = "error";
         job.mailApiError = safeMailError(error, context.headers);
+        job.prompt = "收件箱初始检查失败，正在继续启动授权协议";
         appendJobLog(job, `[mail] 首次读取收码接口失败：${job.mailApiError}\n`);
       } finally {
         if (requests.get(job) === controller) requests.delete(job);

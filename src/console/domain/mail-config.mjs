@@ -1,4 +1,5 @@
 import { httpError } from "./job-policy.mjs";
+import { normalizeMailRetrievalConfig } from "../../../shared/mail-retrieval.mjs";
 
 const FORBIDDEN_HEADERS = new Set([
   "connection", "content-length", "host", "keep-alive", "proxy-authorization",
@@ -45,5 +46,11 @@ export function normalizeMailRequestConfig(value) {
   if (url && (new URL(url).username || new URL(url).password)) {
     throw httpError(400, "邮件接码 URL 不接受内嵌账号密码，请使用请求头");
   }
-  return { method, url: validMailUrl(url) ? url : null, headers };
+  let retrieval;
+  try {
+    retrieval = normalizeMailRetrievalConfig(config);
+  } catch (error) {
+    throw httpError(400, error.message);
+  }
+  return { method, url: validMailUrl(url) ? url : null, headers, ...retrieval };
 }

@@ -307,7 +307,7 @@ test("短信选项允许有 sms 权限的 Key 使用个人配置，不要求管�
     integrations: {
       sms: {
         providerId: "smsbower",
-        config: { apiKey: "default-sms-key", service: "dr", country: "1001" },
+        config: { apiKey: "default-sms-key", service: "dr", country: "1001", maxPrice: "0.42" },
       },
     },
   }, { method: "PATCH" });
@@ -323,7 +323,7 @@ test("短信选项允许有 sms 权限的 Key 使用个人配置，不要求管�
         source: "personal",
         config: {
           providerId: "smsbower",
-          config: { apiKey: "personal-sms-key", service: "dr", country: "1001" },
+          config: { apiKey: "personal-sms-key", service: "dr", country: "1001", maxPrice: "0.42" },
         },
       },
     },

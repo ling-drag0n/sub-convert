@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { mailFieldAt, normalizeMailRetrievalConfig } from "../shared/mail-retrieval.mjs";
+import { resolveMailRequestPreset } from "./mail-request-presets.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -6,9 +8,10 @@ const OTP_PATTERN = /(?:^|\D)(\d{6})(?!\d)/g;
 const CONTENT_KEY_PATTERN = /(?:body|content|text|html|message|subject|snippet|preview|payload|data|mail)/i;
 const CODE_KEY_PATTERN = /(?:code|otp|verification|verify|验证码|校验码)/i;
 const CODE_CONTEXT_PATTERN = /(?:openai|chatgpt|verification|verify|security\s*code|one[- ]time|\botp\b|验证码|校验码|一次性)/i;
-const MESSAGE_ID_KEY_PATTERN = /^(?:id|uid|uuid|message_?id|mail_?id|email_?id)$/i;
+const MESSAGE_ID_KEY_PATTERN = /^(?:id|uid|uuid|cursor|message_?id|mail_?id|email_?id)$/i;
 const MESSAGE_TIME_KEY_PATTERN = /(?:created|received|delivered|sent|arrival|timestamp|date|time|updated)(?:_?at|_?on|_?time)?$/i;
 const TEXT_TIME_PATTERN = /\b(20\d{2}[-\/.]\d{1,2}[-\/.]\d{1,2}[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)\b/g;
+const MAIL_DETAIL_LIMIT = 5;
 
 export function validateMailApiUrl(value) {
   try {
@@ -23,7 +26,11 @@ export async function fetchMailboxOtpCandidates(url, options = {}) {
   if (!validateMailApiUrl(url)) throw new Error("收码接口必须是有效的 HTTP 或 HTTPS 地址");
 
   const fetchImpl = options.fetchImpl || fetch;
-  const request = options.request && typeof options.request === "object" ? options.request : {};
+  const input = options.request && typeof options.request === "object" ? options.request : {};
+  const preset = resolveMailRequestPreset(url, { ...input, method: String(input.method || "GET").toUpperCase() });
+  const request = preset?.request || input;
+  const targetUrl = preset?.url || url;
+  const retrieval = normalizeMailRetrievalConfig(request);
   const method = String(request.method || "GET").toUpperCase();
   const requestBody = method === "POST" ? String(request.body || "") : "";
   const headers = new Headers({
@@ -31,32 +38,144 @@ export async function fetchMailboxOtpCandidates(url, options = {}) {
     "user-agent": "Mozilla/5.0 ChatGPT-Onboarding-Console/1.0",
   });
   Object.entries(request.headers || {}).forEach(([name, value]) => headers.set(name, String(value)));
+  headers.set("cache-control", "no-cache");
+  headers.set("pragma", "no-cache");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs || DEFAULT_TIMEOUT_MS);
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
     : controller.signal;
-  let response;
   try {
     signal.throwIfAborted();
-    response = await fetchImpl(url, {
+    const read = async (requestUrl, init, stage) => {
+      signal.throwIfAborted();
+      const response = await fetchImpl(requestUrl, {
+        ...init, headers, signal, cache: "no-store",
+      });
+      if (!response.ok) throw Object.assign(new Error(`${stage}返回 HTTP ${response.status}`), { httpStatus: response.status });
+      const raw = await readLimitedText(response, MAX_RESPONSE_BYTES);
+      signal.throwIfAborted();
+      return raw;
+    };
+    const raw = await read(targetUrl, {
       method,
-      headers,
       ...(method === "POST" && requestBody ? { body: requestBody } : {}),
-      redirect: "follow",
-      signal,
+      redirect: retrieval.detailUrl || preset ? "error" : "follow",
+    }, "收码接口");
+    const payload = parseMailboxJson(raw);
+    const messages = findMailboxMessages(payload, retrieval.messagesPath);
+    const hasDetailLinks = messages?.some((message) => messageDetailLink(message));
+    if (!retrieval.detailUrl && !hasDetailLinks) {
+      const candidates = extractMailboxOtpCandidates(retrieval.messagesPath ? JSON.stringify(messages) : raw);
+      if (!candidates.length && messages?.some(isMailSummary)) {
+        throw new Error("收件箱只返回邮件摘要，请配置正文地址模板或使用包含邮件正文的接口");
+      }
+      return candidates;
+    }
+    if (!messages) throw new Error("收件箱未返回邮件列表，请核对列表字段路径");
+    return await fetchMessageCandidates(messages, {
+      targetUrl, retrieval, read, subjectPattern: preset?.subjectPattern,
     });
-    if (!response.ok) throw new Error(`收码接口返回 HTTP ${response.status}`);
-    const raw = await readLimitedText(response, MAX_RESPONSE_BYTES);
-    signal.throwIfAborted();
-    return extractMailboxOtpCandidates(raw);
   } catch (error) {
     if (options.signal?.aborted) throw options.signal.reason;
     if (error?.name === "AbortError") throw new Error("收码接口请求超时");
+    const headerSecrets = Object.values(request.headers || {}).map(String).filter(Boolean);
+    const headerMessage = headerSecrets.reduce((text, secret) => text.split(secret).join("<已隐藏请求头>"), String(error?.message || error));
+    const message = (preset?.sensitiveValues || []).reduce((text, secret) => text.split(secret).join("[已隐藏]"), headerMessage);
+    if (message !== String(error?.message || error)) {
+      const sanitized = new Error(message);
+      if (error?.name) sanitized.name = error.name;
+      if (error?.code) sanitized.code = error.code;
+      if (error?.httpStatus) sanitized.httpStatus = error.httpStatus;
+      throw sanitized;
+    }
     throw error;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function parseMailboxJson(raw) {
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+function findMailboxMessages(payload, path) {
+  if (path) {
+    const messages = mailFieldAt(payload, path);
+    if (!Array.isArray(messages)) throw new Error(`邮件列表字段 ${path} 不是数组`);
+    return messages;
+  }
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== "object") return null;
+  for (const key of ["messages", "items", "results", "mails", "emails", "list", "rows"]) {
+    if (Array.isArray(payload[key])) return payload[key];
+  }
+  for (const key of ["data", "result", "payload"]) {
+    const messages = findMailboxMessages(payload[key]);
+    if (messages) return messages;
+  }
+  return null;
+}
+
+function messageDetailLink(message) {
+  const link = message?.detail_url || message?.detailUrl || message?.url || message?.href
+    || message?.links?.self || message?.detail;
+  if (typeof link === "string") return link;
+  return link?.href || link?.url || link?.link || "";
+}
+
+function isMailSummary(message) {
+  return message && typeof message === "object"
+    && (extractMessageMetadata(message).messageId || message.subject)
+    && !["body", "body_html", "content", "text", "html", "code", "otp"].some((key) => Object.hasOwn(message, key));
+}
+
+async function fetchMessageCandidates(items, { targetUrl, retrieval, read, subjectPattern }) {
+  const messages = items
+    .filter((message) => message && typeof message === "object"
+      && (!subjectPattern || !message.subject || subjectPattern.test(String(message.subject))))
+    .map((message) => ({ message, receivedAt: extractMessageMetadata(message).receivedAt }))
+    .sort((left, right) => (right.receivedAt || 0) - (left.receivedAt || 0)
+      || (Number(right.message.cursor) || 0) - (Number(left.message.cursor) || 0));
+
+  let missingDetailError;
+  for (const { message: summary } of messages.slice(0, MAIL_DETAIL_LIMIT)) {
+    const inline = extractMailboxOtpCandidates(JSON.stringify(summary));
+    if (inline.length) return inline;
+    const template = retrieval.detailUrl;
+    const link = template ? template.replace(/\{([\w$.-]+)\}/g, (_match, field) => {
+      const value = mailFieldAt(summary, field);
+      if (value == null || value === "") throw new Error(`邮件摘要缺少正文地址所需的 ${field} 字段`);
+      return encodeURIComponent(String(value));
+    }) : messageDetailLink(summary);
+    if (!link) {
+      if (isMailSummary(summary)) missingDetailError = new Error("收件箱只返回邮件摘要，请配置正文地址模板");
+      continue;
+    }
+    const detailUrl = new URL(link, targetUrl);
+    if (detailUrl.origin !== new URL(targetUrl).origin) throw new Error("邮件正文地址必须与列表接口同源");
+    let raw;
+    try {
+      raw = await read(detailUrl.href, { method: "GET", redirect: "error" }, "邮件正文接口");
+    } catch (error) {
+      // 单封邮件已删除不应挡住下一封；鉴权、限频和网络错误仍原样报告。
+      if (![404, 410].includes(error.httpStatus)) throw error;
+      missingDetailError = error;
+      continue;
+    }
+    const detail = parseMailboxJson(raw);
+    if (detail && ["pending", "loading", "processing", "unavailable"].includes(detail.body_status)) continue;
+    const metadata = mergeMessageMetadata(extractMessageMetadata(summary),
+      detail && typeof detail === "object" ? extractMessageMetadata(detail) : {});
+    const candidates = extractMailboxOtpCandidates(JSON.stringify({
+      ...(metadata.messageId ? { id: metadata.messageId } : {}),
+      ...(metadata.receivedAt ? { received_at: new Date(metadata.receivedAt).toISOString() } : {}),
+      data: detail ?? raw,
+    }));
+    if (candidates.length) return candidates;
+  }
+  if (missingDetailError) throw missingDetailError;
+  return [];
 }
 
 export function filterMailboxOtpCandidatesByRequestTime(candidates, requestedAt) {
@@ -132,7 +251,7 @@ function collectTextSources(value, currentPath, output, seen, inheritedMetadata)
     Number.isInteger(value) &&
     value >= 100000 &&
     value <= 999999 &&
-    CODE_KEY_PATTERN.test(currentPath)
+    (currentPath === "$" || CODE_KEY_PATTERN.test(currentPath))
   ) {
     output.push({ path: currentPath, text: String(value), ...inheritedMetadata });
     return;
@@ -144,8 +263,10 @@ function collectTextSources(value, currentPath, output, seen, inheritedMetadata)
     value.forEach((item, index) => collectTextSources(item, `${currentPath}[${index}]`, output, seen, inheritedMetadata));
     return;
   }
-  const metadata = { ...inheritedMetadata, ...extractMessageMetadata(value) };
+  const metadata = mergeMessageMetadata(inheritedMetadata, extractMessageMetadata(value));
   Object.entries(value).forEach(([key, item]) => {
+    // 邮件 ID、游标和时间是去重/时序信息，六位 ID 也不是验证码。
+    if (MESSAGE_ID_KEY_PATTERN.test(key) || MESSAGE_TIME_KEY_PATTERN.test(key)) return;
     collectTextSources(item, `${currentPath}.${key}`, output, seen, metadata);
   });
 }
@@ -153,15 +274,33 @@ function collectTextSources(value, currentPath, output, seen, inheritedMetadata)
 function extractMessageMetadata(value) {
   let messageId = null;
   let receivedAt = null;
+  let timePriority = Infinity;
   Object.entries(value).forEach(([key, item]) => {
     if (item == null || !["string", "number", "bigint"].includes(typeof item)) return;
     if (!messageId && MESSAGE_ID_KEY_PATTERN.test(key)) messageId = String(item).trim() || null;
-    if (!receivedAt && MESSAGE_TIME_KEY_PATTERN.test(key)) receivedAt = parseTimestamp(item);
+    if (MESSAGE_TIME_KEY_PATTERN.test(key)) {
+      const priority = /^(?:received|delivered|arrival)/i.test(key) ? 0
+        : /^sent/i.test(key) ? 1 : /^created/i.test(key) ? 2 : /^updated/i.test(key) ? 4 : 3;
+      const timestamp = parseTimestamp(item);
+      if (timestamp && priority < timePriority) {
+        receivedAt = timestamp;
+        timePriority = priority;
+      }
+    }
   });
   return {
     ...(messageId ? { messageId } : {}),
-    ...(receivedAt ? { receivedAt } : {}),
+    ...(receivedAt ? { receivedAt, receivedAtPriority: timePriority } : {}),
   };
+}
+
+function mergeMessageMetadata(parent, child) {
+  const metadata = { ...parent, ...child };
+  if (parent.receivedAt && (!child.receivedAt || parent.receivedAtPriority <= child.receivedAtPriority)) {
+    metadata.receivedAt = parent.receivedAt;
+    metadata.receivedAtPriority = parent.receivedAtPriority;
+  }
+  return metadata;
 }
 
 function findNearestTimestamp(text, targetIndex) {

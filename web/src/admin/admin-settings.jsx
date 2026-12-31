@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
   Fingerprint,
@@ -10,7 +10,12 @@ import {
 } from "lucide-react";
 import { MODULES } from "../../../shared/access-contract.mjs";
 import { parseProxyPool } from "../../../shared/proxy-pool.mjs";
+import { consoleJson } from "../api/console-client.mjs";
+import { formatSmsCountryName } from "../authorization-console/model/sms.mjs";
+import { normalizeSmsBowerRoutes } from "../authorization-console/model/settings.mjs";
+import { SmsPricePicker } from "../authorization-console/components/SmsPricePicker.jsx";
 import {
+  buildSmsPriceSelection,
   canReuseSub2ApiKey,
   changeSub2ApiTarget,
   countConfiguredSecrets,
@@ -76,6 +81,121 @@ function setLimit(setDraft, key, value) {
   }));
 }
 
+function parseSmsRoutes(value) {
+  try {
+    return normalizeSmsBowerRoutes(JSON.parse(String(value || "{}")));
+  } catch {
+    return [];
+  }
+}
+
+function SmsBowerAdminEditor({ draft, setDraft }) {
+  const [routes, setRoutes] = useState(() => parseSmsRoutes(draft.smsConfig));
+  const [options, setOptions] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [optionsQueried, setOptionsQueried] = useState(false);
+  const [optionsError, setOptionsError] = useState("");
+  const optionsRequest = useRef(null);
+
+  useEffect(() => {
+    setRoutes(parseSmsRoutes(draft.smsConfig));
+  }, [draft.smsConfig]);
+
+  useEffect(() => {
+    optionsRequest.current?.abort();
+    optionsRequest.current = null;
+    setOptions([]);
+    setOptionsQueried(false);
+    setOptionsError("");
+    setLoading(false);
+    return () => optionsRequest.current?.abort();
+  }, [draft.smsApiKey, draft.smsConfigured]);
+
+  function writeRoutes(nextRoutes) {
+    try {
+      const config = JSON.parse(draft.smsConfig || "{}");
+      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
+      const normalized = normalizeSmsBowerRoutes({ routes: nextRoutes.map((route, index) => ({
+        ...route,
+        countryLabel: formatSmsCountryName(route),
+        minPrice: Number(route.minPrice) > 0 ? String(route.minPrice) : "",
+        maxPrice: String(route.maxPrice ?? route.price),
+        priority: index + 1,
+        enabled: true,
+      })) });
+      setRoutes(normalized);
+      const first = normalized[0];
+      setField(setDraft, "smsConfig", JSON.stringify({
+        ...config,
+        routes: normalized,
+        country: first?.country || "",
+        countryLabel: first?.countryLabel || "",
+        minPrice: first?.minPrice || "",
+        maxPrice: first?.maxPrice || "",
+      }));
+      setError("");
+    } catch {
+      setError("短信配置必须是有效的 JSON 对象，请修正后再选择路线");
+    }
+  }
+
+  async function loadOptions() {
+    setLoading(true);
+    setError("");
+    setOptionsError("");
+    optionsRequest.current?.abort();
+    const controller = new AbortController();
+    optionsRequest.current = controller;
+    try {
+      const data = await consoleJson("/api/sms-providers/smsbower/options", {
+        method: "POST",
+        ensureSession: false,
+        body: JSON.stringify({ integrations: { sms: buildSmsPriceSelection(draft) } }),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
+      setOptions(Array.isArray(data.options) ? data.options : []);
+      setOptionsQueried(true);
+    } catch (requestError) {
+      if (controller.signal.aborted || optionsRequest.current !== controller) return;
+      setOptionsQueried(true);
+      setOptionsError(requestError instanceof Error ? requestError.message : String(requestError));
+    } finally {
+      if (optionsRequest.current === controller) {
+        optionsRequest.current = null;
+        setLoading(false);
+      }
+    }
+  }
+
+  return (
+    <div className="admin-field-wide admin-smsbower-editor">
+      <div className="admin-field-hint">SMSBower V2 价格档位与备用路线。API Key 留空表示保持已保存的服务端密文。</div>
+      <Field label={`SMSBower API Key${draft.smsConfigured ? "（已配置，留空保持）" : ""}`} wide>
+        <input
+          type="password"
+          value={draft.smsApiKey || ""}
+          onChange={(event) => setField(setDraft, "smsApiKey", event.target.value)}
+          placeholder={draft.smsConfigured ? "已配置，不回显" : "输入 SMSBower API Key"}
+          autoComplete="new-password"
+        />
+      </Field>
+      <SmsPricePicker
+        options={options}
+        routes={routes}
+        loading={loading}
+        hasQueried={optionsQueried}
+        canLoad={Boolean(draft.smsApiKey?.trim() || draft.smsConfigured)}
+        error={optionsError}
+        onLoad={() => void loadOptions()}
+        onChange={writeRoutes}
+      />
+      {error ? <div className="admin-dialog-error" role="alert">{error}</div> : null}
+    </div>
+  );
+}
+
 export function AccessPolicyPanel({ modules = MODULES, policies = {}, onChange, busy = false }) {
   return (
     <section className="admin-card admin-policy-card" aria-labelledby="admin-policy-title">
@@ -138,11 +258,25 @@ function ChannelFields({ draft, setDraft }) {
           <option value="POST">POST</option>
         </select>
       </Field>
-      <Field label="邮件请求 URL（POST）" hint="仅 POST 请求使用。">
+      <Field label="邮件请求 URL" hint="GET/POST 都可使用；列表模式把这里作为列表或直接取码地址。">
         <input
           value={draft.mailUrl || ""}
           onChange={(event) => setField(setDraft, "mailUrl", event.target.value)}
-          placeholder="https://mail.example/api"
+          placeholder="https://mail.example/api/messages"
+        />
+      </Field>
+      <Field label="邮件正文地址模板" hint="可选，例如 /v1/inbox/messages/{cursor}；支持 {id}、{cursor} 等字段。">
+        <input
+          value={draft.mailDetailUrl || ""}
+          onChange={(event) => setField(setDraft, "mailDetailUrl", event.target.value)}
+          placeholder="/v1/inbox/messages/{cursor}"
+        />
+      </Field>
+      <Field label="邮件列表字段路径" hint="可选，例如 messages 或 data.messages；留空自动识别。">
+        <input
+          value={draft.mailMessagesPath || ""}
+          onChange={(event) => setField(setDraft, "mailMessagesPath", event.target.value)}
+          placeholder="messages"
         />
       </Field>
       <Field
@@ -175,18 +309,22 @@ function ChannelFields({ draft, setDraft }) {
           placeholder="luban / smsbower / custom"
         />
       </Field>
-      <Field
-        label={`短信配置 JSON${draft.smsConfigured ? "（已配置，留空保持）" : ""}`}
-        hint="输入供应商配置对象；不会回显已保存密钥。"
-      >
-        <textarea
-          value={draft.smsConfig || ""}
-          disabled={draft.clearSmsConfig}
-          onChange={(event) => setField(setDraft, "smsConfig", event.target.value)}
-          placeholder={'{"apiKey":"..."}'}
-          spellCheck="false"
-        />
-      </Field>
+      {String(draft.smsProviderId || "").trim().toLowerCase() === "smsbower" && !draft.clearSmsConfig
+        ? <SmsBowerAdminEditor draft={draft} setDraft={setDraft} />
+        : (
+          <Field
+            label={`短信配置 JSON${draft.smsConfigured ? "（已配置，留空保持）" : ""}`}
+            hint="输入供应商配置对象；不会回显已保存密钥。"
+          >
+            <textarea
+              value={draft.smsConfig || ""}
+              disabled={draft.clearSmsConfig}
+              onChange={(event) => setField(setDraft, "smsConfig", event.target.value)}
+              placeholder={'{"apiKey":"..."}'}
+              spellCheck="false"
+            />
+          </Field>
+        )}
       {draft.smsConfigured ? (
         <label className="admin-toggle admin-field-wide">
           <input
