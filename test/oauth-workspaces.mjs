@@ -31,7 +31,7 @@ test("normalizeOAuthWorkspaces returns an empty list for non-arrays", () => {
   assert.deepEqual(normalizeOAuthWorkspaces("workspace"), []);
 });
 
-test("selectOAuthWorkspace prefers the first organization by default", () => {
+test("selectOAuthWorkspace uses the first workspace in upstream order by default", () => {
   const workspaces = normalizeOAuthWorkspaces([
     { id: "first-team", name: "First Team", kind: "team" },
     { id: "org", name: "Organization", kind: "organization" },
@@ -39,18 +39,25 @@ test("selectOAuthWorkspace prefers the first organization by default", () => {
   ]);
 
   assert.deepEqual(selectOAuthWorkspace(workspaces), {
-    id: "org",
-    name: "Organization",
-    kind: "organization",
+    id: "first-team",
+    name: "First Team",
+    kind: "team",
   });
 });
 
-test("selectOAuthWorkspace falls back to the first valid workspace without an organization", () => {
+test("selectOAuthWorkspace uses the first valid workspace and returns null for an empty list", () => {
   assert.equal(
-    selectOAuthWorkspace([{ id: "first", name: "First", kind: "team" }]).id,
+    selectOAuthWorkspace([null, { id: " " }, { id: "first", name: "First", kind: "team" }]).id,
     "first",
   );
   assert.equal(selectOAuthWorkspace([]), null);
+});
+
+test("默认选择跟随本次列表顺序变化，不保留上次首项", () => {
+  const personal = { id: "personal", name: "Personal", kind: "personal" };
+  const organization = { id: "org", name: "Organization", kind: "organization" };
+  assert.equal(selectOAuthWorkspace([personal, organization]).id, "personal");
+  assert.equal(selectOAuthWorkspace([organization, personal]).id, "org");
 });
 
 test("selectOAuthWorkspace returns an explicitly requested workspace", () => {

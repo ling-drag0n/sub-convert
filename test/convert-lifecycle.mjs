@@ -20,6 +20,31 @@ test("清空转换页后，延迟文件读取不会重新导入账号", async (t
   assert.equal(fixture.notifications.length, 0);
 });
 
+test("文件和文件夹选择先快照再清空 input，重复选择同一路径仍能导入", async (t) => {
+  const fixture = createFixture(t);
+  const first = deferred();
+  fixture.selectFiles("file", "same.json", first.promise);
+  assert.equal(fixture.elements.fileInput.value, "");
+  first.resolve(credential("first@example.test"));
+  await flush();
+
+  fixture.controller.clear();
+  const second = deferred();
+  fixture.selectFiles("file", "same.json", second.promise);
+  assert.equal(fixture.elements.fileInput.value, "");
+  second.resolve(credential("second@example.test"));
+  await flush();
+  assert.deepEqual(fixture.accounts.records().map((record) => record.email), ["second@example.test"]);
+
+  fixture.controller.clear();
+  const folder = deferred();
+  fixture.selectFiles("folder", "same.json", folder.promise);
+  assert.equal(fixture.elements.folderInput.value, "");
+  folder.resolve(credential("folder@example.test"));
+  await flush();
+  assert.deepEqual(fixture.accounts.records().map((record) => record.email), ["folder@example.test"]);
+});
+
 test("并行文件读取只提交最新一次导入", async (t) => {
   const fixture = createFixture(t);
   const first = deferred();
@@ -87,6 +112,25 @@ function createFixture(t) {
         configurable: true, value: [{ name, text: () => text }],
       });
       elements.fileInput.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    },
+    selectFiles(kind, name, text) {
+      const input = kind === "folder" ? elements.folderInput : elements.fileInput;
+      let selected = true;
+      const files = [{ name, text: () => text }];
+      let value = "selected";
+      Object.defineProperty(input, "files", {
+        configurable: true,
+        get: () => selected ? files : [],
+      });
+      Object.defineProperty(input, "value", {
+        configurable: true,
+        get: () => value,
+        set: next => {
+          value = next;
+          selected = Boolean(next);
+        },
+      });
+      input.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     },
   };
 }

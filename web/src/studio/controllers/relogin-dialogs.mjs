@@ -7,17 +7,21 @@ import {
   normalizeVerificationCode,
   phoneChallengeMessage
 } from "../domain/relogin-input.mjs";
+import { createChallengeExpiredError } from "../lib/concurrency.mjs";
 
-function openDialog(dialog, modal = true) {
-  if (!dialog) return;
-  const method = modal && dialog.showModal ? "showModal" : "show";
-  if (dialog.open) return;
-  dialog[method]?.();
+function openDialog(dialog) {
+  if (!dialog || dialog.open) return;
+  dialog.showModal?.();
 }
 
 function closeDialog(dialog) {
   if (!dialog?.close) return;
   if (dialog.open || dialog.hasAttribute?.("open")) dialog.close();
+}
+
+function focusDialogInput(input) {
+  input?.focus({ preventScroll: true });
+  input?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 }
 
 function setButtonLabel(button, value) {
@@ -30,6 +34,7 @@ export function createReloginDialogs({
   lifecycle,
   parseRecoveryCandidate = () => undefined,
   onChallengeCancel = () => {},
+  onChallengeDismiss = () => {},
   onDialogOwnerChange = () => {}
 } = {}) {
   if (!elements || !lifecycle) {
@@ -40,9 +45,12 @@ export function createReloginDialogs({
   let disposed = false;
   let resolveReloginConfirmation;
   let resolveEmailCode;
+  let rejectEmailCode;
   let resolvePhoneChallenge;
+  let rejectPhoneChallenge;
   let resolveProbeConfirmation;
   let resolveRecovery;
+  let rejectRecovery;
   let emailCodeClock;
   let phoneCodeClock;
   let recoveryDialogTimer;
@@ -111,12 +119,17 @@ export function createReloginDialogs({
     });
   }
 
-  function closeEmailCodeDialog(value) {
+  function closeEmailCodeDialog(value, error) {
     const resolve = resolveEmailCode;
+    const reject = rejectEmailCode;
     resolveEmailCode = undefined;
+    rejectEmailCode = undefined;
     clearEmailCodeClock();
     closeDialog(elements.reloginEmailCodeDialog);
-    if (elements.reloginEmailCodeInput) elements.reloginEmailCodeInput.value = "";
+    if (elements.reloginEmailCodeInput) {
+      elements.reloginEmailCodeInput.value = "";
+      elements.reloginEmailCodeInput.removeAttribute("aria-invalid");
+    }
     if (elements.reloginEmailCodeAccount) {
       elements.reloginEmailCodeAccount.textContent = "当前账号";
     }
@@ -127,14 +140,17 @@ export function createReloginDialogs({
     if (elements.submitReloginEmailCode) {
       elements.submitReloginEmailCode.disabled = true;
     }
-    resolve?.(value);
+    if (error) reject?.(error);
+    else resolve?.(value);
   }
 
   // 关闭弹窗不等于取消验证；挑战仍由重登行内控件接管，避免弹窗被遮挡时
   // 只能重新发起整次登录。显式“取消登录”仍调用 closeEmailCodeDialog(null)。
   function dismissEmailCodeDialog() {
-    elements.reloginEmailCodeDialog?.removeAttribute("open");
     closeDialog(elements.reloginEmailCodeDialog);
+    onChallengeDismiss(dialogOwnerUid, {
+      emailCode: elements.reloginEmailCodeInput?.value || ""
+    });
   }
 
   function showEmailCodeDialog(candidate, challenge) {
@@ -176,16 +192,16 @@ export function createReloginDialogs({
           ? `${seconds} 秒`
           : "已过期";
       }
-      if (!seconds) closeEmailCodeDialog(null);
+      if (!seconds) closeEmailCodeDialog(null, createChallengeExpiredError());
     };
     tick();
     emailCodeClock = scope.interval(tick, 1000);
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
       resolveEmailCode = resolve;
-      // 邮箱挑战同时保留表格内联输入；使用非模态 dialog，避免弹窗遮住
-      // 行内输入框，用户可按账号行或弹窗任一入口提交同一 challenge。
-      openDialog(elements.reloginEmailCodeDialog, false);
-      queueMicrotask(() => elements.reloginEmailCodeInput?.focus());
+      rejectEmailCode = reject;
+      // 弹窗统一使用浏览器模态层；切换到表格填写时只收起，不取消验证。
+      openDialog(elements.reloginEmailCodeDialog);
+      queueMicrotask(() => focusDialogInput(elements.reloginEmailCodeInput));
     });
   }
 
@@ -193,9 +209,11 @@ export function createReloginDialogs({
     return channel === "whatsapp" ? "WhatsApp" : "短信";
   }
 
-  function closePhoneDialog(value) {
+  function closePhoneDialog(value, error) {
     const resolve = resolvePhoneChallenge;
+    const reject = rejectPhoneChallenge;
     resolvePhoneChallenge = undefined;
+    rejectPhoneChallenge = undefined;
     clearPhoneCodeClock();
     phoneChallengePending = false;
     elements.reloginPhoneDialog?.removeAttribute("aria-busy");
@@ -226,14 +244,19 @@ export function createReloginDialogs({
       elements.submitReloginPhone.disabled = true;
       setButtonLabel(elements.submitReloginPhone, "提交验证码");
     }
-    resolve?.(value);
+    if (error) reject?.(error);
+    else resolve?.(value);
   }
 
   // 保留 resolvePhoneChallenge 和倒计时，让表格中的手机号/验证码控件可以
   // 在弹窗关闭后继续提交同一个 challenge。
   function dismissPhoneDialog() {
-    elements.reloginPhoneDialog?.removeAttribute("open");
     closeDialog(elements.reloginPhoneDialog);
+    onChallengeDismiss(dialogOwnerUid, {
+      phoneNumber: elements.reloginPhoneNumberInput?.value || "",
+      phoneCode: elements.reloginPhoneCodeInput?.value || "",
+      phoneChannel
+    });
   }
 
   function submitPhoneChallenge(value) {
@@ -241,6 +264,7 @@ export function createReloginDialogs({
     if (!resolve || phoneChallengePending) return;
     phoneChallengePending = true;
     resolvePhoneChallenge = undefined;
+    rejectPhoneChallenge = undefined;
     clearPhoneCodeClock();
     elements.reloginPhoneExpiry.textContent = "提交中";
     elements.reloginPhoneDialog?.setAttribute("aria-busy", "true");
@@ -346,26 +370,28 @@ export function createReloginDialogs({
           ? `${seconds} 秒`
           : "已过期";
       }
-      if (!seconds) closePhoneDialog(null);
+      if (!seconds) closePhoneDialog(null, createChallengeExpiredError());
     };
     tick();
     phoneCodeClock = scope.interval(tick, 1000);
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
       resolvePhoneChallenge = resolve;
-      // 手机号挑战同样允许在表格行内填写，弹窗只提供聚焦的快捷入口。
-      openDialog(elements.reloginPhoneDialog, false);
-      queueMicrotask(() =>
-        (numberStep
+      rejectPhoneChallenge = reject;
+      openDialog(elements.reloginPhoneDialog);
+      queueMicrotask(() => focusDialogInput(
+        numberStep
           ? elements.reloginPhoneNumberInput
-          : elements.reloginPhoneCodeInput)?.focus()
-      );
+          : elements.reloginPhoneCodeInput
+      ));
     });
   }
 
-  function closeRecoveryDialog(value) {
+  function closeRecoveryDialog(value, error) {
     const resolve = resolveRecovery;
+    const reject = rejectRecovery;
     const ownerUid = recoveryDialogState?.uid;
     resolveRecovery = undefined;
+    rejectRecovery = undefined;
     clearRecoveryDialogTimer();
     recoveryDialogState = undefined;
     for (const element of [
@@ -381,7 +407,8 @@ export function createReloginDialogs({
     }
     closeDialog(elements.probeRecoveryDialog);
     if (ownerUid && dialogOwnerUid === ownerUid) clearDialogOwner(ownerUid);
-    resolve?.(value);
+    if (error) reject?.(error);
+    else resolve?.(value);
   }
 
   function showRecoveryDialog({
@@ -417,14 +444,18 @@ export function createReloginDialogs({
     onStatusChange?.("reauthorizing");
     const closeOnAbort = () => closeRecoveryDialog(null);
     signal?.addEventListener("abort", closeOnAbort, { once: true });
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
       resolveRecovery = value => {
         signal?.removeEventListener("abort", closeOnAbort);
         resolve(value);
       };
+      rejectRecovery = error => {
+        signal?.removeEventListener("abort", closeOnAbort);
+        reject(error);
+      };
       openDialog(elements.probeRecoveryDialog);
       recoveryDialogTimer = scope.timeout(
-        () => closeRecoveryDialog(null),
+        () => closeRecoveryDialog(null, createChallengeExpiredError()),
         Math.max(1, deadline - Date.now())
       );
       queueMicrotask(() => elements.probeRecoveryPassword?.focus());
@@ -463,10 +494,22 @@ export function createReloginDialogs({
   function handleEmailCodeInput(event) {
     const value = String(event.target.value || "").replace(/\D/g, "").slice(0, 6);
     event.target.value = value;
+    event.target.removeAttribute("aria-invalid");
     if (elements.submitReloginEmailCode) {
       elements.submitReloginEmailCode.disabled = value.length !== 6;
     }
     if (elements.reloginEmailCodeError) elements.reloginEmailCodeError.textContent = "";
+  }
+
+  function handleEmailCodeSubmit(event) {
+    event.preventDefault();
+    const result = submitEmailCode(elements.reloginEmailCodeInput?.value);
+    if (result.ok) return;
+    elements.reloginEmailCodeInput?.setAttribute("aria-invalid", "true");
+    if (elements.reloginEmailCodeError) {
+      elements.reloginEmailCodeError.textContent = result.message;
+    }
+    elements.reloginEmailCodeInput?.focus({ preventScroll: true });
   }
 
   function handlePhoneInput(event) {
@@ -579,21 +622,8 @@ export function createReloginDialogs({
     });
 
     scope.listen(elements.reloginEmailCodeInput, "input", handleEmailCodeInput);
-    scope.listen(elements.reloginEmailCodeInput, "keydown", event => {
-      if (event.key !== "Enter" || elements.submitReloginEmailCode?.disabled) return;
-      event.preventDefault();
-      closeEmailCodeDialog(normalizeVerificationCode(event.target.value));
-    });
-    scope.listen(elements.submitReloginEmailCode, "click", () => {
-      const code = normalizeVerificationCode(elements.reloginEmailCodeInput?.value);
-      if (!code) {
-        if (elements.reloginEmailCodeError) {
-          elements.reloginEmailCodeError.textContent = "请输入 6 位邮箱验证码";
-        }
-        return;
-      }
-      closeEmailCodeDialog(code);
-    });
+    scope.listen(elements.submitReloginEmailCode.form, "submit", handleEmailCodeSubmit);
+    scope.listen(elements.dismissReloginEmailCode, "click", dismissEmailCodeDialog);
     scope.listen(elements.cancelReloginEmailCode, "click", () =>
       closeEmailCodeDialog(null)
     );
@@ -627,6 +657,7 @@ export function createReloginDialogs({
       }
     });
     scope.listen(elements.submitReloginPhone.form, "submit", handlePhoneSubmit);
+    scope.listen(elements.dismissReloginPhone, "click", dismissPhoneDialog);
     scope.listen(elements.cancelReloginPhone, "click", cancelPhoneDialog);
     scope.listen(elements.reloginPhoneDialog, "cancel", event => {
       event.preventDefault();

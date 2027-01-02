@@ -12,9 +12,11 @@ function renderFailure(failure) {
   if (failure.code && failure.code !== "relogin_failed") {
     meta.push(`代码：${failure.code}`);
   }
+  if (failure.httpStatus) meta.push(`本站 HTTP ${failure.httpStatus}`);
   if (failure.providerStatus) meta.push(`上游 HTTP ${failure.providerStatus}`);
   if (failure.providerErrorLabel) meta.push(`上游分类：${failure.providerErrorLabel}`);
   if (failure.responseFormatLabel) meta.push(`响应：${failure.responseFormatLabel}`);
+  if (failure.contentType) meta.push(`类型：${failure.contentType}`);
   return `
     <div class="relogin-error-card" role="alert" aria-label="${escapeHtml(
       `${failure.label}：${failure.reason}`
@@ -325,6 +327,30 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
   if (!elements) throw new TypeError("缺少重登视图元素");
   const query = selector => root?.querySelectorAll(selector) || [];
 
+  function renderRows(rows, editingCodeUid) {
+    const tbody = elements.reloginRows;
+    if (!tbody) return;
+    const input = editingCodeUid && [...tbody.querySelectorAll("[data-relogin-code-field]")]
+      .find(element => element.dataset.uid === editingCodeUid);
+    const current = input?.closest("tr");
+    const row = rows.find(item => item.uid === editingCodeUid);
+    if (!current || !row) {
+      tbody.innerHTML = rows.map(renderRow).join("");
+      return;
+    }
+    // 复用同一行模板更新状态与操作，但保留验证码控件，让原生焦点和光标连续。
+    const template = tbody.ownerDocument.createElement("tbody");
+    template.innerHTML = renderRow(row);
+    for (const selector of [".account-cell", ".relogin-readiness", ".credential-status", ".row-actions"]) {
+      current.querySelector(selector).replaceWith(template.querySelector(selector));
+    }
+    if (!row.result) current.querySelector(".relogin-workspace-control")?.remove();
+    for (const field of current.querySelectorAll("[data-relogin-code-field]")) {
+      const value = row[field.dataset.reloginCodeField] || "";
+      if (field.value !== value) field.value = value;
+    }
+  }
+
   function renderModeControls(model = {}) {
     for (const button of query("[data-relogin-mode]")) {
       const active = button.dataset.reloginMode === model.mode;
@@ -409,7 +435,7 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
     );
   }
 
-  function render(model = {}) {
+  function render(model = {}, { editingCodeUid } = {}) {
     setText(elements.reloginHeadingStatus, model.headingStatus || "等待账号");
     setText(elements.reloginInputStatus, model.inputStatus || "等待输入");
     setText(elements.reloginResultSummary, model.resultSummary || "");
@@ -426,9 +452,7 @@ export function createReloginView({ elements, root = elements?.root } = {}) {
       elements.stopRelogin.title = label;
     }
     setHidden(elements.importCurrentRelogin, Boolean(model.controlsDisabled));
-    if (elements.reloginRows) {
-      elements.reloginRows.innerHTML = (model.rows || []).map(renderRow).join("");
-    }
+    renderRows(model.rows || [], editingCodeUid);
     if (elements.reloginInput && model.inputValue != null) {
       elements.reloginInput.value = model.inputValue;
     }

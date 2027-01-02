@@ -1,6 +1,7 @@
 // 来源指纹见 ../../reference/provenance.json；此模块是独立维护的产品源码。
 import { redactMessage } from "../lib/input-text.mjs";
 import { diagnosticText, firstLoginValue, isLoginObject, loginText, normalizeDiagnosticCode } from "../lib/login-values.mjs";
+import { accountFailureCode } from "../../../../shared/account-failure.mjs";
 const RELOGIN_STAGE_LABELS = Object.freeze({
   admission: "本站提交限频（尚未登录）",
   verification_admission: "本站验证码提交限频",
@@ -30,7 +31,7 @@ const RELOGIN_STAGE_LABELS = Object.freeze({
   worker: "重登服务",
   exception: "重登执行"
 });
-const GENERIC_FAILURE_PATTERN = /^(?:重登(?:流程)?未完成|重登失败|登录失败|认证失败|请求失败|未知错误|网络错误|network error|failed to fetch|fetch failed|请求超时|超时|timeout|timed out|relogin[_ -]?failed|login[_ -]?failed|authentication[_ -]?failed|error|failed)[。.!！]?$/iu;
+const GENERIC_FAILURE_PATTERN = /^(?:重登(?:流程)?未完成|重登失败|登录失败|认证失败|请求失败|未知错误|网络错误|network error|failed to fetch|fetch failed|请求超时|超时|timeout|timed out|relogin[_ -]?failed|login[_ -]?failed|authentication[_ -]?failed|request[_ -]?failed|error|failed)[。.!！]?$/iu;
 const RELOGIN_ERROR_ALIASES = Object.freeze({
   password_incorrect: "password_invalid",
   credentials_rejected: "credentials_invalid",
@@ -47,6 +48,7 @@ const RELOGIN_ERROR_ALIASES = Object.freeze({
   account_deleted: "account_deleted",
   account_deactivated: "account_deactivated",
   account_suspended: "account_suspended",
+  account_unavailable: "account_unavailable",
   account_not_found: "account_not_found",
   security_challenge_required: "security_challenge",
   security_verification_incomplete: "security_verification_incomplete",
@@ -247,7 +249,7 @@ const OAUTH_DIAGNOSTIC_LABELS = Object.freeze({
   transport_error: "请求或处理异常",
   unknown: "具体原因未确认"
 });
-function oauthDiagnosticFields(stage, details) {
+function stageDiagnosticFields(stage, details) {
   return stage !== "oauth_authorize" ? phoneDiagnosticFields(stage, details) : isLoginObject(details) ? {
     ...(Number.isInteger(details.provider_status) && details.provider_status >= 100 && details.provider_status <= 599 ? {
       provider_status: details.provider_status
@@ -258,9 +260,6 @@ function oauthDiagnosticFields(stage, details) {
     ...(typeof details.oauth_reason == "string" && Object.hasOwn(OAUTH_DIAGNOSTIC_LABELS, details.oauth_reason) ? {
       oauth_reason: details.oauth_reason
     } : {}),
-    ...(typeof details.response_format == "string" && Object.hasOwn(RESPONSE_FORMAT_LABELS, details.response_format) ? {
-      response_format: details.response_format
-    } : {})
   } : {};
 }
 function phoneDiagnosticFields(stage, details) {
@@ -271,49 +270,66 @@ function phoneDiagnosticFields(stage, details) {
     ...(Object.hasOwn(PHONE_ERROR_LABELS, details.provider_error) ? {
       provider_error: details.provider_error
     } : {}),
-    ...(Object.hasOwn(RESPONSE_FORMAT_LABELS, details.response_format) ? {
-      response_format: details.response_format
-    } : {})
   };
 }
 function normalizeReloginError(payload, sensitiveValues = []) {
-  const n = isLoginObject(payload) ? payload : {},
-    o = isLoginObject(n.error) ? n.error : {},
-    i = typeof n.error == "string" ? n.error : "",
-    rawCode = normalizeDiagnosticCode(loginText(o.error_code, o.errorCode, o.code, n.error_code, n.errorCode, n.code), ""),
-    httpStatus = Number(o.status ?? n.http_status ?? n.status_code ?? n.status),
-    rawMessage = loginText(
-      o.message,
-      o.error_description,
-      o.reason,
-      n.message,
-      n.error_description,
-      n.reason,
-      n.failure_reason,
-      i
-    ),
-    a = httpStatus === 408 || httpStatus === 504 ||
-      /(?:timed?\s*out|timeout|超时)/iu.test(rawMessage)
-      ? "task_timeout"
-      : rawCode || (/\b(?:network error|fetch failed|failed to fetch|connection reset|connection refused|dns|tls handshake|网络错误|连接失败|代理错误)\b/iu.test(rawMessage)
-        ? "upstream_network_error"
-        : "relogin_failed"),
-    s = normalizeDiagnosticCode(loginText(o.stage, n.stage)),
-    c = redactMessage(diagnosticText(o.detail, n.detail), sensitiveValues).trim(),
-    u = redactMessage(loginText(o.message, n.message, i), sensitiveValues).trim(),
-    d = firstLoginValue(o.retryable, n.retryable),
-    timedOut = a === "task_timeout" || /(?:timed?\s*out|timeout|超时|等待超时)/iu.test(`${a} ${s} ${c} ${u}`),
-    code = timedOut && ["relogin_failed", "network_error", "upstream_network_error", "upstream_unavailable"].includes(a)
-      ? "task_timeout" : a,
-    stage = timedOut && !s ? "timeout" : s;
+  const outer = isLoginObject(payload) ? payload : {};
+  const inner = isLoginObject(outer.error) ? outer.error : {};
+  const rawCode = normalizeDiagnosticCode(loginText(
+    inner.error_code, inner.errorCode, inner.code, outer.error_code, outer.errorCode, outer.code,
+  ), "");
+  const httpStatus = Number(inner.status ?? outer.http_status ?? outer.httpStatus ?? outer.status_code ?? outer.status);
+  const messages = [...new Set([
+    inner.message, inner.error_description, inner.reason, inner.failure_reason, inner.lastError,
+    outer.message, outer.error_description, outer.reason, outer.failure_reason, outer.lastError,
+    typeof outer.error === "string" ? outer.error : "",
+  ].map((value) => loginText(value)).filter(Boolean))];
+  const rawMessage = messages.find((value) => !GENERIC_FAILURE_PATTERN.test(value)) || messages[0] || "";
+  const rawDetail = [...new Set([
+    diagnosticText(inner.detail, outer.detail),
+    ...messages.filter((value) => value !== rawMessage && !GENERIC_FAILURE_PATTERN.test(value)),
+  ].filter(Boolean))].join("\n");
+  const category = categoryForCode(rawCode);
+  // 只用文字细化笼统错误；明确的密码、账号状态、邮箱/排队超时等代码优先。
+  const inferFromMessage = !category || [
+    "relogin_failed", "upstream_network_error", "upstream_unavailable", "upstream_rejected",
+    "authorization_failed", "oauth_upstream_error",
+  ].includes(category);
+  const rawStage = normalizeDiagnosticCode(loginText(inner.stage, outer.stage));
+  const text = `${rawMessage} ${rawDetail}`;
+  const inferredTimeout = inferFromMessage && (httpStatus === 408 || httpStatus === 504
+    || rawStage === "timeout" || /(?:timed?\s*out|timeout|超时)/iu.test(text));
+  const messageCode = inferFromMessage ? accountStatusErrorCode(text) : "";
+  const code = inferredTimeout ? "task_timeout" : messageCode || rawCode
+    || (/\b(?:network error|fetch failed|failed to fetch|connection reset|connection refused|dns|tls handshake|网络错误|连接失败|代理错误)\b/iu.test(text)
+      ? "upstream_network_error" : "relogin_failed");
+  const timedOut = categoryForCode(code) === "timeout";
+  const stage = timedOut && !rawStage ? "timeout" : rawStage;
+  const retryable = firstLoginValue(inner.retryable, outer.retryable);
+  const retryAfter = Number(inner.retry_after_seconds ?? outer.retry_after_seconds ?? outer.retryAfterSeconds);
+  const diagnostics = {
+    ...outer,
+    ...(isLoginObject(outer.diagnostics) ? outer.diagnostics : {}),
+    ...inner,
+    ...(isLoginObject(inner.diagnostics) ? inner.diagnostics : {}),
+  };
   return {
     code,
     stage,
-    message: u,
-    detail: c,
-    diagnostics: oauthDiagnosticFields(stage, o.diagnostics ?? n.diagnostics),
-    rateLimit: normalizeRateLimit(code, o.rate_limit ?? n.rate_limit ?? n.rateLimit),
-    retryable: timedOut || d === true || d === 1 || d === "true"
+    message: redactMessage(rawMessage, sensitiveValues).trim(),
+    detail: redactMessage(rawDetail, sensitiveValues).trim(),
+    diagnostics: {
+      ...stageDiagnosticFields(stage, diagnostics),
+      ...(Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
+        ? { http_status: httpStatus } : {}),
+      ...(Object.hasOwn(RESPONSE_FORMAT_LABELS, diagnostics.response_format)
+        ? { response_format: diagnostics.response_format } : {}),
+      ...(typeof diagnostics.content_type === "string"
+        ? { content_type: redactMessage(diagnostics.content_type, sensitiveValues).trim().slice(0, 160) } : {})
+    },
+    rateLimit: normalizeRateLimit(code, inner.rate_limit ?? outer.rate_limit ?? outer.rateLimit),
+    ...(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 3600 ? { retryAfterSeconds: retryAfter } : {}),
+    retryable: !accountFailureCode(categoryForCode(code) || code) && (timedOut || retryable === true || retryable === 1 || retryable === "true")
   };
 }
 function normalizeRateLimit(code, details) {
@@ -327,15 +343,16 @@ function normalizeRateLimit(code, details) {
 function failureCodeForStage(stage) {
   return stage === "password" ? "password_failed" : stage === "mfa" ? "mfa_failed" : stage.startsWith("email_otp") ? stage === "email_otp_poll" || stage === "email_otp_baseline" ? "inbox_failed" : "email_code_failed" : stage === "phone_number_submit" ? "phone_number_submit_failed" : stage === "phone_code_send" ? "phone_code_send_failed" : stage === "phone_code_verify" ? "phone_code_verify_failed" : stage.startsWith("phone") ? "phone_failed" : stage === "workspace" ? "workspace_failed" : stage === "oauth_authorize" ? "oauth_failed" : stage === "callback" ? "callback_failed" : stage === "session" ? "session_failed" : stage === "timeout" ? "timeout" : stage === "authorize" || stage === "csrf" || stage === "initializing" ? "authorization_failed" : "";
 }
+function categoryForCode(code) {
+  return RELOGIN_ERROR_ALIASES[code] || RELOGIN_ERROR_CLASSIFICATIONS[code]
+    || (Object.hasOwn(RELOGIN_ERROR_MESSAGES, code) ? code : "");
+}
 function classifyReloginError(error) {
   const t = error.code,
     n = error.stage;
-  // 超时是执行结果，不应被同一对象中的 network_error 别名抢先改成
-  // 上游网络故障。先看明确的 timeout 阶段和超时文本，再走别名映射。
-  const message = loginText(error?.message, error?.detail).toLowerCase();
-  if (error?.stage === "timeout" || /(?:idle[- ]?timeout|timed?\s*out|timeout|超时)/i.test(message)) return "timeout";
-  if (RELOGIN_ERROR_ALIASES[t]) return RELOGIN_ERROR_ALIASES[t];
-  if (RELOGIN_ERROR_CLASSIFICATIONS[t]) return RELOGIN_ERROR_CLASSIFICATIONS[t];
+  const category = categoryForCode(t);
+  if (category) return category;
+  const message = `${error.message || ""} ${error.detail || ""}`.toLowerCase();
   if (/(?:network error|failed to fetch|fetch failed|econn(?:reset|refused)|enotfound|eai_again|tls|dns)/i.test(message)) {
     return "upstream_network_error";
   }
@@ -348,9 +365,25 @@ function classifyReloginError(error) {
 }
 function accountStatusErrorCode(message) {
   const t = loginText(message).toLowerCase();
-  return t ? /\b(?:account|user) (?:has been|was) deleted\b|账号已被?删除|账户已被?删除/iu.test(t) ? "account_deleted" : /\b(?:account|user) (?:has been|was) deactivated\b|账号已被?停用|账户已被?停用/iu.test(t) ? "account_deactivated" : /\b(?:account|user) (?:has been|was) suspended\b|账号已被?暂停|账户已被?暂停/iu.test(t) ? "account_suspended" : /\b(?:account|user) (?:does not exist|was not found)\b|账号不存在|账户不存在|未找到(?:该)?账号/iu.test(t) ? "account_not_found" : /\b(?:incorrect|invalid|wrong) password\b|密码(?:错误|不正确|无效)/iu.test(t) ? "password_invalid" : /\b(?:incorrect|invalid|wrong) (?:account |email |username )?(?:or )?password\b|账号或密码(?:错误|不正确)|账户或密码(?:错误|不正确)/iu.test(t) ? "credentials_invalid" : /(?:mfa|2fa|totp|authenticator).{0,24}(?:code )?(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,24}(?:mfa|2fa|totp|authenticator)|(?:mfa|2fa|totp)验证码(?:错误|不正确|无效)/iu.test(t) ? "mfa_code_invalid" : /email.{0,16}(?:otp|code).{0,16}(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,16}email.{0,16}(?:otp|code)|邮箱验证码(?:错误|不正确|无效)/iu.test(t) ? "email_code_invalid" : /phone.{0,16}(?:otp|code).{0,16}(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,16}phone.{0,16}(?:otp|code)|手机(?:号)?验证码(?:错误|不正确|无效)/iu.test(t) ? "phone_code_invalid" : !/\b(?:not|never)\s+(?:been\s+|being\s+)?rate[_ -]?limited\b/iu.test(t) && /\b(?:rate[_ -]?limited|rate limit exceeded|too many requests|too many attempts)\b|请求过于频繁|请求过多|尝试次数过多/iu.test(t) ? "rate_limited" : /收件箱(?:获取|读取|访问|取码)?(?:失败|超时|无法)|(?:inbox|mailbox) (?:fetch|read|access) (?:failed|timed out)/iu.test(t) ? "inbox_failed" : "" : "";
+  const permanent = accountFailureCode(t);
+  if (permanent) return permanent;
+  if (/\b(?:account|user) (?:does not exist|(?:was )?not found)\b|账号不存在|账户不存在|未找到(?:该)?账号/iu.test(t)) return "account_not_found";
+  if (/\b(?:incorrect|invalid|wrong) password\b|密码(?:错误|不正确|无效)/iu.test(t)) return "password_invalid";
+  if (/\b(?:incorrect|invalid|wrong) (?:account |email |username )?(?:or )?password\b|账号或密码(?:错误|不正确)|账户或密码(?:错误|不正确)/iu.test(t)) return "credentials_invalid";
+  if (/(?:mfa|2fa|totp|authenticator).{0,24}(?:code )?(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,24}(?:mfa|2fa|totp|authenticator)|(?:mfa|2fa|totp)验证码(?:错误|不正确|无效)/iu.test(t)) return "mfa_code_invalid";
+  if (/email.{0,16}(?:otp|code).{0,16}(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,16}email.{0,16}(?:otp|code)|邮箱验证码(?:错误|不正确|无效)/iu.test(t)) return "email_code_invalid";
+  if (/phone.{0,16}(?:otp|code).{0,16}(?:incorrect|invalid|wrong)|(?:incorrect|invalid|wrong).{0,16}phone.{0,16}(?:otp|code)|手机(?:号)?验证码(?:错误|不正确|无效)/iu.test(t)) return "phone_code_invalid";
+  if (!/\b(?:not|never)\s+(?:been\s+|being\s+)?rate[_ -]?limited\b/iu.test(t)
+    && /\b(?:rate[_ -]?limited|rate limit exceeded|too many requests|too many attempts)\b|请求过于频繁|请求过多|尝试次数过多/iu.test(t)) return "rate_limited";
+  if (/收件箱(?:获取|读取|访问|取码)?(?:失败|超时|无法)|(?:inbox|mailbox) (?:fetch|read|access) (?:failed|timed out)/iu.test(t)) return "inbox_failed";
+  return "";
 }
 const RELOGIN_ERROR_MESSAGES = Object.freeze({
+  account_unavailable: {
+    label: "账号已删除或停用",
+    reason: "上游明确返回该账号已被删除或停用，本次登录已终止。",
+    suggestion: "请在官方页面确认账号状态；如认为状态有误，请联系官方帮助中心。"
+  },
   account_deleted: {
     label: "账号已删除",
     reason: "该账号已被删除，无法继续登录。",
@@ -762,9 +795,9 @@ const RELOGIN_ERROR_MESSAGES = Object.freeze({
     suggestion: "请检查服务器磁盘和临时目录状态后再试。"
   },
   invalid_response: {
-    label: "返回结果不完整",
-    reason: "登录服务没有返回完整的 OAuth 凭据。",
-    suggestion: "请单独重试该账号；若持续出现，需要检查服务端流程。"
+    label: "服务响应异常",
+    reason: "登录服务返回的响应格式错误或缺少必要结果。",
+    suggestion: "请根据 HTTP 状态和响应格式检查登录服务或代理转发后，再单独重试。"
   },
   relogin_failed: {
     label: "重登失败",
@@ -778,13 +811,12 @@ function describeReloginFailure(payload, sensitiveValues = []) {
     i = n.code === "rate_limited" && n.stage && !["queue", "admission", "verification_admission", "worker"].includes(n.stage) ? RELOGIN_ERROR_MESSAGES.upstream_rate_limited : RELOGIN_ERROR_MESSAGES[o] || RELOGIN_ERROR_MESSAGES.relogin_failed,
     a = n.message && !GENERIC_FAILURE_PATTERN.test(n.message.trim()),
     s = n.detail && !GENERIC_FAILURE_PATTERN.test(n.detail.trim()),
-    c = RELOGIN_ERROR_ALIASES[n.code] || "";
+    c = o !== "relogin_failed" && categoryForCode(n.code),
+    retryAfterSeconds = n.rateLimit?.retry_after_seconds ?? n.retryAfterSeconds;
   let u, d;
-  c ? (u = i.reason, d = [n.detail, n.message].find(f => {
-    if (!f || GENERIC_FAILURE_PATTERN.test(f.trim()) || f === u) return false;
-    const p = accountStatusErrorCode(f);
-    return !p || p === o;
-  }) || "") : (u = a ? n.message : s ? n.detail : i.reason, d = s && n.detail !== u ? n.detail : a && n.message !== u ? n.message : "");
+  u = c ? i.reason : a ? n.message : s ? n.detail : i.reason;
+  d = [...new Set([n.message, n.detail].filter((value) => value && value !== u
+    && !GENERIC_FAILURE_PATTERN.test(value.trim())))].join("\n");
   return {
     category: o,
     label: i.label,
@@ -792,16 +824,18 @@ function describeReloginFailure(payload, sensitiveValues = []) {
     detail: d,
     stage: n.stage,
     stageLabel: RELOGIN_STAGE_LABELS[n.stage] || "",
-    suggestion: n.rateLimit ? `${i.suggestion} 本次建议至少等待 ${n.rateLimit.retry_after_seconds} 秒。` : i.suggestion,
+    suggestion: retryAfterSeconds ? `${i.suggestion} 本次建议至少等待 ${retryAfterSeconds} 秒。` : i.suggestion,
     retryable: n.retryable,
     code: n.code,
+    httpStatus: n.diagnostics.http_status,
+    contentType: n.diagnostics.content_type,
     providerStatus: n.diagnostics.provider_status,
     providerErrorLabel: PHONE_ERROR_LABELS[n.diagnostics.provider_error] || "",
     responseFormatLabel: RESPONSE_FORMAT_LABELS[n.diagnostics.response_format] || "",
     oauthStepLabel: OAUTH_STAGE_LABELS[n.diagnostics.oauth_step] || "",
     oauthReasonLabel: OAUTH_DIAGNOSTIC_LABELS[n.diagnostics.oauth_reason] || "",
     rateLimitScope: n.rateLimit?.scope,
-    retryAfterSeconds: n.rateLimit?.retry_after_seconds
+    retryAfterSeconds
   };
 }
 export { describeReloginFailure, normalizeReloginError };

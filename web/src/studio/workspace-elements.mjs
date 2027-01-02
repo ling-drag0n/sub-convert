@@ -127,6 +127,8 @@ function collectWorkspaceElements(root) {
     reloginEmailCodeError: root.querySelector("#relogin-email-code-error"),
     reloginEmailCodeExpiry: root.querySelector("#relogin-email-code-expiry"),
     reloginEmailCodeInput: root.querySelector("#relogin-email-code-input"),
+    dismissReloginEmailCode: root.querySelector("#dismiss-relogin-email-code"),
+    dismissReloginPhone: root.querySelector("#dismiss-relogin-phone"),
     reloginPhoneAccount: root.querySelector("#relogin-phone-account"),
     reloginPhoneChannelLabel: root.querySelector("#relogin-phone-channel-label"),
     reloginPhoneChannels: root.querySelector("#relogin-phone-channels"),

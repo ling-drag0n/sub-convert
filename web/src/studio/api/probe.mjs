@@ -47,6 +47,7 @@ const PROBE_ERROR_MESSAGES = Object.freeze({
   probe_client_busy: "当前页面的测活名额已满，请等待或取消后再提交",
   probe_queue_full: "测活等待队列已满，请稍后再测",
   probe_queue_timeout: "排队等待超时，本次尚未调用模型",
+  challenge_expired: "验证会话已过期，请重新登录当前账号",
   probe_unavailable: "测活服务正在更新，请稍后再试",
   probe_recovery_owned: "已有页面在处理该账号的认证修复，请等待或手动重登",
   probe_recovery_busy: "自动重登占用名额已满，请稍后或手动重登",

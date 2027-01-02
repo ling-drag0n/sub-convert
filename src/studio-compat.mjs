@@ -11,6 +11,8 @@ import {
   normalizeAuthorizationProfile,
 } from "../shared/authorization-profile.mjs";
 import { normalizeSIWCCallbackSession, validateSIWCCallbackResult } from "../shared/siwc-contract.mjs";
+import { accountFailureCode } from "../shared/account-failure.mjs";
+import { StudioNetworkError } from "./studio-network/errors.mjs";
 
 const MODES = new Set(["password", "password_2fa", "password_mfa", "email_otp"]);
 const TERMINAL = new Set(["completed", "failed", "canceled", "reauth_required", "resume_available"]);
@@ -43,6 +45,23 @@ function routeModule(pathname) {
   if (pathname.startsWith("/api/v1/relogin/probe")) return "probe";
   if (pathname === "/api/v1/relogin") return "authorization";
   return null;
+}
+
+function responseStatus(error) {
+  // 上游账号认证失败不能冒充本站 Cookie/Key 失效。StudioNetworkError
+  // 只来自 createStudioNetwork；requires_relogin 是上游账号认证语义，
+  // 而本站访问层使用 AccessError，不会进入这个分支。
+  if (error instanceof StudioNetworkError && error.requires_relogin === true) {
+    if (
+      !Number.isInteger(error.provider_status) &&
+      [401, 403].includes(error.status)
+    ) {
+      error.provider_status = error.status;
+    }
+    return 502;
+  }
+  return Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
+    ? error.status : error.code === "timeout" ? 504 : error.name === "AbortError" ? 499 : 502;
 }
 
 export function createStudioCompat({
@@ -99,6 +118,7 @@ export function createStudioCompat({
 
   function errorPayload(error) {
     const message = sanitize(error.message || "本地服务处理失败").slice(0, 500);
+    const retryAfter = Number(error.retryAfter);
     return { status: "failed", error: {
       code: error.code || "local_service_error",
       message,
@@ -108,6 +128,10 @@ export function createStudioCompat({
       ...(error.recovery_id ? { recovery_id: error.recovery_id } : {}),
       ...(error.stage ? { stage: error.stage } : {}),
       ...(error.diagnostic_code ? { diagnostic_code: error.diagnostic_code } : {}),
+      ...(typeof error.response_format === "string" ? { response_format: sanitize(error.response_format).slice(0, 40) } : {}),
+      ...(typeof error.content_type === "string" ? { content_type: sanitize(error.content_type).slice(0, 160) } : {}),
+      ...(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 3600
+        ? { retry_after_seconds: retryAfter } : {}),
     } };
   }
 
@@ -244,15 +268,17 @@ export function createStudioCompat({
       }
       if (job.status === "completed" && (job.resultSaved || session.authorizationProfile === "siwc" && job.siwcCallbackResult)) return completed(session);
       if (TERMINAL.has(job.status)) {
-        const terminalMessage = `${job.lastError || ""} ${job.prompt || ""}`;
+        const message = job.lastError || (job.autoRepairBlocked && job.autoRepairBlockedReason)
+          || job.prompt || "授权未完成，请检查资料后重试";
+        const terminalMessage = `${message} ${job.prompt || ""}`;
         const timedOut = /(?:idle[- ]?timeout|等待超时|执行超时|timed?\s*out|timeout)/i.test(terminalMessage);
+        const accountCode = accountFailureCode(job.verificationFailure) || accountFailureCode(message);
         const code = timedOut
           ? "task_timeout"
-          : job.status === "canceled"
+          : accountCode || (job.status === "canceled"
             ? "cancelled"
-            : job.verificationFailure || "relogin_failed";
-        throw failure(422, code,
-          job.lastError || job.prompt || "授权未完成，请检查资料后重试");
+            : job.verificationFailure || "relogin_failed");
+        throw failure(422, code, message);
       }
       if (job.status === "mfa_otp") {
         if (!session.mfaCode) throw failure(422, "fresh_code_required", "需要最新的 MFA 验证码，请补充资料后重试");
@@ -503,19 +529,19 @@ export function createStudioCompat({
     } catch (error) {
       if (session && ownsOperation && (inputsAccepted || abort.signal.aborted)) {
         sessions.delete(session.id);
-        if (!error.preserveSIWCRecovery) await lockedCancel(session).catch(() => {});
+        // 失败进程由执行器收尾；再次走用户取消会把已确定的失败改成 canceled。
+        if (!error.preserveSIWCRecovery && !TERMINAL.has(session.job.status)) {
+          await lockedCancel(session).catch(() => {});
+        }
       }
       if (!res.destroyed && !res.writableEnded) {
         let message = String(error.message || "本地服务处理失败");
         for (const value of sensitiveValues) message = message.split(value).join("[已隐藏]");
         error.message = message;
+        const status = responseStatus(error);
         const payload = errorPayload(error);
         if (res.headersSent) res.end(`${JSON.stringify({ type: "result", payload })}\n`);
-        else {
-          const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
-            ? error.status : error.code === "timeout" ? 504 : error.name === "AbortError" ? 499 : 502;
-          sendJson(res, status, payload);
-        }
+        else sendJson(res, status, payload);
       }
     } finally {
       activeRequests.delete(abort);

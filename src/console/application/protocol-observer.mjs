@@ -98,6 +98,7 @@ export function createProtocolObserver({
     if (!failJobState(job, message)) return;
     mail.stop(job);
     sms.release(job, "idle");
+    void onTerminate(job);
     void persistence.saveMetadata(job).catch(() => {});
   }
 

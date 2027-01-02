@@ -143,7 +143,13 @@ test("real ProtocolClient and login helper use a local transport and stop at cal
   }
 });
 
-test("SIWC completes workspace selection and dynamic-agent consent before returning callback", async () => {
+test("SIWC defaults to the first upstream workspace before completing consent", () =>
+  assertSIWCWorkspaceConsent("", "workspace-01"));
+
+test("SIWC honors an explicit non-first workspace before completing consent", () =>
+  assertSIWCWorkspaceConsent("workspace-02", "workspace-02"));
+
+async function assertSIWCWorkspaceConsent(requestedWorkspaceId, expectedWorkspaceId) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "siwc-consent-"));
   const outputPath = path.join(directory, "callback.json");
   const calls = [];
@@ -177,11 +183,15 @@ test("SIWC completes workspace selection and dynamic-agent consent before return
       if (parsed.pathname === "/api/accounts/mfa/verify" && method === "POST") {
         return new Response(JSON.stringify({
           continue_url: "https://auth.openai.com/workspace",
-          page: { type: "workspace", payload: { workspaces: [{ id: "workspace-01", name: "Fixture", kind: "organization" }] } },
+          page: { type: "workspace", payload: { workspaces: [
+            { id: "workspace-01", name: "Fixture Personal", kind: "personal" },
+            { id: "workspace-02", name: "Fixture Organization", kind: "organization" },
+          ] } },
         }), { status: 200, headers: { "content-type": "application/json" } });
       }
       if (parsed.pathname === "/api/accounts/workspace/select" && method === "POST") {
         assert.equal(options.headers?.get("openai-sentinel-token"), "fixture-sentinel-authorize_continue");
+        assert.deepEqual(JSON.parse(options.body), { workspace_id: expectedWorkspaceId });
         return new Response(JSON.stringify({
           continue_url: "https://auth.openai.com/sign-in-with-chatgpt/consent",
           page: { type: "sign_in_with_chatgpt_consent" },
@@ -208,7 +218,7 @@ test("SIWC completes workspace selection and dynamic-agent consent before return
     },
   };
   try {
-    const result = await runSIWCCallbackLogin(new ProtocolClient({ transport, deviceId: "fixture-device-01" }), {
+    const result = await runSIWCCallbackLogin(new ProtocolClient({ transport, deviceId: "fixture-device-01", requestedWorkspaceId }), {
       session, authBase: "https://auth.openai.com", chatgptBase: "https://auth.openai.com",
       email: "fixture@example.com", password: "PASSWORD", totpSecret: "JBSWY3DPEHPK3PXP",
       outputPath, authenticateLoginPageFn: authenticateLoginPage,
@@ -219,7 +229,7 @@ test("SIWC completes workspace selection and dynamic-agent consent before return
   } finally {
     await fs.rm(directory, { recursive: true, force: true });
   }
-});
+}
 
 test("SIWC reuses the login helper seam for password plus TOTP and still emits callback-only result", async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "siwc-auth-"));

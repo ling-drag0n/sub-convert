@@ -87,6 +87,36 @@ test("空间切换沿用权限、加密资料、队列和同一任务，成功�
   }
 });
 
+test("普通重登不继承上次显式空间目标，回到上游默认空间", { timeout: 60_000 }, async (t) => {
+  const fixture = await createAdminFixture({ authorizationProxy: true, protocolScript });
+  t.after(() => fixture.close());
+  const admin = fixture.client();
+  await admin.login();
+  const email = "workspace-default-reset@example.test";
+
+  const initial = await post(admin, initialBody(email));
+  assert.equal(initial.result.status, "completed", JSON.stringify(initial.result));
+  const id = initial.result.job_id;
+  assert.equal(initial.result.workspace_id, "workspace-a");
+
+  const explicit = await post(admin, { action: "workspace", job_id: id, workspace_id: "workspace-b" });
+  assert.equal(explicit.result.status, "completed", JSON.stringify(explicit.result));
+  assert.equal(explicit.result.workspace_id, "workspace-b");
+  assert.equal(explicit.result.credential.account_id, "workspace-b");
+
+  const defaultRelogin = await post(admin, initialBody(email));
+  assert.equal(defaultRelogin.result.status, "completed", JSON.stringify(defaultRelogin.result));
+  assert.equal(defaultRelogin.result.job_id, id);
+  assert.equal(defaultRelogin.result.workspace_id, "workspace-a");
+  assert.equal(defaultRelogin.result.credential.account_id, "workspace-a");
+
+  const explicitRelogin = await post(admin, { ...initialBody(email), account_id: "workspace-b" });
+  assert.equal(explicitRelogin.result.status, "completed", JSON.stringify(explicitRelogin.result));
+  assert.equal(explicitRelogin.result.job_id, id);
+  assert.equal(explicitRelogin.result.workspace_id, "workspace-b");
+  assert.equal(explicitRelogin.result.credential.account_id, "workspace-b");
+});
+
 for (const [scenario, reason] of [
   ["fail", "上游失败"],
   ["wrong", "结果真实账号与请求空间不符"],

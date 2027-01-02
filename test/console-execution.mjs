@@ -158,6 +158,26 @@ test("协议退出时处理没有末尾换行的完整错误，不丢失失败�
   assert.equal(job.lastError, "fixture unterminated failure");
 });
 
+test("账号删除或停用失败直接清理进程且不改成用户取消", { timeout: 5_000 }, async (t) => {
+  const fixture = await createFixture();
+  t.after(fixture.cleanup);
+  const { execution, child, job } = fixture;
+  const message = "You do not have an account because it has been deleted or deactivated.";
+  await execution.prepare(job, "full", "queue-1");
+  child.stderr.emit("data", Buffer.from(`[error] ${message}\n`));
+
+  await fixture.failed;
+  await waitForRunFinalization(execution, job);
+  assert.equal(child.killed, "SIGTERM");
+  assert.equal(execution.hasRun(job), false);
+  assert.equal(job.status, "failed");
+  assert.equal(job.prompt, "流程失败");
+  assert.equal(job.lastError, message);
+  assert.equal(job.autoRepairBlocked, true);
+  assert.equal(job.autoRepairBlockedReason, message);
+  assert.equal(fixture.calls.failure.length, 1);
+});
+
 test("刷新令牌成功生成新结果时释放环境", { timeout: 5_000 }, async (t) => {
   const fixture = await createFixture();
   t.after(fixture.cleanup);

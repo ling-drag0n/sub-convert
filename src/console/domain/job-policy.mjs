@@ -1,6 +1,7 @@
 import { isActiveStatus, isTerminalStatus, touchJob } from "./job-state.mjs";
 import { redactSensitive } from "../../redact.mjs";
 import { normalizeProxyPoolText } from "../../../shared/proxy-pool.mjs";
+import { accountFailureCode } from "../../../shared/account-failure.mjs";
 
 export { isActiveStatus as isActive, isTerminalStatus };
 
@@ -140,7 +141,7 @@ export function markAutoRepairBlocked(job, reason) {
 }
 
 export function isPermanentAccountFailure(message) {
-  return /(?:account|user)_(?:deactivated|deleted|suspended|disabled)|(?:your|this) account (?:has been|is) (?:deleted|deactivated|suspended|disabled)|account has been (?:deleted|deactivated|suspended|disabled)|deleted or deactivated|do not have an account because it has been deleted/i.test(String(message || ""));
+  return Boolean(accountFailureCode(message));
 }
 
 export function newSmsState() {

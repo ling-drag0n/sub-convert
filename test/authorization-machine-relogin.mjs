@@ -321,6 +321,19 @@ test("Studio workspace target reaches new and existing terminal jobs", async (t)
   assert.equal(existing, created);
   assert.equal(existing.requestedWorkspaceId, "workspace-existing");
   assert.equal(existing.mailIntegration, fixedMail);
+
+  // 模拟显式空间重登已经完成，再发起不带 account_id 的普通重登。
+  created.status = "completed";
+  created.resultSaved = true;
+
+  const defaultExisting = await service.startStudio(
+    "workspace@example.test",
+    { password: "PASSWORD-3", totpSecret: "JBSWY3DPEHPK3PXP" },
+    principal,
+    { proxyUrl: "http://127.0.0.1:8080" },
+  );
+  assert.equal(defaultExisting, created);
+  assert.equal(defaultExisting.requestedWorkspaceId, null);
 });
 
 class TestResponse extends EventEmitter {

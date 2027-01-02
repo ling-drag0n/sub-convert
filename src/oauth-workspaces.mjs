@@ -25,7 +25,8 @@ export function selectOAuthWorkspace(workspaces, requestedId = "") {
     }
     return selected;
   }
-  return choices.find((workspace) => workspace.kind === "organization") || choices[0] || null;
+  // 默认遵循本次上游列表顺序，不按空间类型改变选择优先级。
+  return choices[0] || null;
 }
 
 export function oauthWorkspaceState(account, credential) {

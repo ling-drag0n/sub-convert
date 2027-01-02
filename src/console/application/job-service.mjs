@@ -227,7 +227,9 @@ export function createJobService({
     const ownLimit = principal.kind === "guest" ? limits.guestQueue : limits.keyQueue;
     const reserved = [...queueReservations.values()].reduce((sum, value) => sum + value, 0);
     if (queued + reserved >= limits.queue || own + (queueReservations.get(principal.scope) || 0) >= ownLimit) {
-      throw Object.assign(httpError(429, "任务队列已满，请稍后重试"), { retryAfter: 2 });
+      throw Object.assign(httpError(429, "任务队列已满，请稍后重试"), {
+        code: "queue_full", retryAfter: 2, retryable: true,
+      });
     }
   }
   async function reserveQueue(principal, operation) {
@@ -752,7 +754,8 @@ export function createJobService({
         await reserveQueue(principal, async () => {
           jobs.set(existing.id, existing);
           if (modeChanged) switchAuthorizationMode(existing, effectiveMode);
-          if (requestedWorkspaceId) existing.requestedWorkspaceId = requestedWorkspaceId;
+          // 新授权只采用本次请求的空间目标；未指定时重新按上游列表选择。
+          existing.requestedWorkspaceId = requestedWorkspaceId || null;
           if (siwcSession) {
             existing.siwcSession = siwcSession;
             existing.resultMode = "callback";

@@ -33,8 +33,41 @@ function getPageClientId() {
   pageClientId ||= globalThis.crypto.randomUUID();
   return pageClientId;
 }
+function responseContentType(response) {
+  return String(response?.headers?.get?.("Content-Type") || "").trim();
+}
+function responseFormat(contentType) {
+  const normalized = String(contentType || "").toLowerCase();
+  if (normalized.includes("html")) return "html";
+  if (normalized.includes("json")) return "json";
+  if (normalized.includes("text/plain")) return "text";
+  return "unknown";
+}
+function invalidReloginResponse(response, format, contentType) {
+  const status = Number(response?.status);
+  return {
+    code: "invalid_response",
+    message: Number.isInteger(status) ? `重登响应格式异常（HTTP ${status}）` : "重登响应格式异常",
+    ...(Number.isInteger(status) ? { http_status: status } : {}),
+    diagnostics: {
+      response_format: format,
+      ...(contentType ? { content_type: contentType } : {}),
+      ...(Number.isInteger(status) ? { http_status: status } : {})
+    }
+  };
+}
+async function readReloginJsonResponse(response) {
+  const contentType = responseContentType(response);
+  try {
+    return await response.json();
+  } catch (error) {
+    if (error?.name === "AbortError" || !(error instanceof SyntaxError)) throw error;
+    return invalidReloginResponse(response, responseFormat(contentType), contentType);
+  }
+}
 async function readReloginResponse(response, onProgress) {
-  if (!response.headers?.get("Content-Type")?.includes("application/x-ndjson")) return response.json();
+  const contentType = responseContentType(response);
+  if (!contentType.toLowerCase().includes("application/x-ndjson")) return readReloginJsonResponse(response);
   const n = response.body.getReader(),
     o = new TextDecoder();
   let i = "",
@@ -129,7 +162,7 @@ async function requestRelogin(body, options = {}) {
         options.sensitiveValues || []
       ),
         f = new Error(d.message || d.detail || (c.ok ? "重登流程未完成" : `重登服务返回 HTTP ${c.status}`));
-      throw f.code = d.code, f.errorCode = d.code, f.retryable = d.retryable, f.stage = d.stage, f.detail = d.detail, f.diagnostics = d.diagnostics, f.rateLimit = d.rateLimit, f.httpStatus = c.status, f;
+      throw f.code = d.code, f.errorCode = d.code, f.retryable = d.retryable, f.stage = d.stage, f.detail = d.detail, f.diagnostics = d.diagnostics, f.rateLimit = d.rateLimit, f.retryAfterSeconds = d.retryAfterSeconds, f.httpStatus = c.status, f;
     }
     return u;
   } catch (c) {

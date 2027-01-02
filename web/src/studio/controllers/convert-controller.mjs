@@ -355,6 +355,12 @@ export function createConvertController({
     notify(`已读取 ${validFiles.length} 个文件，识别 ${records.length} 个账号`, records.length ? "ok" : "danger");
   }
 
+  function importSelectedFiles(event) {
+    const files = [...event.target.files];
+    event.target.value = "";
+    importFiles(files);
+  }
+
   function selectFormat(format) {
     if (operations.isBusy()) return;
     if (!accounts.setFormat(format)) {
@@ -572,8 +578,8 @@ export function createConvertController({
     lifecycle.listen(elements.pickFiles, "click", () => elements.fileInput.click());
     lifecycle.listen(elements.pickFolder, "click", () => elements.folderInput.click());
     lifecycle.listen(elements.dropZone, "click", () => elements.fileInput.click());
-    lifecycle.listen(elements.fileInput, "change", event => importFiles(event.target.files));
-    lifecycle.listen(elements.folderInput, "change", event => importFiles(event.target.files));
+    lifecycle.listen(elements.fileInput, "change", importSelectedFiles);
+    lifecycle.listen(elements.folderInput, "change", importSelectedFiles);
     lifecycle.listen(elements.dropZone, "dragover", event => event.preventDefault());
     lifecycle.listen(elements.dropZone, "drop", event => {
       event.preventDefault();

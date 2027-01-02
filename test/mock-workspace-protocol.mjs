@@ -11,11 +11,11 @@ const email = original?.credentials.email || option("--email");
 const outputPath = option("--sub2api-out");
 const requested = args.includes("--workspace-id") ? option("--workspace-id") : "";
 const workspaces = [
-  { id: "workspace-personal", name: "个人空间", kind: "personal" },
   { id: "workspace-a", name: "团队 A", kind: "organization" },
+  { id: "workspace-personal", name: "个人空间", kind: "personal" },
   { id: "workspace-b", name: "团队 B", kind: "organization" },
 ];
-const selected = original?.extra.workspace_id || requested || "workspace-a";
+const selected = original?.extra.workspace_id || requested || workspaces[0].id;
 if (process.env.CHATGPT_LOGIN_PASSWORD !== "WORKSPACE_FIXTURE_PASSWORD") {
   throw new Error("FIXTURE_PASSWORD_MISSING: 空间切换未复用服务端保存的资料");
 }

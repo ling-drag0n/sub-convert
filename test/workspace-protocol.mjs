@@ -42,11 +42,11 @@ try {
     "--checkpoint", checkpointPath,
     "--verbose",
   ]);
-  assert.equal(defaultLogin.code, 0, processFailure("default organization workspace login", defaultLogin));
+  assert.equal(defaultLogin.code, 0, processFailure("default first workspace login", defaultLogin));
   assert.match(defaultLogin.output, /\[5\/5\] Select workspace/);
   assert.match(defaultLogin.output, /Saved sub2api import/);
   const defaultExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
-  assertWorkspaceExport(defaultExport, "workspace-switch-organization", [
+  assertWorkspaceExport(defaultExport, "workspace-switch-personal", [
     "workspace-switch-personal",
     "workspace-switch-organization",
     "workspace-switch-team",
@@ -55,16 +55,16 @@ try {
 
   const selectedLogin = await runNode([
     "--email", "workspace-switch@example.test",
-    "--workspace-id", "workspace-switch-personal",
+    "--workspace-id", "workspace-switch-organization",
     "--output-mode", "sub2api",
     "--sub2api-out", outputPath,
     "--checkpoint", checkpointPath,
     "--verbose",
   ]);
-  assert.equal(selectedLogin.code, 0, processFailure("explicit personal workspace login", selectedLogin));
+  assert.equal(selectedLogin.code, 0, processFailure("explicit organization workspace login", selectedLogin));
   assert.match(selectedLogin.output, /\[5\/5\] Select workspace/);
   const selectedExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
-  assertWorkspaceExport(selectedExport, "workspace-switch-personal", [
+  assertWorkspaceExport(selectedExport, "workspace-switch-organization", [
     "workspace-switch-personal",
     "workspace-switch-organization",
     "workspace-switch-team",

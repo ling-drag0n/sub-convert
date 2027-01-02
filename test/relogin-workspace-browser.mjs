@@ -238,7 +238,7 @@ try {
     new Set(options.map(option => option.value)),
     new Set(["workspace-a", "workspace-personal", "workspace-b"]),
   );
-  assert.equal(await workspaceSelect.inputValue(), "workspace-a", "首次 OAuth 应默认首个组织空间");
+  assert.equal(await workspaceSelect.inputValue(), "workspace-a", "首次 OAuth 应显示上游返回的实际选中空间");
   assert.equal(
     options.find(option => option.value === "workspace-b")?.text,
     MALICIOUS_NAME,

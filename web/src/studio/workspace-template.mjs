@@ -829,7 +829,7 @@ function workspaceTemplate() {
     </form>
   </dialog>
 
-  <dialog class="refresh-dialog" id="relogin-email-code-dialog" aria-labelledby="relogin-email-code-title">
+  <dialog class="refresh-dialog" id="relogin-email-code-dialog" aria-labelledby="relogin-email-code-title" aria-describedby="relogin-email-code-description">
     <form method="dialog" class="refresh-dialog-panel">
       <div class="refresh-dialog-icon"><i data-lucide="mail"></i></div>
       <div class="refresh-dialog-copy">
@@ -841,18 +841,19 @@ function workspaceTemplate() {
         </dl>
         <label class="relogin-dialog-code-field">
           <span>邮箱验证码</span>
-          <input id="relogin-email-code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" aria-label="邮箱验证码" />
+          <input id="relogin-email-code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字" aria-label="邮箱验证码" aria-describedby="relogin-email-code-error" />
         </label>
         <p class="relogin-dialog-code-error" id="relogin-email-code-error" role="alert"></p>
       </div>
       <div class="refresh-dialog-actions">
+        <button class="text-button relogin-dialog-inline-action" id="dismiss-relogin-email-code" type="button">在表格中填写</button>
         <button class="button button-secondary" id="cancel-relogin-email-code" type="button">取消登录</button>
-        <button class="button button-primary" id="submit-relogin-email-code" type="button" disabled><i data-lucide="mail-check"></i><span>提交验证码</span></button>
+        <button class="button button-primary" id="submit-relogin-email-code" type="submit" disabled><i data-lucide="mail-check"></i><span>提交验证码</span></button>
       </div>
     </form>
   </dialog>
 
-  <dialog class="refresh-dialog" id="relogin-phone-dialog" aria-labelledby="relogin-phone-title">
+  <dialog class="refresh-dialog" id="relogin-phone-dialog" aria-labelledby="relogin-phone-title" aria-describedby="relogin-phone-description">
     <form method="dialog" class="refresh-dialog-panel">
       <div class="refresh-dialog-icon"><i data-lucide="smartphone"></i></div>
       <div class="refresh-dialog-copy">
@@ -878,6 +879,7 @@ function workspaceTemplate() {
         <p class="relogin-dialog-code-error" id="relogin-phone-error" role="alert"></p>
       </div>
       <div class="refresh-dialog-actions">
+        <button class="text-button relogin-dialog-inline-action" id="dismiss-relogin-phone" type="button">在表格中填写</button>
         <button class="button button-secondary" id="cancel-relogin-phone" type="button">取消登录</button>
         <button class="button button-primary" id="submit-relogin-phone" type="submit" disabled><i data-lucide="send"></i><span>发送验证码</span></button>
       </div>

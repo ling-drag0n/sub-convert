@@ -277,7 +277,16 @@ export function createReloginController({
       candidate.raw = undefined;
       return candidate;
     },
-    onChallengeCancel: uid => cancelAccount(uid)
+    onChallengeCancel: uid => cancelAccount(uid),
+    onChallengeDismiss: (uid, fields) => {
+      for (const [field, value] of Object.entries(fields)) {
+        updateChallengeInput(uid, field, value);
+      }
+      renderRows();
+      const input = [...elements.reloginRows.querySelectorAll("input[data-relogin-challenge-field]")]
+        .find(element => element.dataset.uid === uid);
+      input?.focus();
+    }
   });
 
   function effectiveCandidate(candidate, mode = pageState.mode) {
@@ -368,7 +377,7 @@ export function createReloginController({
     };
   }
 
-  function renderRows() {
+  function renderRows({ editingCodeUid } = {}) {
     const candidates = visibleCandidates();
     const allCandidates = pageState.candidates;
     onSummaryChange(getSummary());
@@ -448,7 +457,7 @@ export function createReloginController({
         const result = pageState.results.get(candidate.uid);
         const failure =
           ["error", "workspace_error"].includes(job.status)
-            ? describeReloginFailure(job.failure || job)
+            ? job.failure || describeReloginFailure(job)
             : undefined;
         const statusLabel =
           (job.status === "running" || job.status === "mail_polling" || job.status === "mail_baseline" || job.status === "mail_manual"
@@ -644,7 +653,7 @@ export function createReloginController({
         : pageState.running
           ? queued ? "排队中" : "重登中"
           : "开始重登"
-    });
+    }, { editingCodeUid });
     if (documentRef.hidden || !elements.reloginRows) return;
     renderIcons();
   }
@@ -767,9 +776,15 @@ export function createReloginController({
     }, 220);
   }
 
+  function flushScheduledInput() {
+    if (!cancelInputParse) return;
+    cancelScheduledInput();
+    parseText();
+  }
+
   async function importFiles(files) {
     if (mutationBlocked("导入重登资料")) return;
-    cancelScheduledInput();
+    flushScheduledInput();
     const validFiles = [...(files || [])].filter(isReloginFile);
     if (!validFiles.length) {
       notify("没有找到支持的重登文件", "danger");
@@ -813,8 +828,8 @@ export function createReloginController({
 
   function removeCandidate(uid) {
     if (busy()) return;
+    flushScheduledInput();
     if (!pageState.candidates.some(candidate => candidate.uid === uid)) return;
-    cancelScheduledInput();
     pageState.generation += 1;
     pageState.candidates = removeLoginCandidate(pageState.candidates, uid);
     pageState.jobs.delete(uid);
@@ -829,6 +844,7 @@ export function createReloginController({
 
   function selectMode(mode) {
     if (!LOGIN_MODES[mode] || busy() || mode === pageState.mode) return;
+    const inputChanged = Boolean(cancelInputParse);
     cancelScheduledInput();
     pageState.generation += 1;
     const hadResults = pageState.results.size;
@@ -840,7 +856,7 @@ export function createReloginController({
     pageState.promotionFilters = { status: "", offer: "" };
     pageState.exportFormat = NATIVE_OAUTH_FORMAT;
     pageState.selected.clear();
-    if (elements.reloginInput?.value.trim()) {
+    if (inputChanged || elements.reloginInput?.value.trim()) {
       parseText();
       notify(`已切换为${LOGIN_MODES[mode].label}并重新识别输入`);
     } else {
@@ -852,7 +868,7 @@ export function createReloginController({
   function selectAuthorizationMode(mode) {
     const next = normalizeAuthorizationMode(mode);
     if (next === pageState.authorizationMode || busy()) return;
-    cancelScheduledInput();
+    flushScheduledInput();
     pageState.generation += 1;
     const hadResults = pageState.results.size;
     pageState.authorizationMode = next;
@@ -882,14 +898,17 @@ export function createReloginController({
     }
   }
 
-  function updateCandidateCode(uid, field, value, rerender = false) {
+  function updateCandidateCode(uid, field, value) {
     const candidate = pageState.candidates.find(item => item.uid === uid);
     if (!candidate || !["mfaCode", "emailCode"].includes(field)) return;
-    candidate[field] = normalizeVerificationCode(value);
+    // 输入阶段保留未输完的数字；就绪判断与请求序列化负责校验完整的 6 位码。
+    const code = String(value || "");
+    if ((candidate[field] || "") === code) return;
+    candidate[field] = code;
     pageState.jobs.set(uid, { status: "queued" });
     pageState.results.delete(uid);
     pageState.selected.delete(uid);
-    if (rerender) renderRows();
+    renderRows({ editingCodeUid: uid });
   }
 
   function updateChallengeInput(uid, field, value, rerender = false) {
@@ -916,8 +935,8 @@ export function createReloginController({
     if (!challenge) return;
     if (challenge.type === "email_otp") {
       const accepted = dialogs.submitEmailCode(input.emailCode);
-      if (!accepted) {
-        pageState.jobs.set(candidate.uid, { ...job, message: "请输入 6 位邮箱验证码" });
+      if (!accepted.ok) {
+        pageState.jobs.set(candidate.uid, { ...job, message: accepted.message });
         renderRows();
       }
       return;
@@ -928,15 +947,11 @@ export function createReloginController({
           channel: PHONE_CHANNELS.includes(input.phoneChannel) ? input.phoneChannel : "sms"
         }
       : { phone_code: normalizePhoneVerificationCode(input.phoneCode) };
-    const accepted = value.phone_number || value.phone_code
-      ? dialogs.submitPhoneFromRow(value)
-      : false;
-    if (!accepted) {
+    const accepted = dialogs.submitPhoneFromRow(value);
+    if (!accepted.ok) {
       pageState.jobs.set(candidate.uid, {
         ...job,
-        message: challenge.type === "phone_number"
-          ? "请输入以 + 开头的 7–15 位国际手机号"
-          : "请输入 4–8 位手机验证码"
+        message: accepted.message
       });
       renderRows();
     }
@@ -1171,8 +1186,9 @@ export function createReloginController({
     let response = initial;
     let completed = false;
     const challengeId = initial?.challenge?.id;
-    const duration = Math.max(1, Math.min(600, Number(initial?.challenge?.expires_in) || 180));
-    const deadline = Date.now() + duration * 1000;
+    const deadlineFor = challenge => Date.now()
+      + Math.max(1, Math.min(600, Number(challenge?.expires_in) || 180)) * 1000;
+    let deadline = deadlineFor(initial?.challenge);
     const assertCurrent = () => {
       if (generation !== pageState.generation || controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
     };
@@ -1217,11 +1233,11 @@ export function createReloginController({
             assertCurrent();
             pageState.jobs.set(candidate.uid, { status: "running", message: "正在验证邮箱验证码" });
             renderRows();
-              response = await resumeEmailCode(challengeId, code, {
-                signal: controller.signal,
-                authorizationMode,
-                authorizationProfile
-              });
+            response = await resumeEmailCode(challengeId, code, {
+              signal: controller.signal,
+              authorizationMode,
+              authorizationProfile
+            });
           } else {
             const previousInput = pageState.jobs.get(candidate.uid)?.challengeInput || {};
             pageState.jobs.set(candidate.uid, {
@@ -1257,6 +1273,8 @@ export function createReloginController({
               }
             }
           }
+          // 只在收到新的验证响应时续期；首次排队等待仍计入原挑战有效期。
+          if (response?.status === "challenge_required") deadline = deadlineFor(response.challenge);
         }
         assertCurrent();
         completed = true;
@@ -1279,6 +1297,9 @@ export function createReloginController({
 
   async function runBatch(candidates) {
     if (mutationBlocked("执行重登")) return;
+    const requestedUids = candidates && new Set(candidates.map(candidate => candidate.uid));
+    // 提交前先收下最新文本；行内操作按 UID 重新取得本次解析后的资料。
+    flushScheduledInput();
     let proxyUrl;
     try { proxyUrl = readProxy(); }
     catch (error) {
@@ -1287,7 +1308,7 @@ export function createReloginController({
     }
     const concurrency = readConcurrency("relogin");
     if (concurrency === null) return;
-    const ready = candidates.filter(candidate => candidateReadiness(candidate, pageState.mode).ready);
+    const ready = readyCandidates().filter(candidate => !requestedUids || requestedUids.has(candidate.uid));
     if (!ready.length) {
       notify("没有资料完整的重登账号", "danger");
       return;
@@ -2056,6 +2077,8 @@ export function createReloginController({
           operation: "workspace",
           message: "已取消切换，原空间仍有效"
         });
+      } else {
+        pageState.jobs.set(uid, { status: "cancelled", message: "已取消本次任务" });
       }
     }
     pageState.controllers.clear();
@@ -2070,6 +2093,7 @@ export function createReloginController({
 
   function importCurrent() {
     if (mutationBlocked("读取当前账号")) return;
+    flushScheduledInput();
     const raw = accounts.records().map(record => record.raw).filter(Boolean);
     const parsed = parseReloginInput(JSON.stringify(raw), "当前账号", pageState.mode === AUTO_LOGIN_MODE ? {} : { authMode: pageState.mode });
     setCandidates(parsed.candidates, parsed.issues, { append: true });
@@ -2168,10 +2192,7 @@ export function createReloginController({
       event.preventDefault();
       importFiles(event.dataTransfer.files);
     });
-    lifecycle.listen(elements.startRelogin, "click", () => {
-      cancelScheduledInput();
-      runBatch(readyCandidates());
-    });
+    lifecycle.listen(elements.startRelogin, "click", () => runBatch());
     lifecycle.listen(elements.stopRelogin, "click", cancelAll);
     lifecycle.listen(elements.stopProbeRelogin, "click", cancelAll);
     lifecycle.listen(elements.reloginConcurrency, "change", () => {
@@ -2221,7 +2242,7 @@ export function createReloginController({
         const code = generateCandidateCode(candidate);
         if (!code) notify("无法从当前 2FA 密钥生成验证码", "danger");
         else {
-          updateCandidateCode(candidate.uid, "mfaCode", code, true);
+          updateCandidateCode(candidate.uid, "mfaCode", code);
           notify("已填入当前 2FA 验证码");
         }
       } else if (["submit-email-code", "submit-phone-challenge"].includes(type)) {
@@ -2245,14 +2266,12 @@ export function createReloginController({
         }
         return;
       }
-      const field = event.target.closest("[data-relogin-code-field]");
-      if (field && !busy()) updateCandidateCode(field.dataset.uid, field.dataset.reloginCodeField, field.value, true);
       const challengeField = event.target.closest("[data-relogin-challenge-field]");
+      // 原生控件已更新显示；失焦时重建整行会吞掉紧接着的提交按钮点击。
       if (challengeField) updateChallengeInput(
         challengeField.dataset.uid,
         challengeField.dataset.reloginChallengeField,
-        challengeField.value,
-        true
+        challengeField.value
       );
       const workspace = event.target.closest("[data-relogin-workspace]");
       if (workspace && !busy()) {
@@ -2275,7 +2294,7 @@ export function createReloginController({
         return;
       }
       const challengeField = event.target.closest("[data-relogin-challenge-field]");
-      if (!challengeField) return;
+      if (!challengeField || challengeField.tagName !== "INPUT") return;
       const fieldName = challengeField.dataset.reloginChallengeField;
       const challengeValue = fieldName === "phoneNumber"
         ? String(challengeField.value || "").slice(0, 32)

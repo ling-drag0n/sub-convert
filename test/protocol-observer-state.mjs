@@ -241,10 +241,34 @@ test("flush 会消费未换行 error，且重复 flush 不重复处理", async (
   assert.equal(job.parserTail, "");
   await new Promise((resolve) => setImmediate(resolve));
   const saves = calls.persistenceSaves;
+  assert.equal(calls.terminate, 1);
   observer.flush(job);
   assert.equal(job.status, "failed");
   assert.equal(calls.persistenceSaves, saves);
+  assert.equal(calls.terminate, 1);
   assert.equal((job.logs.match(/fixture protocol failure/g) || []).length, 1);
+});
+
+test("上游账号已删除或停用 error 失败终态保留原文、阻止自动修复并只终止一次", async () => {
+  const { observer, job, calls } = createFixture();
+  const upstream = "You do not have an account because it has been deleted or deactivated. "
+    + "If you believe this was an error, please contact us through our help center at help.openai.com.";
+
+  observer.consume(job, `[error] ${upstream}\n`);
+  assert.equal(job.status, "failed");
+  assert.equal(job.lastError, upstream);
+  assert.equal(job.autoRepairBlocked, true);
+  assert.equal(job.autoRepairBlockedReason, upstream);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.terminate, 1);
+
+  observer.consume(job, "Email OTP (r=resend, q=quit):\n");
+  observer.consume(job, `[error] a later duplicate error\n`);
+  assert.equal(job.status, "failed");
+  assert.equal(job.lastError, upstream);
+  assert.equal(job.autoRepairBlockedReason, upstream);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.terminate, 1);
 });
 
 test("终态 job 不消费迟到的邮箱/短信提示，也不触发轮询", () => {
