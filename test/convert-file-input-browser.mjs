@@ -142,6 +142,7 @@ try {
   throw error;
 } finally {
   const filename = path.resolve(import.meta.dirname, "../artifacts/convert-file-input-browser.json");
+  await fs.mkdir(path.dirname(filename), { recursive: true });
   await fs.writeFile(filename, JSON.stringify(evidence, null, 2));
   await browser?.close();
   await fixture.close();

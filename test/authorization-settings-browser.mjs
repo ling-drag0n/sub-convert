@@ -17,6 +17,7 @@ import {
 import { createSessionClient } from "./helpers/admin-fixture.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+await fs.mkdir(path.join(projectRoot, "artifacts", "screenshots"), { recursive: true });
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-personal-settings-"));
 const port = await freePort();
 const baseUrl = `http://127.0.0.1:${port}`;

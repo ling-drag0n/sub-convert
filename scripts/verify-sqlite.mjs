@@ -10,7 +10,7 @@ await run([
   "--test", "--test-timeout=60000",
   "test/database-adapters.mjs", "test/database-backends.mjs",
   "test/access-atomicity.mjs", "test/database-cli.mjs",
-  "test/monitor-policy.mjs",
+  "test/monitor-policy.mjs", "test/admin-fixture-isolation.mjs",
   "test/integration-settings.mjs", "test/personal-settings.mjs", "test/personal-integrations.mjs",
   "test/sqlite-application.mjs", "test/production-console.mjs",
 ]);

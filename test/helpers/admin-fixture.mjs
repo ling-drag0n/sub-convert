@@ -44,6 +44,8 @@ async function createPostgresAdminFixture(overrides = {}) {
   url.searchParams.set("options", `-csearch_path=${schema}`);
   url.searchParams.set("application_name", `fixture_${schema}`);
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-admin-"));
+  const oauthLockRoot = overrides.env?.SUB_CONVERT_OAUTH_LOCK_ROOT
+    || path.join(directory, "oauth-refresh-locks");
   const key = crypto.randomBytes(32);
   let app;
   let pool;
@@ -51,7 +53,12 @@ async function createPostgresAdminFixture(overrides = {}) {
     host: "127.0.0.1", port: 0, production: true, logStartup: false,
     outputRoot: path.join(directory, "jobs"), masterKey: key,
     protocolScript: path.join(root, "test/mock-protocol-login.mjs"),
-    env: { NODE_ENV: "test", ...overrides.env }, ...overrides,
+    ...overrides,
+    env: {
+      NODE_ENV: "test",
+      ...overrides.env,
+      SUB_CONVERT_OAUTH_LOCK_ROOT: oauthLockRoot,
+    },
   };
   async function open() {
     pool = new pg.Pool({ connectionString: url.toString(), max: 2, connectionTimeoutMillis: 2_000 });
@@ -89,7 +96,11 @@ async function createPostgresAdminFixture(overrides = {}) {
     directory,
     key,
     url: url.toString(),
-    env: { DATABASE_DRIVER: "postgres", DATABASE_URL: url.toString() },
+    env: {
+      DATABASE_DRIVER: "postgres",
+      DATABASE_URL: url.toString(),
+      SUB_CONVERT_OAUTH_LOCK_ROOT: oauthLockRoot,
+    },
     async releaseSetup() {},
     get app() { return app; }, get pool() { return pool; },
     async restart() {
@@ -115,6 +126,8 @@ async function createPostgresAdminFixture(overrides = {}) {
 
 async function createSqliteAdminFixture(overrides = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "sub-convert-admin-sqlite-"));
+  const oauthLockRoot = overrides.env?.SUB_CONVERT_OAUTH_LOCK_ROOT
+    || path.join(directory, "oauth-refresh-locks");
   const filename = path.resolve(
     overrides.sqlitePath || path.join(directory, "sub-convert.sqlite"),
   );
@@ -133,9 +146,13 @@ async function createSqliteAdminFixture(overrides = {}) {
     host: "127.0.0.1", port: 0, production: true, logStartup: false,
     outputRoot: path.join(directory, "jobs"), masterKey: key,
     protocolScript: path.join(root, "test/mock-protocol-login.mjs"),
-    env: { NODE_ENV: "test", ...(overrides.env || {}) },
     terminateProtocolProcess: (child, signal) => child.kill(signal),
     ...overrides,
+    env: {
+      NODE_ENV: "test",
+      ...(overrides.env || {}),
+      SUB_CONVERT_OAUTH_LOCK_ROOT: oauthLockRoot,
+    },
     databaseDriver: "sqlite",
     sqlitePath: filename,
   };
@@ -173,7 +190,11 @@ async function createSqliteAdminFixture(overrides = {}) {
     filename,
     directory,
     key,
-    env: { DATABASE_DRIVER: "sqlite", SQLITE_PATH: filename },
+    env: {
+      DATABASE_DRIVER: "sqlite",
+      SQLITE_PATH: filename,
+      SUB_CONVERT_OAUTH_LOCK_ROOT: oauthLockRoot,
+    },
     releaseSetup,
     get app() { return app; },
     get database() { return database; },

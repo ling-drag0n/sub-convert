@@ -94,7 +94,9 @@ try {
   evidence.error = error.message;
   throw error;
 } finally {
-  await fs.writeFile(new URL("../artifacts/relogin-recovery-expiry-browser.json", import.meta.url), JSON.stringify(evidence, null, 2));
+  const filename = new URL("../artifacts/relogin-recovery-expiry-browser.json", import.meta.url);
+  await fs.mkdir(new URL("../artifacts/", import.meta.url), { recursive: true });
+  await fs.writeFile(filename, JSON.stringify(evidence, null, 2));
   await browser?.close();
   await fixture.close();
 }
