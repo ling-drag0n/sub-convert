@@ -267,7 +267,9 @@ http://USER-sid-{sid}:PASS@HOST:PORT
 ## 验证
 
 ```powershell
-# 指向专用测试数据库；每个测试创建独立 schema，使用 mock 上游。
+# 先安装完整 Chromium（Linux/Windows 浏览器测试都直接启动 Chromium）。
+npx playwright install --with-deps chromium
+# npm run verify 会先构建前端；这里必须指向专用测试数据库，不能使用生产库。
 $env:SUB_CONVERT_TEST_DATABASE_URL = "postgresql://sub_convert:sub_convert_dev_only@127.0.0.1:55439/sub_convert_dev"
 npm run verify
 npm run test:access
@@ -282,14 +284,15 @@ npm run test:proxy
 完整门禁按顺序执行以下检查，也可以单独运行：
 
 ```powershell
+npm run check:ci
 npm run check:architecture
+npm run build
 npm run check:bootstrap
 npm run test:access
 npm run test:database
 npm run check:studio
 npm run check:refactor
 npm run check
-npm run build
 npm run test:production
 npm run test:ui
 npm run reference:verify
@@ -300,6 +303,7 @@ npm run reference:verify
 - `check:studio`：12 格式、参考业务合同、脱敏/身份保护、RFC 6238、网络响应与取消、真实本地队列及验证码续传、接口分页与 Cookie 会话。
 - `check:refactor`：应用创建/启动/关闭、任务执行与持久化、邮件/短信取消、Sub2API、共享账号及页面生命周期。
 - `check`：上游后端回归测试，使用本地 mock。
+- `check:ci`：校验 CI 先构建再运行依赖生产产物的测试，并检查 Linux/Windows runner 都安装配套 Chromium。
 - `test:ui`：真实浏览器与真实本地 Node/Vite 服务，模拟授权协议；覆盖导入、导出、ZIP、拆分、MFA、任务创建/日志/转格式、设置保存/取消及过期响应，以及 320/768/1024/1440 宽度。
 - `test:actions`：高级面板 501 条跨页选择、资格筛选、分片下载与失败保留、单行上传选择范围、状态切换、日志顺序轮询及弹窗键盘操作。
 - `test:relogin-layout`：6 种视口、亮暗主题下的代理展开/折叠、滚轮与键盘滚动、并发可达和底部操作区，已接入 `test:ui`。
@@ -315,7 +319,7 @@ npm run reference:verify
 - `test:capacity`：10000 条历史任务、100 并发、1000 次带鉴权的列表请求；输出真实延迟和资源数据。
 - `test:capacity:sqlite`：SQLite 的独立元数据列表容量测试，不代表真实上游授权吞吐。
 - `reference:verify`：核验参考快照与产品样式指纹；不会覆盖业务源码。
-- Windows 浏览器测试优先使用已安装的 Edge；其他环境可先运行 `npx playwright install chromium`。
+- 浏览器测试直接启动 Playwright Chromium；Windows 也必须安装配套 Chromium，不能只依赖系统 Edge。
 - 截图位于 `docs/screenshots/`，均使用虚构示例数据。
 
 ## 源码位置
